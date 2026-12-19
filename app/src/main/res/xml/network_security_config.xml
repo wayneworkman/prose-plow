@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Cleartext traffic is forbidden everywhere, and the base trust-anchor set is empty so that
+         no host outside the explicit domain-config below is trusted even over TLS. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors />
+    </base-config>
+
+    <!-- Only English Wikipedia is trusted, solely for HTTPS requests made by
+         network/WikipediaHttpClient.kt while a model's Wikipedia tool is switched on. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">en.wikipedia.org</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

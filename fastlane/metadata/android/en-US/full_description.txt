@@ -1,0 +1,37 @@
+Prose Plow runs small language models on the phone. Models ship inside the app and run on the phone's processor via llama.cpp. Nothing is downloaded at runtime; chats and shared Markdown files are stored encrypted behind a mandatory lock, and nothing leaves the phone unless you turn on Wikipedia for a model (which sends only its lookups to en.wikipedia.org).
+
+<b>Chats</b>
+* Several chats, listed in a drawer.
+* Switchable model per chat; every answer names the model that wrote it.
+* Stop, regenerate, or continue a reply after a stop or length limit; edit earlier messages.
+* Per-model settings: temperature, longest reply, context size, optional tools, and system prompt where supported.
+* Optional tools for Qwen3.5 0.8B (off by default): encrypted Markdown (.md) files in a shared app workspace (with a built-in explorer, plain-text editor, and .md/.tar import and .tar export), and English Wikipedia search and Markdown reading over HTTPS to en.wikipedia.org.
+* Markdown answers with copy buttons and full-conversation copy; images are never loaded, and links ask before opening.
+* Messages expire after 7 days by default (adjustable, or never).
+
+<b>Lock and encryption</b>
+* Permissions cover fingerprint unlock; a foreground service finishing answers out of sight and keeping the lock on time (notifications never show chat text); processor wake lock; scheduling expired-message cleanup across restarts; and HTTPS to en.wikipedia.org when Wikipedia is on.
+* Chats, drafts, shared Markdown files and settings are stored encrypted (AES-256-GCM).
+* The lock is mandatory. The first start asks for a passphrase of at least 10 characters that is not only digits, so a PIN is refused.
+* Unlocking is by that passphrase or, if you turn it on, by fingerprint, which cannot fall back to the phone's PIN, pattern or password.
+* The app locks at every start and after the time in the background you choose (1 minute by default). An answer under way is finished behind the lock, for at most 10 minutes, unless you turn that off.
+* What the model has read of the last conversation is saved, encrypted, so that after unlocking it need not read it all again. This can be turned off.
+* A forgotten passphrase cannot be recovered; "Reset app data" deletes everything.
+* Screenshots and screen recordings are blocked. On Android 13 and later, "Allow screenshots for 10 minutes" lifts that for a while and is never stored.
+* Every text field asks the keyboard not to learn from what is typed, which a keyboard may ignore.
+* The app's data is in no backup. Uninstalling, resetting or losing the phone loses the chats.
+
+<b>Models</b>
+* Qwen3.5 0.8B (Apache-2.0): a general assistant in many languages that can use tools.
+* Peacebell v1 291M (Apache-2.0): answers questions about the Second World War from memory; not a general assistant.
+* Boris-2-Instruct (Apache-2.0): a very small chat model, fluent and often wrong on facts.
+* Shard-2 (MIT): a text-continuation model that writes on from what you write and can retract words as it writes; not a chat model.
+
+Qwen3.5 0.8B ships in full 8-bit quantisation (Q8_0); Peacebell, Boris-2 and Shard-2 ship as 16-bit floats. The APK is about 1.8 GB and needs a 64-bit ARM phone (arm64-v8a) with Android 9 or later. Only the processor is used, not the GPU. The app is text only.
+
+<b>Limits</b>
+Small models are often wrong. The chat screen says so at all times: "This app uses AI, and AI can make mistakes." Check anything that matters.
+
+Speed depends on the phone. Beyond what the model and the phone's memory can hold, the oldest messages are left out, and the app says so.
+
+The lock does not protect against someone who knows the passphrase, against whoever holds the phone while the app is unlocked, or against a compromised phone. The code has had no independent security review.

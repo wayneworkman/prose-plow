@@ -1,0 +1,475 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Prose Plow</string>
+
+    <!-- Shared -->
+    <string name="cancel">Cancel</string>
+    <string name="ok">OK</string>
+    <string name="try_again">Try again</string>
+    <string name="not_now">Not now</string>
+    <string name="turn_on">Turn on</string>
+    <string name="use_fingerprint">Use fingerprint</string>
+    <string name="copied">Copied</string>
+    <string name="copy_failed">That could not be copied.</string>
+    <string name="error_detail">Something went wrong: %1$s</string>
+    <string name="touch_discarded">Another app is drawing over %1$s, so taps are ignored. Close or pause that app to go on.</string>
+
+    <!-- Passphrases: rules and what is wrong with one -->
+    <string name="passphrase_rules">Use at least 10 characters, and not only digits.</string>
+    <string name="passphrase_new">New passphrase</string>
+    <string name="passphrase_repeat">Repeat the passphrase</string>
+    <string name="passphrase_mismatch">The passphrases do not match.</string>
+    <string name="passphrase_too_short">Use at least 10 characters.</string>
+    <string name="passphrase_digits_only">Use more than digits: a PIN is not allowed.</string>
+    <string name="passphrase_too_long">That is longer than any passphrase can be (the limit is 1,024 characters).</string>
+    <string name="passphrase_working">Deriving the key from your passphrase…</string>
+
+    <!-- First run: creating the passphrase -->
+    <string name="setup_title">Create your passphrase</string>
+    <string name="setup_message">%1$s encrypts everything it stores on this phone, with a key that your passphrase unlocks each time you open the app.</string>
+    <string name="setup_no_recovery">A forgotten passphrase cannot be recovered. There is no reset link and no recovery key: the only way back in is to reset the app, which deletes all of its data.</string>
+    <string name="setup_create">Create passphrase</string>
+
+    <!-- First run and changed terms: the statements to agree to, before set-up or the lock screen.
+         The statements and the two lines above the confirmation field are the terms themselves:
+         English whatever the device's language, never translated, and changing any of them is a
+         new version of the terms (Terms.TERMS_VERSION in the core). -->
+    <string name="terms_title">Before you start</string>
+    <string name="terms_progress">Statement %1$d of %2$d</string>
+    <string name="terms_instructions">Read the statement, then choose a button. The two buttons change places on every screen.</string>
+    <string name="terms_agree">I agree</string>
+    <string name="terms_disagree">I do not agree</string>
+    <string name="terms_statement_1" translatable="false">I am 18 or older.</string>
+    <string name="terms_statement_2" translatable="false">I am not in any of these US states, and I will not use this app there: %1$s.</string>
+    <string name="terms_statement_3" translatable="false">This app runs AI models on my phone. Their output can be wrong, misleading or offensive, and nobody reviews it.</string>
+    <string name="terms_statement_4" translatable="false">This app is not a doctor, lawyer, therapist or other professional. I will not rely on it for medical, legal, financial or safety decisions.</string>
+    <string name="terms_statement_5" translatable="false">This app is not for emergencies or crisis support. In the US, I can call or text 988.</string>
+    <string name="terms_statement_6" translatable="false">By default, my messages are deleted after 7 days. I can change this in Settings.</string>
+    <string name="terms_statement_7" translatable="false">My passphrase cannot be recovered. If I forget it, everything in the app is lost for good.</string>
+    <string name="terms_statement_8" translatable="false">This app is provided as is, with no warranty. To the extent the law allows, its authors are not liable for any harm or loss from my use of it.</string>
+    <string name="terms_statement_9" translatable="false">I am responsible for how I use this app and what I do with its output.</string>
+    <string name="terms_statement_10" translatable="false">Missouri law governs these terms, and any dispute will be brought in courts located in Missouri.</string>
+    <string name="terms_numbered">%1$d. %2$s</string>
+    <string name="terms_confirm_title">Confirm</string>
+    <string name="terms_build_line" translatable="false">These terms apply to this build of the app. The source code is licensed separately under The WCPULT License, Version 1.0.</string>
+    <string name="terms_confirm_line" translatable="false">I have read and understood every statement above, and I agree to all of them.</string>
+    <string name="terms_field_label">Type the words I agree</string>
+    <string name="terms_continue">Agree and continue</string>
+    <string name="terms_open">Terms</string>
+    <string name="terms_record_title">Terms</string>
+    <string name="terms_record_version">You agreed to these statements (version %1$d).</string>
+    <string name="terms_record_when">You agreed to all of them on %1$s.</string>
+    <string name="information">Information</string>
+
+    <!-- Lock screen -->
+    <string name="lock_starting">Starting…</string>
+    <string name="lock_title">%1$s is locked</string>
+    <string name="lock_passphrase">Passphrase</string>
+    <string name="lock_unlock">Unlock</string>
+    <string name="lock_checking">Checking the passphrase…</string>
+    <string name="lock_wrong">Wrong passphrase.</string>
+    <string name="lock_retry_in">Too many wrong attempts. Try again in %1$s.</string>
+    <string name="lock_fingerprint_period_over">Enter your passphrase this time: the phone was restarted, or the time set for fingerprint unlock is up. After that, your fingerprint works again.</string>
+    <string name="lock_answer_behind_lock">An answer is being finished behind the lock.</string>
+    <string name="lock_stop_answer">Stop the answer</string>
+
+    <!-- Reset app data: the lock screen, the error screens and Settings -->
+    <string name="reset_action">Reset app data</string>
+    <string name="reset_title">Reset app data?</string>
+    <string name="reset_message">This deletes everything %1$s has stored on this phone: every chat, every setting, your passphrase and fingerprint unlock. There is no recovery key and no way to get the data back. The app then starts again with first-time set-up.</string>
+    <string name="reset_confirm_message">Type %1$s to confirm.</string>
+    <string name="reset_word" translatable="false">delete</string>
+    <string name="reset_confirm_label">Confirmation</string>
+    <string name="reset_confirm_button">Delete everything</string>
+    <string name="reset_incomplete_title">The reset is not complete</string>
+    <string name="reset_incomplete_keys">Some of the app\'s keys could not be deleted from the phone\'s key store. The app tries again every time it starts.</string>
+    <string name="reset_incomplete_data">Some of the app\'s files could not be deleted. Reset again to retry.</string>
+    <string name="reset_incomplete_config">The lock configuration could not be deleted. Reset again to retry.</string>
+
+    <!-- When the data cannot be opened -->
+    <string name="unrecoverable_title">The app\'s data cannot be unlocked</string>
+    <string name="unrecoverable_config_unreadable">The lock configuration is damaged, so the key that encrypts the app\'s data cannot be recovered.</string>
+    <string name="unrecoverable_config_missing">Encrypted data exists, but its lock configuration is gone, so it cannot be decrypted.</string>
+    <string name="unrecoverable_key_lost">A key in the phone\'s secure key store that the app\'s data depends on is gone or unusable (for example after the key store was cleared).</string>
+    <string name="unrecoverable_hint">There is no recovery key. To use the app again, reset its data. Try again first if you think the problem is temporary.</string>
+    <string name="failed_title">Couldn\'t open the app\'s data</string>
+    <string name="failed_hint">Nothing has been deleted. Try again; if it keeps failing, resetting the app\'s data is the only other way on.</string>
+    <string name="failed_detail">Technical detail: %1$s</string>
+
+    <!-- Fingerprint: the system prompt and one-off messages -->
+    <string name="biometric_unlock_title">Unlock %1$s</string>
+    <string name="biometric_enroll_title">Turn on fingerprint unlock</string>
+    <string name="biometric_enroll_subtitle">Confirm with your fingerprint</string>
+    <string name="biometric_use_passphrase">Use passphrase</string>
+    <string name="biometric_unlock_failed">Fingerprint unlock did not work and was turned off. Use your passphrase.</string>
+    <string name="biometric_unlock_unavailable">Fingerprint unlock is not available right now. Use your passphrase; fingerprint unlock stays on.</string>
+    <string name="biometric_locked_out">Too many fingerprint attempts. Use your passphrase.</string>
+    <string name="biometric_enrolled">Fingerprint unlock is on.</string>
+    <string name="biometric_enroll_failed">Fingerprint unlock was not turned on.</string>
+    <string name="biometric_removed">Fingerprint unlock was turned off because no fingerprint is enrolled any more. Use your passphrase.</string>
+    <string name="offer_fingerprint_title">Also unlock with fingerprint?</string>
+    <string name="offer_fingerprint_message">Your fingerprint can unlock the app instead of the passphrase. The passphrase always works too, and is still needed after the fingerprints on this phone change.</string>
+    <string name="offer_fingerprint_again_title">Turn fingerprint unlock on again?</string>
+    <string name="offer_fingerprint_again_message">Fingerprint unlock was turned off because the fingerprints on this phone changed, or its key became unusable. Your passphrase still works.</string>
+
+    <!-- Settings: security -->
+    <string name="section_security">Security</string>
+    <string name="security_change_passphrase">Change passphrase</string>
+    <string name="security_passphrase_changed">The passphrase was changed.</string>
+    <string name="security_fingerprint">Unlock with fingerprint</string>
+    <string name="security_fingerprint_support">Your fingerprint unlocks the encryption key through the phone\'s secure hardware. Turning this on or off needs your passphrase.</string>
+    <string name="security_fingerprint_unavailable">No strong fingerprint (or other Class 3 biometric) is set up on this phone.</string>
+    <string name="security_fingerprint_period">Fingerprint works for</string>
+    <string name="security_fingerprint_period_support">The fingerprint unlocks the app for this long after it locks. After that, or after the phone restarts, the passphrase is needed.</string>
+    <string name="fingerprint_period_15_minutes">15 minutes</string>
+    <string name="fingerprint_period_1_hour">1 hour</string>
+    <string name="fingerprint_period_8_hours">8 hours</string>
+    <string name="fingerprint_period_24_hours">24 hours</string>
+    <string name="security_lock_after">Lock after</string>
+    <string name="security_lock_after_support">Time in the background before the app locks. The time starts when the phone reports that the app has left the screen, a fraction of a second after you leave it: if you come straight back within that moment, the app is still open, also with Immediately. It is always locked after a restart.</string>
+    <string name="timeout_immediately">Immediately</string>
+    <string name="timeout_1_minute">1 minute</string>
+    <string name="timeout_5_minutes">5 minutes</string>
+    <string name="timeout_15_minutes">15 minutes</string>
+    <string name="security_message_lifetime">Delete messages after</string>
+    <string name="security_message_lifetime_support">Messages older than this are deleted from this phone whenever the app runs, also while it is locked. A question and its answers go together, up to a day early (3 hours with 1 day).</string>
+    <string name="message_lifetime_1_day">1 day</string>
+    <string name="message_lifetime_7_days">7 days</string>
+    <string name="message_lifetime_30_days">30 days</string>
+    <string name="message_lifetime_90_days">90 days</string>
+    <string name="message_lifetime_never">Never</string>
+    <string name="message_lifetime_confirm_title">Delete older messages now?</string>
+    <string name="message_lifetime_confirm_text">Messages older than %1$s will be deleted now, and from then on every message when it reaches that age. A chat left without messages is deleted. This cannot be undone.</string>
+    <string name="security_background_maintenance">Background maintenance</string>
+    <string name="security_background_maintenance_support">Lets the app wake for a moment every few hours, also after the phone restarts, to delete what has expired. It never unlocks anything and never loads a model. Off: messages are only deleted when you open the app.</string>
+    <string name="security_finish_answer">Finish the answer after locking</string>
+    <plurals name="security_finish_answer_on">
+        <item quantity="one">On: if the app locks by itself while an answer is being written, the screen locks as always and the answer is finished behind it. Until it is finished, for at most %1$d minute, the encryption key stays in memory; then it is erased. Lock now always stops the answer and erases the key at once.</item>
+        <item quantity="other">On: if the app locks by itself while an answer is being written, the screen locks as always and the answer is finished behind it. Until it is finished, for at most %1$d minutes, the encryption key stays in memory; then it is erased. Lock now always stops the answer and erases the key at once.</item>
+    </plurals>
+    <plurals name="security_finish_answer_off">
+        <item quantity="one">Off: when the app locks, an answer that is being written is stopped and the encryption key is erased at once. Turn this on to let an answer be finished behind the lock screen, for at most %1$d minute.</item>
+        <item quantity="other">Off: when the app locks, an answer that is being written is stopped and the encryption key is erased at once. Turn this on to let an answer be finished behind the lock screen, for at most %1$d minutes.</item>
+    </plurals>
+    <string name="security_keep_memory">Keep the model\'s memory after locking</string>
+    <plurals name="security_keep_memory_on">
+        <item quantity="one">On: what the model has read of the conversation it worked on last is saved when you leave the app and when it locks by itself, encrypted like the chats, so that after unlocking the next answer need not read it all again. It takes storage, up to about 1.5 GB, and a lock by itself can take up to %1$d second longer while it is saved. Lock now never waits for it.</item>
+        <item quantity="other">On: what the model has read of the conversation it worked on last is saved when you leave the app and when it locks by itself, encrypted like the chats, so that after unlocking the next answer need not read it all again. It takes storage, up to about 1.5 GB, and a lock by itself can take up to %1$d seconds longer while it is saved. Lock now never waits for it.</item>
+    </plurals>
+    <string name="security_keep_memory_off">Off: nothing of the model\'s memory is kept, and after a lock the whole conversation is read again before the next answer. Turning this off deletes what was saved.</string>
+    <string name="security_keep_memory_unavailable">Needs Android 12 or later: older versions leave copies of the model\'s memory in the phone\'s memory that cannot be erased.</string>
+    <string name="security_lock_now">Lock now</string>
+
+    <!-- Notifications. Each is one fixed sentence: nothing of an answer, a chat or a model is ever put into one. -->
+    <string name="channel_answer_writing">Running in the background</string>
+    <string name="channel_answer_ready">Answer ready</string>
+    <string name="answer_writing">Writing an answer…</string>
+    <string name="keep_alive_lock_pending">Unlocked; it locks itself when its time is up.</string>
+    <string name="keep_alive_locking">Locking the app…</string>
+    <string name="answer_ready">Your answer is ready.</string>
+    <plurals name="security_screenshots">
+        <item quantity="one">Allow screenshots for %1$d minute</item>
+        <item quantity="other">Allow screenshots for %1$d minutes</item>
+    </plurals>
+    <string name="security_screenshots_off">Screenshots and screen recordings are blocked.</string>
+    <string name="security_screenshots_on">On until %1$s. It also ends when the screen turns off or the app is closed. While it is on, screenshots and screen recordings can capture your chats; the preview in the app switcher stays hidden. The lock screen and anything that asks for your passphrase always block screenshots and screen recordings.</string>
+    <string name="security_screenshots_unavailable">Needs Android 13 or later. On this version of Android the preview in the app switcher cannot be hidden by itself, so screenshots stay blocked.</string>
+    <string name="security_screenshots_failed">Screenshots could not be allowed: the phone did not let the app watch for the screen turning off.</string>
+    <string name="security_always_on">The app\'s content is always hidden in the app switcher, and the keyboard is always asked not to learn from what you type.</string>
+    <string name="security_reset_support">Deletes every chat and setting and your passphrase, then starts again with first-time set-up.</string>
+    <string name="security_failed">That did not work: the phone\'s key store or storage reported an error.</string>
+    <string name="confirm_passphrase_title">Enter your passphrase</string>
+    <string name="confirm_change">Enter your current passphrase.</string>
+    <string name="confirm_fingerprint_on">Enter your passphrase to turn on fingerprint unlock.</string>
+    <string name="confirm_fingerprint_off">Enter your passphrase to turn off fingerprint unlock.</string>
+    <string name="passphrase_continue">Continue</string>
+    <string name="change_passphrase_title">New passphrase</string>
+    <string name="change_passphrase_no_recovery">A forgotten passphrase cannot be recovered.</string>
+    <string name="passphrase_save">Save</string>
+    <string name="passphrase_expired">Too much time has passed. Enter your passphrase again.</string>
+
+    <!-- Shared by the unlocked screens -->
+    <string name="back">Back</string>
+    <string name="settings">Settings</string>
+    <string name="delete">Delete</string>
+    <string name="session_write_failed">Something could not be saved: %1$s</string>
+    <string name="kept_copy">The file as it was has been kept.</string>
+
+    <!-- Models: names are proper names and are not translated -->
+    <string name="model_name_qwen3_5_0_8b" translatable="false">Qwen3.5 0.8B</string>
+    <string name="model_name_peacebell_v1_291m" translatable="false">Peacebell v1 291M</string>
+    <string name="model_name_boris_2_instruct" translatable="false">Boris-2-Instruct</string>
+    <string name="model_name_shard_2" translatable="false">Shard-2</string>
+    <string name="model_description_qwen3_5_0_8b">A general assistant that speaks many languages and can use tools. The most capable model here.</string>
+    <string name="model_description_peacebell_v1_291m">Answers questions about the Second World War from memory. Not a general assistant.</string>
+    <string name="model_description_boris_2_instruct">A very small chat model for everyday questions. Fluent, but often wrong on facts.</string>
+    <string name="model_description_shard_2">Continues the text you write. It is not a chat model and does not answer questions. It can take back words it has just written. Its facts are often invented.</string>
+
+    <!-- Chat: top bar -->
+    <string name="open_chats">Open the list of chats</string>
+    <string name="new_chat">New chat</string>
+    <string name="more_options">More options</string>
+    <string name="copy_conversation">Copy conversation</string>
+    <string name="delete_chat">Delete chat</string>
+    <string name="switch_model">Switch model</string>
+    <string name="switch_model_busy">Unavailable while an answer is being written</string>
+    <string name="choose_model">Choose a model</string>
+
+    <!-- Chat: the list of chats -->
+    <string name="chats">Chats</string>
+    <string name="chats_empty">No chats yet. A chat appears here with its first message.</string>
+    <string name="chat_untitled">Untitled chat</string>
+    <string name="chat_answering">An answer is being written</string>
+    <string name="chat_row_support">%1$s · %2$s</string>
+    <string name="chat_just_now">just now</string>
+    <string name="delete_chat_named">Delete %1$s</string>
+    <string name="delete_chat_title">Delete this chat?</string>
+    <string name="delete_chat_message">“%1$s” will be deleted from this phone. This cannot be undone.</string>
+    <string name="delete_chat_message_untitled">This chat will be deleted from this phone. This cannot be undone.</string>
+
+    <!-- Chat: what the model is doing -->
+    <string name="model_loading">Loading %1$s…</string>
+    <string name="model_failed_title">%1$s could not be loaded</string>
+    <string name="model_not_offered_title">This chat\'s model is not in this build</string>
+    <string name="model_not_offered_detail">%1$s is not part of this build of the app. Choose another model to carry on with this chat.</string>
+    <string name="no_models_title">This build has no model</string>
+    <string name="no_models_detail">No model file is part of this build of the app, so messages cannot be answered. Chats that are already here can still be read.</string>
+    <string name="status_preparing">Getting ready…</string>
+    <string name="status_loading_model">Loading the model…</string>
+    <string name="status_reading">Reading the conversation…</string>
+    <string name="status_restoring">Restoring the conversation…</string>
+    <string name="status_writing">Writing…</string>
+    <string name="status_using_files">Using Markdown files…</string>
+    <string name="status_using_wikipedia">Reading Wikipedia…</string>
+
+    <!-- Chat: the conversation -->
+    <string name="empty_title">Start a conversation</string>
+    <string name="empty_hint">%1$s answers on this phone. Nothing you write leaves it.</string>
+    <string name="empty_hint_wikipedia">%1$s answers on this phone. Wikipedia is on for this model: lookups it makes are sent to en.wikipedia.org.</string>
+    <string name="message_hint">Message</string>
+    <!-- The same three lines for a model that continues text instead of answering -->
+    <string name="empty_title_completion">Start a text</string>
+    <string name="empty_hint_completion">%1$s writes on from what you write, on this phone. Nothing you write leaves it.</string>
+    <string name="message_hint_completion">Write the beginning of a text</string>
+    <string name="send">Send</string>
+    <string name="send_edit">Send the edited message</string>
+    <string name="stop">Stop</string>
+    <string name="ai_notice">This app uses AI, and AI can make mistakes.</string>
+    <string name="copy_message">Copy message</string>
+    <string name="edit_message">Edit message</string>
+    <string name="regenerate">Answer again</string>
+    <string name="continue_reply">Continue</string>
+    <string name="scroll_to_latest">Go to the latest message</string>
+    <string name="message_footer_with_note">%1$s · %2$s</string>
+    <string name="note_stopped">Stopped</string>
+    <string name="note_stopped_empty">Stopped before anything was written</string>
+    <string name="note_length">Reached the length limit</string>
+    <string name="note_empty">The model gave an empty answer</string>
+    <string name="note_context_grown">This conversation needed more room, so the model now reads up to %1$s tokens at once.</string>
+    <string name="note_context_grown_reread">This conversation needed more room, so the model now reads up to %1$s tokens at once. For that it read the whole conversation again.</string>
+    <string name="note_context_limited_memory">The phone has too little free memory to give this conversation more room. For now the model reads up to %1$s tokens at once.</string>
+    <string name="note_context_limited_failed">A larger context could not be set up on this phone. Until the model is loaded again it reads up to %1$s tokens at once.</string>
+    <plurals name="note_trimmed">
+        <item quantity="one">This conversation is longer than the model can read at once. The oldest %1$d message was left out of the latest answer.</item>
+        <item quantity="other">This conversation is longer than the model can read at once. The oldest %1$d messages were left out of the latest answer.</item>
+    </plurals>
+    <string name="editing_title">Editing an earlier message</string>
+    <string name="editing_support">Sending replaces that message and deletes everything after it. The model then answers again.</string>
+    <string name="cancel_edit">Cancel editing</string>
+    <string name="notice_other_reply_stopped">The answer in the other chat was stopped.</string>
+    <string name="notice_chat_gone">That chat is no longer on this phone.</string>
+    <string name="tool_result_default">Tool output</string>
+    <string name="tool_show_details">Show details</string>
+    <string name="tool_hide_details">Hide details</string>
+    <string name="wiki_sources_count">Sources (%1$d)</string>
+    <string name="wiki_sources_show">Show sources</string>
+    <string name="wiki_sources_hide">Hide sources</string>
+
+    <!-- Chat: answers as Markdown -->
+    <string name="copy_code">Copy code</string>
+    <string name="code_copied">Code copied</string>
+    <string name="image_placeholder">[image: %1$s]</string>
+    <string name="image_placeholder_no_alt">[image]</string>
+    <string name="link_title">Open this link?</string>
+    <string name="link_title_cannot_open">Link</string>
+    <string name="link_message">The model wrote this address, and it may be wrong. Opening it hands it to another app, such as your browser.</string>
+    <string name="link_message_cannot_open">This kind of link cannot be opened from here. You can copy it.</string>
+    <string name="link_copy">Copy link</string>
+    <string name="link_open">Open</string>
+    <string name="link_no_app">No app on this phone could open that link.</string>
+
+    <!-- Chat: when a reply fails -->
+    <string name="error_model_not_loaded_title">The model was not ready</string>
+    <string name="error_model_not_loaded_detail">No model was loaded when the answer was asked for. Try again.</string>
+    <string name="error_model_load_failed_title">The model could not be loaded</string>
+    <string name="error_model_load_failed_detail">The model may be missing from this build, or the phone may be short of memory. Try again, or choose another model.</string>
+    <string name="error_model_too_little_memory_detail">The phone has too little free memory for this model right now. Close other apps and try again, or choose a smaller model.</string>
+    <string name="error_invalid_request_title">The message could not be sent</string>
+    <string name="error_invalid_request_detail">The conversation could not be put into the form this model reads.</string>
+    <string name="error_prompt_too_long_title">The message is too long for this model</string>
+    <string name="error_prompt_too_long_detail">Tokens it needs: %1$d. Tokens the model can read at once: %2$d. That leaves no room for an answer; shorten the message and send it again.</string>
+    <string name="error_prompt_too_long_detail_plain">It leaves the model no room for an answer. Shorten the message and send it again.</string>
+    <string name="error_context_full_title">The model ran out of room</string>
+    <string name="error_context_full_detail">Its memory filled up while it was answering. Try again, or carry on in a new chat.</string>
+    <string name="error_native_title">The model stopped with an error</string>
+    <string name="error_native_detail">The answer could not be finished. Try again.</string>
+    <string name="error_unexpected_title">Something went wrong</string>
+    <string name="error_unexpected_detail">The answer could not be written. Try again.</string>
+
+    <!-- Chat: stored data that could not be read -->
+    <string name="chat_unreadable_title">This chat cannot be opened</string>
+    <string name="chat_unreadable_detail">Its file is damaged, or was written by a newer version of the app. The file has been left exactly as it is, in case a later version can read it. You can also delete the chat.</string>
+    <string name="chat_incomplete_title">Part of this chat could not be read</string>
+    <plurals name="chat_incomplete_messages">
+        <item quantity="one">%1$d message could not be read and is not shown.</item>
+        <item quantity="other">%1$d messages could not be read and are not shown.</item>
+    </plurals>
+    <string name="chat_incomplete_newer">This chat was last saved by a newer version of the app, and some of what that version stored may not be shown.</string>
+    <string name="chat_incomplete_other">A stored error message could not be read and is not shown.</string>
+    <string name="settings_issue_title">The settings could not be read completely</string>
+    <string name="settings_issue_unreadable">The stored settings could not be read, so the defaults are in use. The old settings file has been kept.</string>
+    <string name="settings_issue_partly_read">Some of the stored settings could not be read and were left out. The old settings file has been kept.</string>
+
+    <!-- Settings: each model's own settings -->
+    <string name="section_models">Models</string>
+    <string name="models_support">Each model has its own settings. Tap a model to see and change them.</string>
+    <string name="model_settings_open">open its settings</string>
+    <string name="model_summary_prompt_set">Temperature %1$s · replies up to %2$s tokens · system prompt set</string>
+    <string name="model_summary_prompt_none">Temperature %1$s · replies up to %2$s tokens · no system prompt</string>
+    <string name="model_summary_no_prompt_possible">Temperature %1$s · replies up to %2$s tokens</string>
+    <string name="model_settings_support">Changes are saved as you type and apply from the next answer.</string>
+    <string name="model_card">Model card</string>
+    <string name="model_card_address">%1$s · opens in your browser</string>
+    <string name="model_card_open">open it in your browser</string>
+    <string name="invalid_not_saved">Not saved until valid.</string>
+    <string name="system_prompt_label">System prompt</string>
+    <string name="system_prompt_support">Given to the model at the start of every conversation, before your first message.</string>
+    <string name="system_prompt_hint">None</string>
+    <string name="system_prompt_unsupported">%1$s was trained without a system prompt, so there is none to set.</string>
+    <string name="system_prompt_unsupported_completion">%1$s is not a chat model: it continues the text you write and is given nothing else, so there is no system prompt to set.</string>
+    <string name="tools_label">Tools</string>
+    <string name="tools_unsupported">%1$s does not use tools.</string>
+    <string name="tools_markdown_files">Markdown files</string>
+    <string name="tools_markdown_files_support">Lets this model list, search, read, create, edit and delete Markdown (.md) files in an encrypted folder inside the app, shared across models that have this turned on. Everything stays on this phone.</string>
+    <string name="tools_markdown_files_manage">Manage Markdown files</string>
+    <string name="tools_markdown_files_manage_support">View, create, edit, rename, delete, import or export .md files</string>
+    <string name="tools_markdown_files_open">open Markdown files</string>
+    <string name="md_files_title">Markdown files</string>
+    <plurals name="md_files_summary">
+        <item quantity="one">%1$d file · %2$s</item>
+        <item quantity="other">%1$d files · %2$s</item>
+    </plurals>
+    <string name="md_files_summary_empty">Empty</string>
+    <string name="md_files_new_file">New file</string>
+    <string name="md_files_new_folder">New folder</string>
+    <string name="md_files_import">Import</string>
+    <string name="md_files_export_tar">Export .tar</string>
+    <string name="md_files_empty">No Markdown files here yet. Create a file, create a folder, or import .md or .tar files.</string>
+    <plurals name="md_folder_file_count">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="md_folder_empty">Empty folder</string>
+    <string name="md_item_options">Options for %1$s</string>
+    <string name="md_rename">Rename</string>
+    <string name="md_save">Save</string>
+    <string name="md_saved">File saved.</string>
+    <string name="md_editor_hint">Write Markdown text…</string>
+    <string name="md_new_file_title">New Markdown file</string>
+    <string name="md_file_name_label">File name or path</string>
+    <string name="md_file_name_hint">notes.md</string>
+    <string name="md_create">Create</string>
+    <string name="md_new_folder_title">New folder</string>
+    <string name="md_folder_name_label">Folder name</string>
+    <string name="md_folder_name_hint">projects</string>
+    <string name="md_rename_file_title">Rename file</string>
+    <string name="md_rename_folder_title">Rename folder</string>
+    <string name="md_delete_file_title">Delete file?</string>
+    <string name="md_delete_file_message">Delete \"%1$s\"? This cannot be undone.</string>
+    <string name="md_delete_folder_title">Delete folder?</string>
+    <string name="md_delete_folder_empty_message">Delete empty folder \"%1$s\"?</string>
+    <plurals name="md_delete_folder_message">
+        <item quantity="one">Delete folder \"%1$s\" and the %2$d file inside it? This cannot be undone.</item>
+        <item quantity="other">Delete folder \"%1$s\" and all %2$d files inside it? This cannot be undone.</item>
+    </plurals>
+    <string name="md_discard_title">Unsaved changes</string>
+    <string name="md_discard_message">Save your changes to \"%1$s\" before closing?</string>
+    <string name="md_discard">Discard</string>
+    <plurals name="md_imported">
+        <item quantity="one">Imported %1$d Markdown file.</item>
+        <item quantity="other">Imported %1$d Markdown files.</item>
+    </plurals>
+    <plurals name="md_imported_with_skipped">
+        <item quantity="one">Imported %1$d Markdown file (%2$d non-Markdown entry skipped).</item>
+        <item quantity="other">Imported %1$d Markdown files (%2$d non-Markdown entries skipped).</item>
+    </plurals>
+    <string name="md_imported_folders_only">Imported folders (no .md files found).</string>
+    <string name="md_import_nothing">No .md files were found to import.</string>
+    <string name="md_import_unsupported">Only .md and .tar files can be imported.</string>
+    <string name="md_exported">Exported Markdown files as .tar.</string>
+    <string name="md_io_failed">Could not complete that file action: %1$s</string>
+    <string name="tools_wikipedia">Wikipedia</string>
+    <string name="tools_wikipedia_support">Lets this model search English Wikipedia and read articles converted to Markdown. Off by default. While on, searches and article titles this model looks up are sent over HTTPS to en.wikipedia.org.</string>
+    <string name="wikipedia_email_row_title">Contact email for Wikipedia headers</string>
+    <string name="wikipedia_email_row_set">%1$s · sent in User-Agent to en.wikipedia.org</string>
+    <string name="wikipedia_email_row_unset">None set · tap to add (encouraged by Wikipedia)</string>
+    <string name="wikipedia_email_row_open">change contact email</string>
+    <string name="wikipedia_email_dialog_title">Wikipedia contact email</string>
+    <string name="wikipedia_email_dialog_body">Wikipedia is a free resource and asks clients that use its API to include a contact email address in request headers so maintainers can reach out if needed. Providing one is optional, though strongly encouraged. It is stored encrypted and sent only over HTTPS to en.wikipedia.org when Wikipedia tools run.</string>
+    <string name="wikipedia_email_field_label">Email address (optional)</string>
+    <string name="wikipedia_email_field_hint">you@example.com</string>
+    <string name="wikipedia_email_invalid">Enter a valid email address such as name@example.com.</string>
+    <string name="wikipedia_email_history_toggle">Show previously entered email addresses</string>
+    <string name="wikipedia_email_save_and_enable">Save and enable</string>
+    <string name="wikipedia_email_enable_without">Enable without email</string>
+    <string name="wikipedia_email_clear">Clear email</string>
+    <string name="temperature_label">Temperature</string>
+    <string name="temperature_support">0 always picks the most likely word; higher values make answers more varied. Default for this model: %1$s.</string>
+    <string name="temperature_support_greedy">0 always picks the most likely word; higher values make answers more varied. Default for this model: %1$s, so any value above 0 turns on sampling.</string>
+    <string name="temperature_invalid">Enter a number from 0 to 2.</string>
+    <string name="temperature_use_default">Use the model\'s default temperature</string>
+    <string name="reply_length_label">Longest reply</string>
+    <string name="reply_length_support">The most tokens one answer may have before it stops with \"%1$s\"; %2$s carries on from there. A token is about three quarters of a word. A longer limit leaves less room for the earlier conversation. Default for this model: %3$s; at most %4$s.</string>
+    <string name="reply_length_invalid">Enter a whole number from %1$s to %2$s.</string>
+    <string name="reply_length_use_default">Use the model\'s default longest reply</string>
+    <string name="model_restore_defaults">Restore this model\'s defaults</string>
+    <string name="context_label">Context</string>
+    <string name="context_support">How much of a conversation this model reads at once, in tokens. It starts at %1$s and grows only when a conversation needs more, which takes more of the phone\'s memory. After a lock, the whole conversation is read again before the next answer whenever the model\'s saved memory of it cannot be used, so a longer conversation can mean a longer wait. An answer that goes on after the app locks is stopped after ten minutes at the latest, so a conversation that takes longer than that to read is best read with the app open. Beyond the limit chosen here, the oldest messages are left out of an answer.</string>
+    <string name="context_automatic">Automatic: up to %1$s tokens on this phone</string>
+    <string name="context_fixed">Up to %1$s tokens</string>
+    <string name="context_cost">About %1$s of memory when full, and at worst about %2$s to read it all again.</string>
+    <string name="context_cost_memory_only">About %1$s of memory when full.</string>
+    <string name="context_single_model">This model reads at most %1$s tokens of a conversation at once; that is the model\'s own limit. Beyond it, the oldest messages are left out of an answer.</string>
+    <string name="context_single_phone">On this phone this model reads at most %1$s tokens of a conversation at once; the phone does not have the memory for more. Beyond it, the oldest messages are left out of an answer.</string>
+    <plurals name="duration_seconds">
+        <item quantity="one">%1$d second</item>
+        <item quantity="other">%1$d seconds</item>
+    </plurals>
+    <plurals name="duration_minutes">
+        <item quantity="one">%1$d minute</item>
+        <item quantity="other">%1$d minutes</item>
+    </plurals>
+    <plurals name="duration_hours">
+        <item quantity="one">%1$d hour</item>
+        <item quantity="other">%1$d hours</item>
+    </plurals>
+    <string name="model_restore_defaults_support">Sets the temperature and the longest reply back to this model\'s own values, and the context to automatic. The system prompt and tools stay as they are.</string>
+    <string name="model_restore_defaults_support_no_prompt">Sets the temperature and the longest reply back to this model\'s own values, and the context to automatic.</string>
+
+    <!-- Settings: about -->
+    <string name="section_about">About</string>
+    <string name="about_version">%1$s %2$s</string>
+    <string name="about_open">About and licences</string>
+    <string name="about_summary">Runs language models on this phone. Chats and Markdown files are stored encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model, which sends only its lookups to en.wikipedia.org.</string>
+    <string name="about_models">Models in this build</string>
+    <string name="about_no_models">This build contains no model.</string>
+    <string name="about_model_licence">Licence: %1$s</string>
+    <string name="about_licence_not_stated">not stated yet</string>
+    <string name="about_third_party">Open-source software and models</string>
+    <string name="about_third_party_summary">The models are run by llama.cpp. The app is built with it and with other open-source software, and carries the models listed above. The notices name every one of them, with its copyright lines and the text of its licence.</string>
+    <string name="about_third_party_open">Third-party notices</string>
+
+    <!-- Settings: third-party notices. The notices themselves are the raw resource third_party_notices, which the build writes. -->
+    <string name="third_party_notices_title">Third-party notices</string>
+    <string name="third_party_notices_unavailable">The notices could not be read.</string>
+</resources>

@@ -1,0 +1,4 @@
+* Optional tools for Qwen3.5 0.8B (off by default): shared encrypted Markdown (.md) files and English Wikipedia search/reading over HTTPS to en.wikipedia.org.
+* Dedicated Markdown files panel with folder explorer, plain-text editor, and .md/.tar import and .tar export.
+* "Copy conversation" in the chat menu, and collapsed verified Sources links on Wikipedia replies.
+* Qwen3.5 0.8B packaged in full 8-bit (Q8_0) for faster replies and larger context room alongside Peacebell, Boris-2 and Shard-2.
