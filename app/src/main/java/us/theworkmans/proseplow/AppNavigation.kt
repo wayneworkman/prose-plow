@@ -35,6 +35,9 @@ import us.theworkmans.proseplow.settings.SettingsScreen
 import us.theworkmans.proseplow.settings.SettingsViewModel
 import us.theworkmans.proseplow.settings.ThirdPartyNoticesScreen
 import us.theworkmans.proseplow.settings.ThirdPartyNoticesViewModel
+import us.theworkmans.proseplow.settings.TrustedCertificatesScreen
+import us.theworkmans.proseplow.settings.TrustedCertificatesViewModel
+import us.theworkmans.proseplow.settings.WikipediaEndpointProbeViewModel
 import us.theworkmans.proseplow.settings.readThirdPartyNotices
 import us.theworkmans.proseplow.terms.TermsRecordScreen
 
@@ -46,6 +49,9 @@ private data object SettingsRoute
 
 @Serializable
 private data object MarkdownFilesRoute
+
+@Serializable
+private data object TrustedCertificatesRoute
 
 /** The page of one model's settings. The id is a catalogue id, which is no secret; nothing else of a model is in the route. */
 @Serializable
@@ -120,14 +126,49 @@ fun AppNavigation(session: AppSession, appLock: AppLock<*>) {
             val securityViewModel: SecurityViewModel = viewModel(
                 factory = viewModelFactory { initializer { SecurityViewModel(appLock, session, session) } },
             )
+            val probeViewModel: WikipediaEndpointProbeViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        WikipediaEndpointProbeViewModel(
+                            settings = session.settings,
+                            trustedCertificates = session.trustedCertificateStore,
+                            transportFactory = session.wikipediaTransportFactory,
+                        )
+                    }
+                },
+            )
+            val probeStatus by probeViewModel.status.collectAsStateWithLifecycle()
+            val trustedCerts by session.trustedCertificateStore.certificates.collectAsStateWithLifecycle()
             val lifecycle = LocalLifecycleOwner.current.lifecycle
             SettingsScreen(
                 viewModel = settingsViewModel,
                 security = securityViewModel,
+                probeStatus = probeStatus,
+                probeQuery = probeViewModel.probeQuery,
+                onRetestEndpoint = probeViewModel::retest,
+                trustedCertificateCount = trustedCerts.size,
                 onBack = dropUnlessResumed { navController.popBackStack() },
                 // As dropUnlessResumed does for the others: a second tap during the transition opens nothing.
                 onOpenModel = { modelId -> if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) navController.navigate(ModelSettingsRoute(modelId)) },
+                onOpenTrustedCertificates = dropUnlessResumed { navController.navigate(TrustedCertificatesRoute) },
                 onOpenAbout = dropUnlessResumed { navController.navigate(AboutRoute) },
+            )
+        }
+        composable<TrustedCertificatesRoute> {
+            val certsViewModel: TrustedCertificatesViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        TrustedCertificatesViewModel(
+                            store = session.trustedCertificateStore,
+                            fetcher = session.certificateFetcher,
+                            clock = session.sessionClock,
+                        )
+                    }
+                },
+            )
+            TrustedCertificatesScreen(
+                viewModel = certsViewModel,
+                onBack = dropUnlessResumed { navController.popBackStack() },
             )
         }
         composable<ModelSettingsRoute> { entry ->

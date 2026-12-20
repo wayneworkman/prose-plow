@@ -187,15 +187,21 @@ private fun ToolsSection(
             )
             ManageMarkdownFilesRow(onClick = onOpenMarkdownFiles)
             val wikiOn = viewModel.wikipediaEnabled(model, stored)
+            val wikiSupport = if (stored.wikipediaEndpoint.isDefault) {
+                stringResource(R.string.tools_wikipedia_support)
+            } else {
+                stringResource(R.string.tools_wikipedia_support_custom, stored.wikipediaEndpoint.baseUrl)
+            }
             ToolSwitchRow(
                 title = stringResource(R.string.tools_wikipedia),
-                support = stringResource(R.string.tools_wikipedia_support),
+                support = wikiSupport,
                 checked = wikiOn,
                 onCheckedChange = { viewModel.onWikipediaSwitchTap(model.id, it) },
             )
-            if (wikiOn) {
+            if (wikiOn && stored.wikipediaEndpoint.isDefault) {
                 WikipediaEmailRow(
                     email = stored.wikipediaEmail,
+                    isDefaultEndpoint = true,
                     onClick = viewModel::openWikipediaEmailEditor,
                 )
             }
@@ -221,34 +227,6 @@ private fun ManageMarkdownFilesRow(onClick: () -> Unit) {
         )
         Text(
             stringResource(R.string.tools_markdown_files_manage_support),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun WikipediaEmailRow(email: String, onClick: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .clickable(onClickLabel = stringResource(R.string.wikipedia_email_row_open), role = Role.Button, onClick = onClick)
-            .heightIn(min = 48.dp)
-            .padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            stringResource(R.string.wikipedia_email_row_title),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.primary,
-        )
-        Text(
-            if (email.isNotEmpty()) {
-                stringResource(R.string.wikipedia_email_row_set, email)
-            } else {
-                stringResource(R.string.wikipedia_email_row_unset)
-            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

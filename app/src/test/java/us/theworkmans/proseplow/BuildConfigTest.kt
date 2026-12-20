@@ -25,4 +25,12 @@ class BuildConfigTest {
         val expected = if (BuildConfig.DEBUG) "us.theworkmans.proseplow.debug" else "us.theworkmans.proseplow"
         assertEquals(expected, BuildConfig.APPLICATION_ID)
     }
+
+    @Test
+    fun wikipediaProbeConfigDefaultsAreValid() {
+        assertTrue(BuildConfig.WIKIPEDIA_PROBE_QUERY.isNotBlank())
+        assertEquals("Alphabet", BuildConfig.WIKIPEDIA_PROBE_QUERY)
+        assertTrue(BuildConfig.WIKIPEDIA_PROBE_SEARCH_LIMIT in 1..15)
+        assertEquals(1, BuildConfig.WIKIPEDIA_PROBE_SEARCH_LIMIT)
+    }
 }

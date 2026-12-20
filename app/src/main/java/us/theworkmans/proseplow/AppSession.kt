@@ -34,9 +34,13 @@ import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.tools.MarkdownTools
 import us.theworkmans.proseplow.core.tools.ModelTools
 import us.theworkmans.proseplow.core.tools.SessionToolExecutor
+import us.theworkmans.proseplow.core.wikipedia.CertificateFetcher
+import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.core.wikipedia.WikipediaService
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTools
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransport
+import us.theworkmans.proseplow.core.wikipedia.WikipediaTransportFactory
 import us.theworkmans.proseplow.data.CoalescingWriter
 import us.theworkmans.proseplow.data.MarkdownFileStore
 import us.theworkmans.proseplow.data.MemoryStore
@@ -47,6 +51,7 @@ import us.theworkmans.proseplow.data.SealedFile
 import us.theworkmans.proseplow.data.SealedStreamFile
 import us.theworkmans.proseplow.data.SessionStore
 import us.theworkmans.proseplow.data.SettingsStore
+import us.theworkmans.proseplow.data.TrustedCertificateStore
 import us.theworkmans.proseplow.lock.MessageLifetimeSetting
 import us.theworkmans.proseplow.lock.ModelMemorySetting
 import us.theworkmans.proseplow.security.AppFiles
@@ -91,10 +96,14 @@ class DataLayout(files: AppFiles) {
     /** The index of shared encrypted Markdown files, one blob sealed with [NOTE_INDEX_PURPOSE]. */
     val noteIndex = File(files.filesDir, "note-index.enc")
 
+    /** User-trusted TLS leaf certificates pinned by `host:port`, one blob sealed with [TRUSTED_CERTIFICATES_PURPOSE]. */
+    val trustedCertificates = File(files.filesDir, "trusted-certs.enc")
+
     companion object {
         val SETTINGS_PURPOSE = Purposes.of("settings")
         val SESSION_INDEX_PURPOSE = Purposes.of("session-index")
         val NOTE_INDEX_PURPOSE = Purposes.of("note-index")
+        val TRUSTED_CERTIFICATES_PURPOSE = Purposes.of("trusted-certs")
 
         fun sessionPurpose(id: String) = Purposes.of("session", id)
 
@@ -174,6 +183,8 @@ class AppSession(
     memoryPlatform: ModelMemoryPlatform? = null,
     memorySaveBoundMillis: Long = MEMORY_SAVE_BOUND_MILLIS,
     wikipediaTransport: WikipediaTransport = WikipediaTransport { throw IOException("Wikipedia transport unavailable") },
+    val wikipediaTransportFactory: WikipediaTransportFactory = WikipediaTransportFactory { wikipediaTransport },
+    val certificateFetcher: CertificateFetcher = CertificateFetcher { throw IOException("Certificate fetcher unavailable") },
 ) : UnlockedSession, MessageLifetimeSetting, ModelMemorySetting {
 
     private val _writeFailure = MutableStateFlow<String?>(null)
@@ -201,6 +212,12 @@ class AppSession(
 
     /** The shared encrypted Markdown vault for local file tools. */
     val markdownVault: MarkdownFileStore
+
+    /** The encrypted store of user-trusted TLS leaf certificates pinned to `host:port`. */
+    val trustedCertificateStore: TrustedCertificateStore
+
+    /** Clock used to timestamp newly trusted certificates and inspect their validity windows. */
+    val sessionClock: Clock = clock
 
     private val wikipediaService = WikipediaService(wikipediaTransport)
 
@@ -232,10 +249,16 @@ class AppSession(
                 clock = clock,
                 ids = ids,
             )
+            val certStore = TrustedCertificateStore.open(
+                file = SealedFile(layout.trustedCertificates, DataLayout.TRUSTED_CERTIFICATES_PURPOSE, cipher, layout.kept, "trusted-certs"),
+                writer = writer,
+            )
             markdownVault = noteStore
+            trustedCertificateStore = certStore
             val markdownTools = MarkdownTools(noteStore)
-            val wikipediaTools = WikipediaTools(wikipediaService)
+            val wikipediaTools = WikipediaTools(wikipediaService) { settingsStore.settings.value.wikipediaEndpoint }
             settings = settingsStore
+            settingsStore.whenWikipediaEndpointChanges(wikipediaService::clearCache)
             // Nothing else uses the files yet: what has expired goes before anything is shown or
             // restored, the model's memory first; and all of it where none may be kept now.
             val now = clock.nowMillis()
@@ -357,8 +380,20 @@ class AppSession(
         _writeFailure.value = null
     }
 
-    /** Optional contact email currently configured for English Wikipedia `User-Agent` headers. */
-    fun wikipediaContactEmail(): String? = settings.settings.value.wikipediaEmail.ifEmpty { null }
+    /** Active global MediaWiki endpoint configured for Wikipedia tools. */
+    fun wikipediaEndpoint(): WikipediaEndpoint = settings.settings.value.wikipediaEndpoint
+
+    /**
+     * Optional contact email currently configured for `en.wikipedia.org` `User-Agent` headers.
+     * Never returned when a custom endpoint is active.
+     */
+    fun wikipediaContactEmail(): String? {
+        val current = settings.settings.value
+        return if (current.wikipediaEndpoint.isDefault) current.wikipediaEmail.ifEmpty { null } else null
+    }
+
+    /** Snapshot of user-trusted TLS leaf certificates currently pinned in the encrypted store. */
+    fun trustedCertificates(): List<TrustedCertificate> = trustedCertificateStore.certificates.value
 
     override val modelMemorySupported: Boolean get() = memoryKeeper != null
 

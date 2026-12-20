@@ -58,8 +58,8 @@ data class WikiSource(
  * @property toolSummary for a [Role.TOOL] message, a short one-line summary shown in the chat;
  *   null otherwise.
  * @property toolFailed for a [Role.TOOL] message, true when the tool call was rejected or failed.
- * @property sources verified Wikipedia articles shown under an assistant reply, or read by a
- *   `wiki_read` / `wiki_grep` [Role.TOOL] message.
+ * @property sources verified Wikipedia articles shown under an assistant reply, or read/saved by a
+ *   `wiki_read` / `wiki_grep` / `save_article_to_local_storage` [Role.TOOL] message.
  * @property candidateSources verified Wikipedia search-hit articles returned by a `wiki_search`
  *   [Role.TOOL] message, kept so later citations in the chat can resolve exact titles without
  *   trusting model-written URLs.

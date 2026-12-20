@@ -298,6 +298,21 @@ fun ToolMessage(message: ChatMessage) {
 }
 
 /**
+ * Progress line shown at the foot of the chat while a tool requested by an earlier `<tool_call>`
+ * step is executing, before the next streaming assistant placeholder is appended.
+ */
+@Composable
+fun ToolTurnProgress(modelId: String?, status: ReplyStatus?) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 4.dp, top = 4.dp),
+    ) {
+        ReplyProgress(model = modelId?.let { modelName(it) }, status = status, hasText = false)
+    }
+}
+
+/**
  * The line under a reply that is being written. Its words change only when the reply moves from
  * one stage to the next, and it is a polite live region: a screen reader says "Loading", then
  * "Restoring" or "Reading", then "Writing", not a number for every step. The numbers are in the

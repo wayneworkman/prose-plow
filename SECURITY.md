@@ -20,11 +20,13 @@ In scope:
 
 - The lock and the handling of keys: the passphrase, the fingerprint unlock, the key derivation,
   the Android Keystore keys and when key material is kept in memory or erased.
-- The encrypted stores and their formats: the chats, drafts, shared Markdown files, settings and
-  the saved model memory as they are written to the phone.
-- The permissions in the merged manifest, the confinement of network access to `en.wikipedia.org`
-  when a model's Wikipedia tool is switched on, and anything that lets another app reach the app's
-  data.
+- The encrypted stores and their formats: the chats, drafts, shared Markdown files, settings,
+  pinned trusted TLS certificates and the saved model memory as they are written to the phone.
+- The permissions in the merged manifest (including `INTERNET` and Android 17's
+  `ACCESS_LOCAL_NETWORK`), the confinement of network access to `WikipediaHttpClient`
+  (solely contacting the configured MediaWiki endpoint when a model's Wikipedia tool is switched on,
+  or reading a server certificate when requested in Trusted certificates), and anything that lets
+  another app reach the app's data.
 - The native code that reads model (GGUF) files and saved state files.
 
 Out of scope: what the README lists under

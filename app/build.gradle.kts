@@ -42,13 +42,31 @@ android {
         minSdk = 28
         targetSdk = 37
 
+        // Build-time probe query and limit used to verify custom MediaWiki endpoints in Settings
+        // (search + retrieval of the first returned article; not editable from the app UI).
+        val probeQuery = providers.gradleProperty("proseplow.wikipediaProbeQuery")
+            .orElse(providers.environmentVariable("PROSEPLOW_WIKIPEDIA_PROBE_QUERY"))
+            .getOrElse("Alphabet")
+            .trim()
+            .also { require(it.isNotEmpty()) { "proseplow.wikipediaProbeQuery must not be blank" } }
+        val probeLimit = providers.gradleProperty("proseplow.wikipediaProbeSearchLimit")
+            .orElse(providers.environmentVariable("PROSEPLOW_WIKIPEDIA_PROBE_SEARCH_LIMIT"))
+            .map { raw ->
+                raw.toIntOrNull()?.takeIf { it in 1..15 }
+                    ?: throw GradleException("proseplow.wikipediaProbeSearchLimit must be an integer from 1 to 15, not \"$raw\".")
+            }
+            .getOrElse(1)
+        val escapedProbeQuery = probeQuery.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "WIKIPEDIA_PROBE_QUERY", "\"$escapedProbeQuery\"")
+        buildConfigField("int", "WIKIPEDIA_PROBE_SEARCH_LIMIT", probeLimit.toString())
+
         // Plain literals on purpose: F-Droid's update checker reads these two lines as text, without
         // running Gradle, so they must not be computed. The rule is
         //   versionCode = major * 10000 + minor * 100 + patch   (0.1.0 is 100, 1.2.3 is 10203)
         // with minor and patch at most 99. Change both together: the check below the android block
         // fails the build when they disagree.
-        versionCode = 200
-        versionName = "0.2.0"
+        versionCode = 300
+        versionName = "0.3.0"
 
         // The app is arm64 only. This also drops the other ABIs of the native libraries that
         // AndroidX bundles (libandroidx.graphics.path.so), which would otherwise be packaged.
@@ -149,11 +167,13 @@ kotlin {
  * Fails when a variant's merged manifest requests or declares a permission that is not in
  * [allowed]; the permissions it found are written to [report].
  *
- * The app's promise is that it never uses the network. Its own manifest asks for five
- * permissions: four for finishing an answer out of sight (a foreground service of the special-use
- * type, notifications and a wake lock) and one that keeps the background maintenance job across
- * restarts of the phone; the allow-list is those five, the two the fingerprint library adds and
- * the one the support library declares for the app's own receivers: eight entries. The attribute
+ * The app's own manifest asks for seven permissions: four for finishing an answer out of sight (a
+ * foreground service of the special-use type, notifications and a wake lock), one that keeps the
+ * background maintenance job across restarts of the phone, `INTERNET` for the optional Wikipedia
+ * tool and user-initiated TLS certificate inspection, and `ACCESS_LOCAL_NETWORK` so Android 17 can
+ * reach a user-configured LAN MediaWiki endpoint when granted; the allow-list is those seven, the
+ * two the fingerprint library adds and the one the support library declares for the app's own
+ * receivers: ten entries. The attribute
  * `android:permission` of a component is not checked here: it is what the app requires of others
  * (the job service requires the system's `BIND_JOB_SERVICE`), not what it asks for. Every dependency's manifest is merged into the app's and can add one unnoticed, so it
  * is the merged result, the manifest that is packaged, that is checked.
@@ -316,9 +336,11 @@ androidComponents {
     // Every permission a merged manifest may contain. The app itself declares the four that let an
     // answer be finished while it is not on screen: the foreground service and its type, the
     // notifications, and the wake lock; RECEIVE_BOOT_COMPLETED, which keeps the background
-    // maintenance job scheduled across restarts; and INTERNET, used solely by WikipediaHttpClient
-    // when a model's Wikipedia tool is turned on (confined to en.wikipedia.org by
-    // network_security_config.xml). USE_BIOMETRIC and USE_FINGERPRINT are merged in by
+    // maintenance job scheduled across restarts; INTERNET, used solely by WikipediaHttpClient
+    // when a model's Wikipedia tool is turned on (confined to the configured MediaWiki endpoint,
+    // defaulting to https://en.wikipedia.org) or when inspecting a TLS certificate in Settings;
+    // and ACCESS_LOCAL_NETWORK, requested at run time on Android 17 only when reaching a LAN
+    // MediaWiki endpoint or certificate. USE_BIOMETRIC and USE_FINGERPRINT are merged in by
     // androidx.biometric. androidx.core declares and requests the app's own signature-level
     // DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION, added per variant below because it carries the
     // application id. Anything else fails the build.
@@ -329,6 +351,7 @@ androidComponents {
         "android.permission.WAKE_LOCK",
         "android.permission.RECEIVE_BOOT_COMPLETED",
         "android.permission.INTERNET",
+        "android.permission.ACCESS_LOCAL_NETWORK",
         "android.permission.USE_BIOMETRIC",
         "android.permission.USE_FINGERPRINT",
     )

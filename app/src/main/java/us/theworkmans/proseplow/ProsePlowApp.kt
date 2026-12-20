@@ -34,6 +34,7 @@ import us.theworkmans.proseplow.core.engine.InferenceEngine
 import us.theworkmans.proseplow.core.engine.LlamaEngine
 import us.theworkmans.proseplow.core.terms.Terms
 import us.theworkmans.proseplow.core.terms.TermsFlow
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.data.BuildIdentity
 import us.theworkmans.proseplow.data.ExpiredFiles
 import us.theworkmans.proseplow.data.FreeSpace
@@ -57,6 +58,7 @@ import us.theworkmans.proseplow.security.ScreenshotAllowance
 import us.theworkmans.proseplow.security.TrustedClock
 import us.theworkmans.proseplow.terms.TermsText
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The application object. It only holds the [container]; nothing is created until the activity
@@ -245,7 +247,13 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
         clock = clock,
         // The models offered are the ones whose files this build really carries, asked at every unlock.
         openSession = { cipher, copies ->
-            var openedSession: AppSession? = null
+            val openedSession = AtomicReference<AppSession?>(null)
+            val wikipediaClient = WikipediaHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                endpoint = { openedSession.get()?.wikipediaEndpoint() ?: WikipediaEndpoint.DEFAULT },
+                contactEmail = { openedSession.get()?.wikipediaContactEmail() },
+                trustedCertificates = { openedSession.get()?.trustedCertificates().orEmpty() },
+            )
             AppSession(
                 cipher, layout, engine, NativeEngine.availableModels(app),
                 clock = MessageClock { trustedClock.nowMillis() },
@@ -256,8 +264,10 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
                 lockedKeepModelMemory = copies.keepModelMemory,
                 memoryFiles = modelMemory,
                 memoryPlatform = modelMemoryPlatform(),
-                wikipediaTransport = WikipediaHttpClient(Dispatchers.IO) { openedSession?.wikipediaContactEmail() },
-            ).also { openedSession = it }
+                wikipediaTransport = wikipediaClient,
+                wikipediaTransportFactory = wikipediaClient,
+                certificateFetcher = wikipediaClient,
+            ).also { openedSession.set(it) }
         },
         biometricStatus = {
             // Only "none enrolled" removes fingerprint unlock; NO_HARDWARE, HW_UNAVAILABLE,

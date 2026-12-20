@@ -47,6 +47,7 @@ import us.theworkmans.proseplow.core.model.SamplingParams
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
 import us.theworkmans.proseplow.core.tools.ToolExecutor
+import us.theworkmans.proseplow.core.wikipedia.WikipediaTools
 import us.theworkmans.proseplow.data.CoalescingWriter
 import us.theworkmans.proseplow.data.MemoryConversation
 import us.theworkmans.proseplow.data.MemoryConversations
@@ -740,7 +741,7 @@ class ChatController(
 
     /** The session [sessionId] if a reply may be asked for in it now. */
     private fun sendable(sessionId: String): ChatSession? =
-        usable(sessionId)?.takeIf { !it.isGenerating && models.any { model -> model.id == it.modelId } }
+        usable(sessionId)?.takeIf { running?.sessionId != sessionId && !it.isGenerating && models.any { model -> model.id == it.modelId } }
 
     /**
      * What is stored of [text] the user sends in [session]: without the blanks around it for a
@@ -1131,7 +1132,11 @@ class ChatController(
                 } else {
                     for (call in parsed.calls) {
                         if (closed || finishingOnly || running !== reply) break
-                        val activity = if (call.name.startsWith("wiki_")) ToolActivity.WIKIPEDIA else ToolActivity.MARKDOWN_FILES
+                        val activity = if (call.name.startsWith("wiki_") || call.name == WikipediaTools.SAVE_ARTICLE_TO_LOCAL_STORAGE) {
+                            ToolActivity.WIKIPEDIA
+                        } else {
+                            ToolActivity.MARKDOWN_FILES
+                        }
                         phase(reply, TurnPhase.UsingTool(activity))
                         val result = withContext(ioDispatcher) { activeTools.execute(call) }
                         if (closed || finishingOnly || running !== reply) break

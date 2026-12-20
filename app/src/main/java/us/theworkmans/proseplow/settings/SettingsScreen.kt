@@ -37,6 +37,7 @@ import us.theworkmans.proseplow.BuildConfig
 import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.chat.modelName
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.wikipedia.WikipediaProbeStatus
 import us.theworkmans.proseplow.data.SettingsStore
 import us.theworkmans.proseplow.lock.SecuritySettingsSection
 import us.theworkmans.proseplow.lock.SecurityViewModel
@@ -55,12 +56,18 @@ import us.theworkmans.proseplow.ui.SectionTitle
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     security: SecurityViewModel,
+    probeStatus: WikipediaProbeStatus = WikipediaProbeStatus.Idle,
+    probeQuery: String = BuildConfig.WIKIPEDIA_PROBE_QUERY,
+    onRetestEndpoint: () -> Unit = {},
+    trustedCertificateCount: Int = 0,
     onBack: () -> Unit,
     onOpenModel: (modelId: String) -> Unit,
+    onOpenTrustedCertificates: () -> Unit = {},
     onOpenAbout: () -> Unit,
 ) {
     val loadIssue by viewModel.loadIssue.collectAsStateWithLifecycle()
     val stored by viewModel.stored.collectAsStateWithLifecycle()
+    val emailPrompt by viewModel.wikipediaEmailPrompt.collectAsStateWithLifecycle()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -110,6 +117,17 @@ fun SettingsScreen(
                 ModelRow(model, viewModel.summary(model, stored), onOpen = { onOpenModel(model.id) })
             }
 
+            SectionTitle(stringResource(R.string.section_wikipedia))
+            WikipediaSettingsSection(
+                viewModel = viewModel,
+                stored = stored,
+                probeStatus = probeStatus,
+                probeQuery = probeQuery,
+                onRetestEndpoint = onRetestEndpoint,
+                trustedCertificateCount = trustedCertificateCount,
+                onOpenTrustedCertificates = onOpenTrustedCertificates,
+            )
+
             SectionTitle(stringResource(R.string.section_security))
             SecuritySettingsSection(security)
 
@@ -120,6 +138,18 @@ fun SettingsScreen(
             )
             OutlinedButton(onClick = onOpenAbout) { Text(stringResource(R.string.about_open)) }
         }
+    }
+    emailPrompt?.let { prompt ->
+        WikipediaEmailDialog(
+            prompt = prompt,
+            currentEmail = stored.wikipediaEmail,
+            history = stored.wikipediaEmailHistory,
+            onSaveAndEnable = { id, email -> viewModel.saveWikipediaEmailAndEnable(id, email) },
+            onEnableWithoutEmail = viewModel::enableWikipediaWithoutEmail,
+            onSaveEdit = { email -> viewModel.saveWikipediaEmail(email) },
+            onClearEmail = viewModel::clearWikipediaEmail,
+            onDismiss = viewModel::dismissWikipediaEmailPrompt,
+        )
     }
 }
 

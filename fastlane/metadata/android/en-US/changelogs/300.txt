@@ -1,0 +1,3 @@
+* Global Wikipedia MediaWiki endpoint setting (en.wikipedia.org by default, or self-hosted HTTP/HTTPS servers including Android 17 local-network support) with live two-step search and article connection check.
+* Trusted certificates panel to fetch, inspect, trust and remove self-signed TLS leaf certificates pinned strictly to host:port and stored encrypted.
+* New save_article_to_local_storage tool for Qwen3.5 0.8B to save full rendered Wikipedia articles straight into encrypted .md files.

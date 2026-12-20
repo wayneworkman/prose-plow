@@ -2,13 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- The six permissions below are everything the app asks for: four let an answer be finished
+    <!-- The seven permissions below are everything the app asks for: four let an answer be finished
          while the app is not on screen, one keeps the background maintenance job scheduled across
-         restarts of the phone, and INTERNET is used solely by network/WikipediaHttpClient.kt when
-         a model's Wikipedia tool is switched on (off by default; confined to en.wikipedia.org by
-         res/xml/network_security_config.xml). Together with the few that libraries merge in they
-         are held to an allow-list by the verify*Manifest tasks in app/build.gradle.kts, which fail
-         the build on anything else. -->
+         restarts of the phone, INTERNET is used solely by network/WikipediaHttpClient.kt when a
+         model's Wikipedia tool is switched on (off by default; confined to the configured MediaWiki
+         endpoint, defaulting to https://en.wikipedia.org) or when inspecting a TLS certificate in
+         Settings, and ACCESS_LOCAL_NETWORK lets Android 17 reach a user-configured local-network
+         MediaWiki server when granted. Together with the few that libraries merge in they are held
+         to an allow-list by the verify*Manifest tasks in app/build.gradle.kts, which fail the build
+         on anything else. -->
 
     <!-- The answer service: a foreground service, of the "special use" type on Android 14 and
          later (see the service below). -->
@@ -24,9 +26,13 @@
          boot: the platform's job scheduler does. Used only while "Background maintenance" is on;
          with it off the job is cancelled. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Used solely by network/WikipediaHttpClient.kt for HTTPS GET requests to en.wikipedia.org
-         while a model's Wikipedia tool is turned on (off by default). -->
+    <!-- Used solely by network/WikipediaHttpClient.kt for MediaWiki API GET requests to the
+         configured Wikipedia endpoint while a model's Wikipedia tool is turned on (off by default),
+         and for user-initiated TLS certificate inspection in Trusted certificates. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android 17 runtime permission requested only when the user configures or inspects a
+         local-network (Wi-Fi / LAN) MediaWiki endpoint or TLS certificate. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <application
         android:name=".ProsePlowApp"

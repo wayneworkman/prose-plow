@@ -1,21 +1,21 @@
-Prose Plow runs small language models on the phone. Models ship inside the app and run on the phone's processor via llama.cpp. Nothing is downloaded at runtime; chats and shared Markdown files are stored encrypted behind a mandatory lock, and nothing leaves the phone unless you turn on Wikipedia for a model (which sends only its lookups to en.wikipedia.org).
+Prose Plow runs small language models on the phone via llama.cpp. Models ship inside the APK; nothing is downloaded at runtime. Chats, shared Markdown files and trusted TLS certificates are stored encrypted behind a mandatory lock, and nothing leaves the phone unless Wikipedia is turned on for a model (sending only its lookups to the configured MediaWiki endpoint, en.wikipedia.org by default).
 
 <b>Chats</b>
 * Several chats, listed in a drawer.
 * Switchable model per chat; every answer names the model that wrote it.
 * Stop, regenerate, or continue a reply after a stop or length limit; edit earlier messages.
 * Per-model settings: temperature, longest reply, context size, optional tools, and system prompt where supported.
-* Optional tools for Qwen3.5 0.8B (off by default): encrypted Markdown (.md) files in a shared app workspace (with a built-in explorer, plain-text editor, and .md/.tar import and .tar export), and English Wikipedia search and Markdown reading over HTTPS to en.wikipedia.org.
+* Optional Qwen3.5 0.8B tools (off by default): encrypted Markdown (.md) workspace (explorer, plain-text editor, .md/.tar import and .tar export), Wikipedia search/reading via en.wikipedia.org or a self-hosted HTTP/HTTPS MediaWiki server (with live connection check and encrypted host:port self-signed TLS certificate pinning), and direct Wikipedia-to-.md saving.
 * Markdown answers with copy buttons and full-conversation copy; images are never loaded, and links ask before opening.
 * Messages expire after 7 days by default (adjustable, or never).
 
 <b>Lock and encryption</b>
-* Permissions cover fingerprint unlock; a foreground service finishing answers out of sight and keeping the lock on time (notifications never show chat text); processor wake lock; scheduling expired-message cleanup across restarts; and HTTPS to en.wikipedia.org when Wikipedia is on.
-* Chats, drafts, shared Markdown files and settings are stored encrypted (AES-256-GCM).
+* Permissions cover fingerprint unlock; a foreground service finishing answers out of sight and keeping the lock on time (notifications never show chat text); processor wake lock; expired-message cleanup across restarts; and network / Android 17 local-network access used solely for the configured Wikipedia endpoint or TLS certificate inspection in Settings.
+* Chats, drafts, shared Markdown files, trusted TLS certificates and settings are stored encrypted (AES-256-GCM).
 * The lock is mandatory. The first start asks for a passphrase of at least 10 characters that is not only digits, so a PIN is refused.
 * Unlocking is by that passphrase or, if you turn it on, by fingerprint, which cannot fall back to the phone's PIN, pattern or password.
-* The app locks at every start and after the time in the background you choose (1 minute by default). An answer under way is finished behind the lock, for at most 10 minutes, unless you turn that off.
-* What the model has read of the last conversation is saved, encrypted, so that after unlocking it need not read it all again. This can be turned off.
+* The app locks at every start and after your chosen background timeout (1 minute default). An answer under way finishes behind the lock (up to 10 minutes) unless turned off.
+* Saved conversation memory is encrypted across locks so the model need not re-read everything (can be turned off).
 * A forgotten passphrase cannot be recovered; "Reset app data" deletes everything.
 * Screenshots and screen recordings are blocked. On Android 13 and later, "Allow screenshots for 10 minutes" lifts that for a while and is never stored.
 * Every text field asks the keyboard not to learn from what is typed, which a keyboard may ignore.

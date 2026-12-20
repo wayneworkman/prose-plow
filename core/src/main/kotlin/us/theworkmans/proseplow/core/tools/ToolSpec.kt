@@ -21,8 +21,8 @@ import us.theworkmans.proseplow.core.wikipedia.WikipediaUrl
  *
  * @property markdownFiles access to the shared encrypted Markdown file vault (`list_files`,
  *   `grep_files`, `read_file`, `write_file`, `edit_file`, `delete_file`).
- * @property wikipedia access to English Wikipedia over HTTPS (`wiki_search`, `wiki_grep`,
- *   `wiki_read`).
+ * @property wikipedia access to the configured Wikipedia endpoint (`wiki_search`, `wiki_grep`,
+ *   `wiki_read`; and `save_article_to_local_storage` when [markdownFiles] is also enabled).
  */
 @Serializable
 data class ModelTools(
@@ -187,6 +187,9 @@ object QwenToolFormat {
             "\n- NEVER guess Wikipedia article titles from memory and NEVER write raw wikipedia.org URLs or Markdown links to Wikipedia in your reply; the app attaches verified Wikipedia source links automatically" +
             "\n- When answering a follow-up question using Wikipedia articles already read earlier in this conversation, list the exact article titles you relied on at the very end of your reply inside <sources>Title 1 | Title 2</sources> (omit <sources> if your reply did not use them)"
 
+    private const val SAVE_ARTICLE_TRAILER_RULE =
+        "\n- When asked to save or store a Wikipedia article locally, call save_article_to_local_storage (after wiki_search if you need the exact title) instead of reading and rewriting the article text with write_file"
+
     private const val TOOLS_TRAILER_TAIL = "\n</IMPORTANT>"
 
     private val TOOL_BLOCK_REGEX = Regex("""<tool_call>(.*?)</tool_call>""", RegexOption.DOT_MATCHES_ALL)
@@ -206,6 +209,7 @@ object QwenToolFormat {
     fun renderSystemPreamble(tools: List<ToolDefinition>): String? {
         if (tools.isEmpty()) return null
         val hasWikipedia = tools.any { it.name.startsWith("wiki_") }
+        val hasSaveArticle = tools.any { it.name == "save_article_to_local_storage" }
         return buildString {
             append(TOOLS_HEADER)
             for (tool in tools) {
@@ -214,6 +218,7 @@ object QwenToolFormat {
             }
             append(TOOLS_TRAILER_HEAD)
             if (hasWikipedia) append(WIKIPEDIA_TRAILER_RULES)
+            if (hasSaveArticle) append(SAVE_ARTICLE_TRAILER_RULE)
             append(TOOLS_TRAILER_TAIL)
         }
     }

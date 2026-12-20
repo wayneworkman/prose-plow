@@ -17,12 +17,27 @@ class SessionToolExecutor(
     override val definitions: List<ToolDefinition> = buildList {
         if (enabled.markdownFiles && markdownTools != null) addAll(markdownTools.definitions)
         if (enabled.wikipedia && wikipediaTools != null) addAll(wikipediaTools.definitions)
+        if (enabled.markdownFiles && markdownTools != null && enabled.wikipedia && wikipediaTools != null) {
+            add(wikipediaTools.saveArticleDefinition)
+        }
     }
 
     /** The Qwen3.5 `# Tools ... </IMPORTANT>` system block for [definitions], or null when no tools are active. */
     val extraSystemText: String? = QwenToolFormat.renderSystemPreamble(definitions)
 
     override suspend fun execute(call: ToolCall): ToolResult {
+        if (call.name == WikipediaTools.SAVE_ARTICLE_TO_LOCAL_STORAGE) {
+            if (enabled.markdownFiles && markdownTools != null && enabled.wikipedia && wikipediaTools != null) {
+                return wikipediaTools.saveArticleToLocalStorage(call.arguments, markdownTools.vault)
+            }
+            val available = definitions.map { it.name }
+            val hint = if (available.isEmpty()) "No tools are enabled." else "Enabled tools: ${available.joinToString(", ")}."
+            return ToolResult(
+                output = "Error: tool '${call.name}' requires both 'Markdown files' and 'Wikipedia' tools to be enabled. $hint",
+                summary = "${call.name} (unavailable)",
+                isError = true,
+            )
+        }
         if (enabled.markdownFiles && markdownTools != null && markdownTools.handles(call.name)) {
             return markdownTools.execute(call)
         }

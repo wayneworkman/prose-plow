@@ -20,6 +20,7 @@ import us.theworkmans.proseplow.core.model.ReplyLength
 import us.theworkmans.proseplow.core.model.SamplingParams
 import us.theworkmans.proseplow.core.tools.ModelTools
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEmail
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.security.KeyDestroyedException
 import java.io.IOException
 
@@ -101,6 +102,7 @@ data class AppSettings(
     val systemPrompts: Map<String, String> = emptyMap(),
     val modelOverrides: Map<String, ModelOverrides> = emptyMap(),
     val modelTools: Map<String, ModelTools> = emptyMap(),
+    val wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
     val wikipediaEmail: String = "",
     val wikipediaEmailHistory: List<String> = emptyList(),
     val notificationsAsked: Boolean = false,
@@ -183,6 +185,10 @@ data class AppSettings(
         return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
     }
 
+    /** These settings with [endpoint] as the global MediaWiki endpoint for all models with Wikipedia turned on. */
+    fun withWikipediaEndpoint(endpoint: WikipediaEndpoint): AppSettings =
+        if (wikipediaEndpoint == endpoint) this else copy(wikipediaEndpoint = endpoint)
+
     /**
      * These settings with [email] as the optional Wikipedia `User-Agent` contact address. Blank
      * clears the active address while keeping [wikipediaEmailHistory] for future selection; a valid
@@ -203,9 +209,10 @@ data class AppSettings(
         return copy(wikipediaEmail = normalized, wikipediaEmailHistory = updatedHistory)
     }
 
-    /** Says which models have a prompt and whether an email is set, never their text: neither may end up in a log. */
+    /** Says which models have a prompt and whether a custom endpoint or email is set, never their text: none may end up in a log. */
     override fun toString(): String =
         "AppSettings(systemPrompts for ${systemPrompts.keys}, modelOverrides=$modelOverrides, modelTools=$modelTools, " +
+            "wikipediaCustomEndpoint=${!wikipediaEndpoint.isDefault}, " +
             "wikipediaEmailSet=${wikipediaEmail.isNotEmpty()}, wikipediaEmailHistoryCount=${wikipediaEmailHistory.size}, " +
             "notificationsAsked=$notificationsAsked, messageLifetime=$messageLifetime, keepModelMemory=$keepModelMemory)"
 }
@@ -309,6 +316,9 @@ object SettingsCodec {
                     }
                 }
             }
+            if (!settings.wikipediaEndpoint.isDefault) {
+                put("wikipediaEndpoint", settings.wikipediaEndpoint.baseUrl)
+            }
             if (settings.wikipediaEmail.isNotEmpty()) {
                 put("wikipediaEmail", settings.wikipediaEmail)
             }
@@ -407,6 +417,16 @@ object SettingsCodec {
             }
             else -> skipped++
         }
+        var wikipediaEndpoint = WikipediaEndpoint.DEFAULT
+        val storedWikiEndpoint = stored["wikipediaEndpoint"]
+        if (storedWikiEndpoint != null) {
+            val rawEndpoint = (storedWikiEndpoint as? JsonPrimitive)?.takeIf { it.isString }?.content
+            when (val parsed = rawEndpoint?.let(WikipediaEndpoint::parse)) {
+                WikipediaEndpoint.Parsed.Default -> wikipediaEndpoint = WikipediaEndpoint.DEFAULT
+                is WikipediaEndpoint.Parsed.Valid -> wikipediaEndpoint = parsed.endpoint
+                null, is WikipediaEndpoint.Parsed.Invalid -> skipped++
+            }
+        }
         var wikipediaEmail = ""
         val storedWikiEmail = stored["wikipediaEmail"]
         if (storedWikiEmail != null) {
@@ -474,6 +494,7 @@ object SettingsCodec {
                 systemPrompts = prompts,
                 modelOverrides = overrides,
                 modelTools = tools,
+                wikipediaEndpoint = wikipediaEndpoint,
                 wikipediaEmail = wikipediaEmail,
                 wikipediaEmailHistory = wikipediaEmailHistory,
                 notificationsAsked = asked,
@@ -537,6 +558,9 @@ class SettingsStore private constructor(
         if (updated == current) return
         _settings.value = updated
         writer.submit(WRITER_KEY, urgent) { file.write(SettingsCodec.encode(updated).toByteArray(Charsets.UTF_8)) }
+        if (updated.wikipediaEndpoint != current.wikipediaEndpoint) {
+            wikipediaEndpointChanged()
+        }
         if (updated.systemPrompts != current.systemPrompts || updated.modelTools != current.modelTools) {
             val candidates = current.systemPrompts.keys + updated.systemPrompts.keys + current.modelTools.keys + updated.modelTools.keys
             val changed = candidates.filter {
@@ -544,6 +568,14 @@ class SettingsStore private constructor(
             }
             for (modelId in changed) systemPromptChanged(modelId)
         }
+    }
+
+    /** Told whenever the global Wikipedia endpoint changes so any in-memory article cache is cleared at once. */
+    private var wikipediaEndpointChanged: () -> Unit = {}
+
+    @Synchronized
+    fun whenWikipediaEndpointChanges(action: () -> Unit) {
+        wikipediaEndpointChanged = action
     }
 
     /** Told of every change of a model's system prompt; see [whenSystemPromptChanges]. */

@@ -1,6 +1,9 @@
 package us.theworkmans.proseplow.settings
 
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -9,6 +12,7 @@ import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.model.ReplyLength
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEmail
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.data.AppSettings
 import us.theworkmans.proseplow.data.SettingsStore
 import java.text.DecimalFormatSymbols
@@ -84,6 +88,45 @@ class SettingsViewModel(
 
     /** Set when the stored settings could not be read completely, until the user has been told. */
     val loadIssue: StateFlow<SettingsStore.LoadIssue?> = settings.loadIssue
+
+    /**
+     * Text in the global Wikipedia endpoint field; empty when [WikipediaEndpoint.DEFAULT]
+     * (`https://en.wikipedia.org`) applies.
+     */
+    var wikipediaEndpointText: String by mutableStateOf(
+        settings.settings.value.wikipediaEndpoint.let { if (it.isDefault) "" else it.baseUrl },
+    )
+        private set
+
+    /** True when [wikipediaEndpointText] is neither empty nor a valid `http://` or `https://` MediaWiki address. */
+    val wikipediaEndpointInvalid: Boolean
+        get() = WikipediaEndpoint.parse(wikipediaEndpointText) is WikipediaEndpoint.Parsed.Invalid
+
+    /**
+     * The global Wikipedia endpoint field was edited. The typed text stays as entered; a valid
+     * endpoint (or blank for the default) is stored and takes effect at once, while an invalid
+     * entry leaves the last valid endpoint stored and in use.
+     */
+    fun onWikipediaEndpointChange(text: String) {
+        wikipediaEndpointText = text
+        when (val parsed = WikipediaEndpoint.parse(text)) {
+            WikipediaEndpoint.Parsed.Default ->
+                settings.update { it.withWikipediaEndpoint(WikipediaEndpoint.DEFAULT) }
+            is WikipediaEndpoint.Parsed.Valid ->
+                settings.update { it.withWikipediaEndpoint(parsed.endpoint) }
+            is WikipediaEndpoint.Parsed.Invalid -> Unit
+        }
+    }
+
+    /** Restores the global Wikipedia endpoint to `https://en.wikipedia.org` in one tap. */
+    fun useDefaultWikipediaEndpoint() {
+        wikipediaEndpointText = ""
+        settings.update(urgent = true) { it.withWikipediaEndpoint(WikipediaEndpoint.DEFAULT) }
+    }
+
+    /** True when the endpoint field has typed text or a non-default endpoint is stored. */
+    fun canResetWikipediaEndpoint(stored: AppSettings): Boolean =
+        wikipediaEndpointText.isNotEmpty() || !stored.wikipediaEndpoint.isDefault
 
     /** The text in the system prompt field of [modelId]. */
     fun systemPrompt(modelId: String): String = prompts[modelId].orEmpty()
@@ -283,13 +326,15 @@ class SettingsViewModel(
     val wikipediaEmailPrompt: StateFlow<WikipediaEmailPrompt?> = _wikipediaEmailPrompt.asStateFlow()
 
     /**
-     * Handles a tap on the Wikipedia switch in the UI: turning off or turning on when a contact
-     * email is already saved takes effect at once; turning on with no active email opens the
-     * optional contact-email prompt first.
+     * Handles a tap on the Wikipedia switch in the UI: turning off, turning on while a custom
+     * Wikipedia endpoint is configured, or turning on when a contact email is already saved takes
+     * effect at once; turning on for `en.wikipedia.org` with no active email opens the optional
+     * contact-email prompt first.
      */
     fun onWikipediaSwitchTap(modelId: String, enabled: Boolean) {
         if (models.none { it.id == modelId && it.supportsTools }) return
-        if (!enabled || settings.settings.value.wikipediaEmail.isNotEmpty()) {
+        val current = settings.settings.value
+        if (!enabled || !current.wikipediaEndpoint.isDefault || current.wikipediaEmail.isNotEmpty()) {
             onWikipediaChange(modelId, enabled)
         } else {
             _wikipediaEmailPrompt.value = WikipediaEmailPrompt.Enabling(modelId)

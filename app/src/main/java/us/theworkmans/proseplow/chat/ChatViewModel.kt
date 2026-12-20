@@ -21,6 +21,7 @@ import us.theworkmans.proseplow.core.chat.toChatError
 import us.theworkmans.proseplow.core.engine.EngineState
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.data.SettingsStore
 
 /** What the reply that is being written in the chat on screen is waiting for. */
@@ -83,6 +84,7 @@ data class ChatUiState(
     val writeFailure: String? = null,
     val settingsIssue: SettingsStore.LoadIssue? = null,
     val wikipediaEnabledModels: Set<String> = emptySet(),
+    val wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
 ) {
     /** The chat on screen, or null when it is one that cannot be read. */
     val session: ChatSession? get() = (chat.open as? OpenChat.Ready)?.session
@@ -94,8 +96,8 @@ data class ChatUiState(
             return id in wikipediaEnabledModels && chat.models.any { it.id == id && it.supportsTools }
         }
 
-    /** True while a reply is being written in the chat on screen. */
-    val generating: Boolean get() = session?.isGenerating == true
+    /** True while a reply or one of its tool steps is running in the chat on screen. */
+    val generating: Boolean get() = session?.isGenerating == true || chat.turn?.sessionId == chat.open.id
 
     /** True when the chat on screen can take a message: it is readable and its model is in this build. */
     val canWrite: Boolean get() = session?.let { chat.offers(it.modelId) } == true
@@ -148,7 +150,7 @@ data class ChatUiState(
     val offerRetry: Boolean
         get() {
             val session = session ?: return false
-            if (session.isGenerating || session.error != null || !canWrite) return false
+            if (generating || session.error != null || !canWrite) return false
             val last = session.messages.lastOrNull() ?: return false
             return last.role == Role.USER || last.role == Role.TOOL ||
                 (last.status != MessageStatus.STREAMING && PromptWhitespace.isBlank(QwenToolFormat.stripToolCalls(last.text)))
@@ -185,7 +187,7 @@ class ChatViewModel(
 
     val state: StateFlow<ChatUiState> = combine(controller.state, local, writeFailure, settings.loadIssue, settings.settings) { chat, local, failure, issue, stored ->
         val wikiModels = stored.modelTools.filterValues { it.wikipedia }.keys
-        ChatUiState(chat, local.editingMessageId, local.deleteRequest, local.linkRequest, failure, issue, wikiModels)
+        ChatUiState(chat, local.editingMessageId, local.deleteRequest, local.linkRequest, failure, issue, wikiModels, stored.wikipediaEndpoint)
     }.stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
@@ -194,6 +196,7 @@ class ChatViewModel(
             writeFailure = writeFailure.value,
             settingsIssue = settings.loadIssue.value,
             wikipediaEnabledModels = settings.settings.value.modelTools.filterValues { it.wikipedia }.keys,
+            wikipediaEndpoint = settings.settings.value.wikipediaEndpoint,
         ),
     )
 
@@ -268,8 +271,9 @@ class ChatViewModel(
      * chat's unsent draft is left alone and comes back when the edit is sent or cancelled.
      */
     fun startEdit(messageId: String) {
-        val session = (controller.state.value.open as? OpenChat.Ready)?.session ?: return
-        if (session.isGenerating) return
+        val chat = controller.state.value
+        val session = (chat.open as? OpenChat.Ready)?.session ?: return
+        if (session.isGenerating || chat.turn?.sessionId == session.id) return
         val message = session.messages.firstOrNull { it.id == messageId && it.role == Role.USER } ?: return
         local.update { it.copy(editingMessageId = messageId) }
         inputText = message.text

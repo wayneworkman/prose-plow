@@ -1,5 +1,6 @@
 package us.theworkmans.proseplow.chat
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -23,16 +24,23 @@ import us.theworkmans.proseplow.close
 import us.theworkmans.proseplow.core.chat.MessageStatus
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.chat.WikiSource
+import us.theworkmans.proseplow.core.chat.ConversationTranscript
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.prompt.PromptRole
 import us.theworkmans.proseplow.core.tools.ModelTools
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
+import us.theworkmans.proseplow.core.wikipedia.CertificateInspector
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransport
 import us.theworkmans.proseplow.network.WikipediaHttpClient
 import us.theworkmans.proseplow.openSession
 import us.theworkmans.proseplow.settings.SettingsViewModel
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * End-to-end tests of per-model tool settings, multi-step tool execution, shared Markdown vault
@@ -316,6 +324,280 @@ class ToolChatTest {
         )
         assertThrows(IOException::class.java) {
             WikipediaHttpClient.readBoundedUtf8(ByteArrayInputStream(multiBytes), maxBytes = multiBytes.size - 1)
+        }
+    }
+
+    @Test
+    fun customWikipediaEndpointEvictsArticleCachePreservesPastMessageSourcesHidesEmailAndPersistsWithTrustedCerts() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            var parseFetches = 0
+            var currentBodyText = "Public Wikipedia body."
+            val app = SessionFixture(temp.root, testScheduler)
+            app.wikipediaTransport = WikipediaTransport { params ->
+                when (params["action"]) {
+                    "parse" -> {
+                        parseFetches++
+                        """{"parse":{"title":"Alphabet","displaytitle":"Alphabet","revid":$parseFetches,"text":"<div class=\"mw-parser-output\"><p>$currentBodyText</p></div>"}}"""
+                    }
+                    else -> error("unexpected action: ${params["action"]}")
+                }
+            }
+
+            var session = app.open()
+            runCurrent()
+            val settingsVm = SettingsViewModel(session.settings, session.models)
+            assertTrue(settingsVm.saveWikipediaEmailAndEnable(qwen.id, "reader@example.org"))
+            assertEquals("reader@example.org", session.wikipediaContactEmail())
+
+            val chatVm = ChatViewModel(session.chat, session.settings, MutableStateFlow(null), {})
+            runCurrent()
+            assertEquals(WikipediaEndpoint.DEFAULT, chatVm.state.value.wikipediaEndpoint)
+
+            val chatId = session.openSession.id
+            if (session.openSession.modelId != qwen.id) {
+                session.chat.selectModel(chatId, qwen.id)
+                runCurrent()
+            }
+
+            // Turn 1 under default en.wikipedia.org: reads Alphabet and attaches https://en.wikipedia.org/wiki/Alphabet.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=wiki_read>\n<parameter=title>\nAlphabet\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("From English Wikipedia."))
+            session.chat.send(chatId, "Read Alphabet")
+            runCurrent()
+            assertEquals(1, parseFetches)
+            val firstReply = session.openSession.messages.last { it.role == Role.ASSISTANT }
+            assertEquals(listOf(WikiSource("Alphabet", "https://en.wikipedia.org/wiki/Alphabet")), firstReply.sources)
+
+            // Switch to custom HTTPS endpoint: contact email is hidden from outbound requests,
+            // ChatViewModel reflects the new endpoint, and in-memory WikipediaService cache is evicted.
+            currentBodyText = "Self-hosted mirror body."
+            settingsVm.onWikipediaEndpointChange("https://192.168.1.89:8443/wiki/Main_Page")
+            runCurrent()
+            assertEquals("https://192.168.1.89:8443", session.wikipediaEndpoint().baseUrl)
+            assertEquals("https://192.168.1.89:8443", chatVm.state.value.wikipediaEndpoint.baseUrl)
+            assertNull("contact email must never be sent to custom endpoints", session.wikipediaContactEmail())
+            assertEquals("reader@example.org", session.settings.settings.value.wikipediaEmail)
+
+            // Turn 2 reads the same title "Alphabet": cache was cleared so transport is queried again,
+            // new reply gets 192.168.1.89:8443 source URL, and Turn 1 keeps its en.wikipedia.org source URL.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=wiki_read>\n<parameter=title>\nAlphabet\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("From local mirror."))
+            session.chat.send(chatId, "Read Alphabet again")
+            runCurrent()
+            assertEquals("endpoint change must evict cached articles", 2, parseFetches)
+            val assistantReplies = session.openSession.messages.filter { it.role == Role.ASSISTANT && it.sources.isNotEmpty() }
+            assertEquals(2, assistantReplies.size)
+            assertEquals("https://en.wikipedia.org/wiki/Alphabet", assistantReplies[0].sources.single().url)
+            assertEquals("https://192.168.1.89:8443/wiki/Alphabet", assistantReplies[1].sources.single().url)
+
+            val transcript = ConversationTranscript.format(session.openSession).orEmpty()
+            assertTrue("https://en.wikipedia.org/wiki/Alphabet" in transcript)
+            assertTrue("https://192.168.1.89:8443/wiki/Alphabet" in transcript)
+
+            // Pin a self-signed certificate in the session store, close, verify no plaintext on disk, and reopen.
+            val ksFile = File(temp.root, "session-cert.p12")
+            val javaHome = System.getProperty("java.home")
+            val keytool = File(javaHome, "bin/keytool").takeIf { it.isFile }?.absolutePath ?: "keytool"
+            val proc = ProcessBuilder(
+                keytool, "-genkeypair", "-alias", "srv", "-keyalg", "RSA", "-keysize", "2048",
+                "-sigalg", "SHA256withRSA", "-storetype", "PKCS12",
+                "-keystore", ksFile.absolutePath, "-storepass", "changeit", "-keypass", "changeit",
+                "-dname", "CN=192.168.1.89", "-validity", "30",
+            ).redirectErrorStream(true).start()
+            assertEquals(0, proc.waitFor())
+            val ks = KeyStore.getInstance("PKCS12")
+            ksFile.inputStream().use { ks.load(it, "changeit".toCharArray()) }
+            val certDer = (ks.getCertificate("srv") as X509Certificate).encoded
+            val pinned = CertificateInspector.fromDer("192.168.1.89", 8443, 1_700_000_000_000L, certDer)
+            session.trustedCertificateStore.trust(pinned)
+            runCurrent()
+
+            session.close()
+            assertFalse(app.diskContains("192.168.1.89"))
+            assertFalse(app.diskContains("reader@example.org"))
+
+            session = app.open()
+            runCurrent()
+            assertEquals("https://192.168.1.89:8443", session.wikipediaEndpoint().baseUrl)
+            assertEquals(listOf(pinned.key), session.trustedCertificates().map { it.key })
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun saveArticleToLocalStorageWritesRenderedMarkdownDirectlyToEncryptedVaultAndAttachesSource() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val app = SessionFixture(temp.root, testScheduler)
+            app.wikipediaTransport = WikipediaTransport { params ->
+                when (params["action"]) {
+                    "parse" ->
+                        """{"parse":{"title":"Bletchley Park","displaytitle":"Bletchley Park","revid":42,"text":"<div class=\"mw-parser-output\"><p><b>Bletchley Park</b> was the central site for British codebreakers during World War II.</p><h2>Hut 8</h2><p>Naval Enigma cryptanalysis.</p></div>"}}"""
+                    else -> error("unexpected action: ${params["action"]}")
+                }
+            }
+
+            var session = app.open()
+            runCurrent()
+            val settingsVm = SettingsViewModel(session.settings, session.models)
+            settingsVm.onWikipediaEndpointChange("https://192.168.1.50:8443/wiki/")
+            settingsVm.onMarkdownFilesChange(qwen.id, true)
+            settingsVm.onWikipediaChange(qwen.id, true)
+            runCurrent()
+
+            val chatId = session.openSession.id
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=save_article_to_local_storage>\n<parameter=title>\nBletchley Park\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Saved Bletchley Park for offline reading."))
+            session.chat.send(chatId, "Save the Bletchley Park Wikipedia article locally.")
+            runCurrent()
+
+            val savedMarkdown = session.markdownVault.readFile("wikipedia/Bletchley_Park.md")
+            assertNotNull("article Markdown must be written directly to the encrypted vault", savedMarkdown)
+            assertTrue(savedMarkdown!!.startsWith("# Bletchley Park"))
+            assertTrue("## Hut 8" in savedMarkdown)
+            assertTrue("Naval Enigma cryptanalysis." in savedMarkdown)
+
+            val assistantReply = session.openSession.messages.last { it.role == Role.ASSISTANT }
+            assertEquals("Saved Bletchley Park for offline reading.", assistantReply.text)
+            assertEquals(
+                listOf(WikiSource("Bletchley Park", "https://192.168.1.50:8443/wiki/Bletchley_Park")),
+                assistantReply.sources,
+            )
+            val toolMsg = session.openSession.messages.single { it.role == Role.TOOL }
+            assertEquals("save_article_to_local_storage", toolMsg.toolName)
+            assertEquals("Saved 'Bletchley Park' to wikipedia/Bletchley_Park.md", toolMsg.toolSummary)
+            assertFalse(toolMsg.toolFailed)
+
+            // Lock session and confirm neither the virtual path nor article prose exists in plaintext on disk.
+            session.close()
+            assertFalse(app.diskContains("Bletchley_Park"))
+            assertFalse(app.diskContains("Naval Enigma cryptanalysis"))
+
+            session = app.open()
+            runCurrent()
+            assertEquals(savedMarkdown, session.markdownVault.readFile("wikipedia/Bletchley_Park.md"))
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun multiRoundToolPausesNeverFlashOfferRetryKeepTurnGeneratingAndSupportStopMidTool() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            var search1Gate = CompletableDeferred<Unit>()
+            val search2Gate = CompletableDeferred<Unit>()
+            val saveGate = CompletableDeferred<Unit>()
+            var searchCount = 0
+
+            val app = SessionFixture(temp.root, testScheduler)
+            app.wikipediaTransport = WikipediaTransport { params ->
+                when (params["action"]) {
+                    "query" -> {
+                        searchCount++
+                        if (searchCount == 1) {
+                            search1Gate.await()
+                            """{"query":{"search":[]}}"""
+                        } else {
+                            search2Gate.await()
+                            """{"query":{"search":[{"title":"Alan Turing","snippet":"Mathematician"}]}}"""
+                        }
+                    }
+                    "parse" -> {
+                        saveGate.await()
+                        """{"parse":{"title":"Alan Turing","displaytitle":"Alan Turing","revid":7,"text":"<div class=\"mw-parser-output\"><p><b>Alan Turing</b> formalised computation.</p></div>"}}"""
+                    }
+                    else -> error("unexpected action: ${params["action"]}")
+                }
+            }
+
+            val session = app.open()
+            runCurrent()
+            val settingsVm = SettingsViewModel(session.settings, session.models)
+            settingsVm.onMarkdownFilesChange(qwen.id, true)
+            settingsVm.onWikipediaChange(qwen.id, true)
+            val chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+
+            val chatId = session.openSession.id
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=wiki_search>\n<parameter=query>\nTuring typo\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=wiki_search>\n<parameter=query>\nAlan Turing\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=save_article_to_local_storage>\n<parameter=title>\nAlan Turing\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Found and saved Alan Turing."))
+
+            session.chat.send(chatId, "Search Wikipedia for Turing and save the article.")
+            runCurrent()
+
+            // Paused inside search #1: no STREAMING message exists, yet turn stays generating without offerRetry.
+            assertFalse(session.openSession.isGenerating)
+            assertTrue("turn must remain generating during search #1", chatVm.state.value.generating)
+            assertFalse("Try again must never appear during search #1", chatVm.state.value.offerRetry)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.WIKIPEDIA), chatVm.state.value.replyStatus)
+            val firstUserId = session.openSession.messages.first { it.role == Role.USER }.id
+            assertFalse("cannot send while tool is running", session.chat.send(chatId, "Interrupt"))
+            assertFalse("cannot retry while tool is running", session.chat.retry(chatId))
+            chatVm.startEdit(firstUserId)
+            assertNull("cannot start editing while tool is running", chatVm.state.value.editingMessageId)
+
+            // Release search #1 -> pauses inside search #2.
+            search1Gate.complete(Unit)
+            runCurrent()
+            assertFalse(session.openSession.isGenerating)
+            assertTrue("turn must remain generating during search #2", chatVm.state.value.generating)
+            assertFalse("Try again must never appear during search #2", chatVm.state.value.offerRetry)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.WIKIPEDIA), chatVm.state.value.replyStatus)
+
+            // Release search #2 -> pauses inside save_article_to_local_storage.
+            search2Gate.complete(Unit)
+            runCurrent()
+            assertFalse(session.openSession.isGenerating)
+            assertTrue("turn must remain generating during article save", chatVm.state.value.generating)
+            assertFalse("Try again must never appear during article save", chatVm.state.value.offerRetry)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.WIKIPEDIA), chatVm.state.value.replyStatus)
+
+            // Release save -> final assistant prose finishes cleanly.
+            saveGate.complete(Unit)
+            runCurrent()
+            assertFalse(chatVm.state.value.generating)
+            assertFalse(chatVm.state.value.offerRetry)
+            assertNull(chatVm.state.value.replyStatus)
+            assertEquals("Found and saved Alan Turing.", session.openSession.messages.last().text)
+            assertNotNull(session.markdownVault.readFile("wikipedia/Alan_Turing.md"))
+
+            // Pressing Stop explicitly during a tool pause cancels the turn and ONLY THEN offers Try again.
+            searchCount = 0
+            search1Gate = CompletableDeferred()
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=wiki_search>\n<parameter=query>\nSlow query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Run a slow search")
+            runCurrent()
+            assertTrue(chatVm.state.value.generating)
+            assertFalse(chatVm.state.value.offerRetry)
+
+            chatVm.stop()
+            runCurrent()
+            assertFalse(chatVm.state.value.generating)
+            assertTrue("Try again is offered once the user explicitly stops an unfinished tool turn", chatVm.state.value.offerRetry)
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
         }
     }
 }

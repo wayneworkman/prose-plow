@@ -83,8 +83,9 @@ built and is kept apart from everything else.
   fails when name and code disagree.
 - **APP-02** The app holds conversations with small language models that run on the device's
   own processor. By default it opens no network connection at all; only when the user turns on the
-  Wikipedia tool for a model (MSET-23) does the app send that model's English Wikipedia lookups
-  over HTTPS to `en.wikipedia.org` (NOT-01, BUILD-01).
+  Wikipedia tool for a model (MSET-23) does the app send that model's Wikipedia lookups to the
+  configured MediaWiki endpoint (`https://en.wikipedia.org` by default, MSET-24), or fetch a server
+  TLS certificate when explicitly asked in Trusted certificates (STORE-35, NOT-01, BUILD-01).
 - **APP-03** The models are part of the installed app. Which of them an installation offers is
   decided when it is built and is asked again at every unlock: the app offers exactly the bundled
   models of its catalogue whose files it carries, down to none at all (MODEL-02, MODEL-21).
@@ -95,8 +96,8 @@ built and is kept apart from everything else.
     screen, and two failure screens. Nothing of a chat or a setting exists in the interface
     while one of these shows.
   - Unlocked: the chat screen, which is the home screen and carries the list of chats as a
-    drawer; the Markdown files workspace (STORE-34); Settings; a page for each model; About; the
-    third-party notices; the terms that were agreed to (TERMS-16).
+    drawer; the Markdown files workspace (STORE-34); Settings; Trusted certificates (STORE-35); a
+    page for each model; About; the third-party notices; the terms that were agreed to (TERMS-16).
 - **APP-06** The app can be opened from the launcher, from the list of recent apps and by
   tapping one of its two notifications (BG-08). All three lead to the lock screen when the app
   is locked. Nothing else opens it: it registers no share target, no link handler, no widget and
@@ -916,13 +917,19 @@ tests `security/AppLockTest.kt`, `security/AppFilesTest.kt`, `security/LockManag
 
 **Source:** `AppSession.kt` (`DataLayout`), `security/AppFiles.kt`, `security/AtomicFiles.kt`,
 `data/SealedFile.kt`, `data/SealedStreamFile.kt`, `data/CoalescingWriter.kt`,
-`data/SessionStore.kt`, `data/MarkdownFileStore.kt`, `data/SettingsStore.kt`,
+`data/SessionStore.kt`, `data/MarkdownFileStore.kt`, `data/TrustedCertificateStore.kt`,
+`data/SettingsStore.kt`,
 `data/ExpiredFiles.kt`, `data/MemoryStore.kt`, `data/ModelMemoryFiles.kt`,
 `files/MarkdownFilesScreen.kt`, `files/MarkdownFilesViewModel.kt`,
+`settings/TrustedCertificatesScreen.kt`, `settings/TrustedCertificatesViewModel.kt`,
 `core/.../core/tools/MarkdownTools.kt`, `core/.../core/tools/MarkdownTar.kt`,
+`core/.../core/wikipedia/TrustedCertificates.kt`,
 `chat/ChatController.kt` (`keepsSavedMemory`), `app/src/main/res/xml/data_extraction_rules.xml`;
 tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFilesViewModelTest.kt`,
-`core/.../core/tools/MarkdownTarTest.kt`, `security/AppFilesTest.kt`, `security/DurabilityTest.kt`.
+`settings/WikipediaAndCertificatesViewModelTest.kt`,
+`core/.../core/tools/MarkdownTarTest.kt`,
+`core/.../core/wikipedia/WikipediaEndpointAndCertTest.kt`,
+`security/AppFilesTest.kt`, `security/DurabilityTest.kt`.
 
 - **STORE-01** Everything is kept in the app's private storage:
 
@@ -932,7 +939,8 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
   | `session-index.enc` | The list of chats (a summary of each) and which chat was on screen last | Encrypted, purpose `session-index` |
   | `notes/<id>.enc` | One shared Markdown file created in the Markdown files workspace or by a model's file tools (STORE-33, STORE-34): its virtual `.md` path, UTF-8 content and timestamps | Encrypted, purpose `note:<id>` |
   | `note-index.enc` | The index of shared Markdown files and empty folders (STORE-33, STORE-34) | Encrypted, purpose `note-index` |
-  | `settings.enc` | The system prompt of each model; the tools turned on for each model and the optional Wikipedia contact email and its history (MSET-23); the temperature, the longest reply and the size chosen for the context of each model (MSET-22); whether the question about notifications has been asked; and how long messages are kept (SECSET-13) | Encrypted, purpose `settings` |
+  | `trusted-certs.enc` | User-trusted TLS leaf certificates pinned strictly to `host:port` (STORE-35) | Encrypted, purpose `trusted-certs` |
+  | `settings.enc` | The system prompt of each model; the tools turned on for each model, the global Wikipedia MediaWiki endpoint, and the optional Wikipedia contact email and its history (MSET-23, MSET-24); the temperature, the longest reply and the size chosen for the context of each model (MSET-22); whether the question about notifications has been asked; and how long messages are kept (SECSET-13) | Encrypted, purpose `settings` |
   | `kept/*.enc` | Exact copies of files that could not be read completely, made before they were replaced (STORE-09) | Encrypted, as the original was |
   | `model-memory/<chat id>.enc` | The model's saved memory of one conversation, at most one such file (STORE-24), written as STORE-28 describes. The file's last-modified time is the date of the oldest message it was made from | A sealed stream (FMT-21) for the purpose `model-memory:<chat id>`, with the store's header (FMT-22) |
   | `security/lock.json` | The lock configuration (FMT-06), with readable copies of how long messages are kept and of SECSET-15, the trusted time (CHAT-24), and the version of the terms that were accepted with the date and time they were (TERMS-12) | Plain JSON without a secret in the clear |
@@ -946,9 +954,9 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
 - **STORE-03** A chat's id is a random UUID. It names the chat's file, is part of what the
   encryption authenticates, and says nothing about order, number or content. Ids are accepted as
   file names only if they consist of 1 to 64 letters, digits, hyphens and underscores.
-- **STORE-04** Chats, drafts, the list of chats and the settings are only ever written to the
-  disk encrypted. Nothing of them reaches a log, a notification, the state the platform saves
-  for the screens, or a backup.
+- **STORE-04** Chats, drafts, the list of chats, shared Markdown files, user-trusted TLS
+  certificates and the settings are only ever written to the disk encrypted. Nothing of them
+  reaches a log, a notification, the state the platform saves for the screens, or a backup.
 - **STORE-05** A file is replaced atomically: the new content is written to `<name>.tmp`, that
   file is flushed to the disk, renamed over the old one, and the directory is flushed too. A
   stop at any point leaves either the old or the new content, never a mixture. The one
@@ -1225,7 +1233,10 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
   `note-index.enc`. At unlock, entries without a file are dropped and orphan `notes/*.enc` files
   are adopted (mirroring STORE-11). Virtual paths are normalised to NFC, restricted to safe
   relative `.md` paths (at most 6 segments, no `..`, control characters or leading dots), and
-  bounded to 512 KiB per file, 500 files, and 32 MiB across the vault. Markdown files do not
+  bounded to 512 KiB per file, 500 files, and 32 MiB across the vault. When both "Markdown files"
+  and "Wikipedia" are turned on for a model, `save_article_to_local_storage` writes full rendered
+  Wikipedia articles straight into this vault without passing the article body through model
+  generation (MSET-23). Markdown files do not
   expire with SECSET-13; they are deleted by the user (STORE-34), by the `delete_file` tool or by
   a reset (RESET-07).
 - **STORE-34** Markdown files workspace (`files/MarkdownFilesScreen.kt`,
@@ -1266,6 +1277,62 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
     `.tar` archive (`prose-plow-markdown.tar`) via `CreateDocument` and confirms with
     "Exported Markdown files as .tar." Any I/O or validation error outside a dialog reports
     "Could not complete that file action: {detail}".
+- **STORE-35** Encrypted trusted TLS certificates and the Trusted certificates panel
+  (`data/TrustedCertificateStore.kt`, `core/.../core/wikipedia/TrustedCertificates.kt`,
+  `network/WikipediaHttpClient.kt`, `settings/TrustedCertificatesScreen.kt`,
+  `settings/TrustedCertificatesViewModel.kt`). User-trusted TLS leaf certificates are stored
+  encrypted in `trusted-certs.enc` under the purpose `trusted-certs` (AES-256-GCM with
+  purpose-bound AAD, FMT-08) so they cannot be read, modified or injected outside an unlocked
+  session, and are wiped on a reset (RESET-07). Each entry pins the server's exact DER leaf
+  certificate by constant-time SHA-256 digest strictly to the `(host, port)` it was fetched from;
+  for HTTPS requests `WikipediaHttpClient` trusts standard Android system CAs (never OS-wide
+  user-installed CAs) plus any pin matching the exact target `host:port`, building a fresh TLS
+  context per request so removing a certificate stops trusting it at once without TLS session
+  resumption.
+  - Opening "Trusted certificates" from Settings (MSET-24) shows a screen titled
+    "Trusted certificates". If `trusted-certs.enc` could not be read completely at unlock, a notice
+    card titled "Trusted certificates could not be read completely" reads
+    "The stored certificates could not be read, so no custom certificates are trusted. The old file
+    has been kept." when undecryptable or unparseable, or "Some stored certificates could not be
+    read and were left out. The old file has been kept." when partly read (backed up to `kept/`
+    before the next write, STORE-09), dismissed with "OK".
+  - **Fetching and inspecting:** below the explanation "Fetch and inspect a server's TLS certificate
+    before trusting it. Trusted certificates are stored encrypted on this phone and apply only to
+    the exact host and port they were fetched from." stands a URL field labelled "HTTPS address"
+    (placeholder "https://192.168.1.50:8443", trailing clear button "Clear address", accepting full
+    `https://` URLs or `host[:port]` shorthands) and "Fetch certificate" (accompanied by "Cancel",
+    a progress bar and "Fetching certificate…" while connecting). `WikipediaHttpClient` performs a
+    short TLS handshake that aborts inside `checkServerTrusted` as soon as the peer certificate
+    arrives, before any HTTP request line or header is sent. Entering an `http://` URL shows
+    "Enter an https:// address (http:// connections do not use TLS certificates)."; malformed input
+    shows "Enter a valid https:// host or URL."; on Android 17, tapping "Fetch certificate" for a
+    non-Wikimedia host while `ACCESS_LOCAL_NETWORK` has not been granted asks for that permission
+    first, and denying it for a LAN/local address shows
+    "Local network permission is required on Android 17 to reach addresses on your local network.";
+    a connection error shows
+    "Could not fetch certificate: {detail}"; and malformed certificate bytes show
+    "Invalid server certificate: {detail}".
+  - **Inspection card:** when a leaf certificate is captured, a card headed "Fetched certificate"
+    shows any status or warnings first — "Already trusted for {hostPort}." when already pinned,
+    "Warning: this certificate expired on {date}." when expired,
+    "Warning: this certificate is not valid until {date}." when not yet valid, and
+    "Warning: this certificate does not list {host} in its subject names." when the SANs/CN do not
+    match the target host — followed by selectable details: "Host and port: {hostPort}",
+    "Subject: {subject}", "Issuer: {issuer} (self-signed)" when self-issued or "Issuer: {issuer}"
+    otherwise, "Subject alternative names: {names}" or "Subject alternative names: None",
+    "Valid: {notBefore} to {notAfter}", "Public key: {algorithm} ({bits} bits)" or
+    "Public key: {algorithm}", monospace "Serial: {serial}", and monospace
+    "SHA-256: {fingerprint}", with "Reject" (discarding the fetched certificate) and
+    "Trust certificate" (pinning and saving it urgently, warnings included).
+  - **Saved certificates list:** under the heading "Saved certificates", an empty store shows
+    "No custom certificates are trusted." Otherwise batch buttons "Remove selected ({n})" and
+    "Remove all" stand above the cards. Each card has a checkbox described as
+    "Select certificate for {hostPort}", the `host:port`, "Expires {date}" (or "Expired {date}"
+    when past its validity window), "Remove" to delete that single certificate at once, and its
+    selectable "Subject: {subject}" and monospace "SHA-256: {fingerprint}". Tapping "Remove all"
+    opens a confirmation dialog titled "Remove all trusted certificates?" reading
+    "Custom HTTPS endpoints that rely on self-signed certificates will no longer connect until
+    trusted again." with "Cancel" and "Remove all".
 
 ## 11. Chats (CHAT)
 
@@ -1371,7 +1438,9 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
 - **CHAT-21** A chat without messages shows an invitation in place of the conversation: "Start a
   conversation", then "{model} answers on this phone. Nothing you write leaves it." (or, while
   Wikipedia is turned on for the chat's model, "{model} answers on this phone. Wikipedia is on
-  for this model: lookups it makes are sent to en.wikipedia.org."), then the one-sentence
+  for this model: lookups it makes are sent to en.wikipedia.org." under the default endpoint, or
+  "{model} answers on this phone. Wikipedia is on for this model: lookups it makes are sent to
+  {endpoint}." when a custom endpoint is active, MSET-24), then the one-sentence
   description of the model (MODEL-01). When the chat's model cannot answer (it is not in this
   build, the build has no model, or it failed to load) only the first line is shown; the card of
   MODEL-14 to MODEL-16 says why.
@@ -1480,7 +1549,8 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     memory (it starts above zero when part of the conversation was still there, ENG-07);
   - "Writing…";
   - "Using Markdown files…" while a local Markdown file tool runs (MSG-24);
-  - "Reading Wikipedia…" while an English Wikipedia tool runs (MSG-24).
+  - "Reading Wikipedia…" while a Wikipedia tool (`wiki_search`, `wiki_read`, `wiki_grep` or
+    `save_article_to_local_storage`) runs (MSG-24).
 - **MSG-07** "Stop" ends the reply at once. What was written is kept exactly as it is, marked as
   stopped and saved before anything else happens; the engine is told to stop in the background.
 - **MSG-08** How a reply ends, and what is kept of it:
@@ -1603,10 +1673,13 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   mode behind the lock (LEASE-02), no further tool or round is started. Each `TOOL` message appears
   in the chat as a compact card showing the summary and a toggle button labelled "Show details" when
   collapsed or "Hide details" when expanded, toggling the full monospace tool output. When a
-  finished reply consumed Wikipedia articles in the same turn (`wiki_read` or `wiki_grep`), or
+  finished reply consumed Wikipedia articles in the same turn (`wiki_read`, `wiki_grep` or
+  `save_article_to_local_storage`), or
   cites earlier fetched articles of the chat via `<sources>...</sources>` (unknown or hallucinated
-  titles are ignored), the app deterministically builds their canonical `https://en.wikipedia.org/wiki/...`
-  addresses and shows a collapsed card below the answer reading "Sources ({n})" with "Show sources"
+  titles are ignored), the app deterministically builds their canonical `<endpoint>/wiki/...`
+  addresses on the active Wikipedia endpoint (`https://en.wikipedia.org/wiki/...` by default,
+  MSET-24; stored on the reply so later endpoint changes do not rewrite past messages)
+  and shows a collapsed card below the answer reading "Sources ({n})" with "Show sources"
   when collapsed or "Hide sources" when expanded. Expanding lists each article's canonical title and
   "{address} · opens in your browser" (labelled "open it in your browser"), and tapping hands the
   address directly to the phone's default external browser (`Links.open`, never an in-app browser).
@@ -2017,9 +2090,18 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     Markdown files workspace (STORE-34).
   - "Wikipedia", with the line "Lets this model search English Wikipedia and read articles
     converted to Markdown. Off by default. While on, searches and article titles this model looks
-    up are sent over HTTPS to en.wikipedia.org." Enables `wiki_search`, `wiki_read` and
-    `wiki_grep`, converting English Wikipedia HTML into clean Markdown on the device. Tapping the
-    switch on while no contact email is set opens a dialog titled "Wikipedia contact email",
+    up are sent over HTTPS to en.wikipedia.org." under the default endpoint, or
+    "Lets this model search Wikipedia and read articles converted to Markdown. Off by default.
+    While on, searches and article titles this model looks up are sent to {endpoint}." when a
+    custom endpoint is active (MSET-24). Enables `wiki_search`, `wiki_read` and
+    `wiki_grep` (and, when "Markdown files" is also turned on for the model,
+    `save_article_to_local_storage`, which fetches or reads from cache a Wikipedia article's full
+    rendered Markdown and saves it directly into the encrypted vault under `wikipedia/<Title>.md`
+    by default or an explicit relative `.md` path without making the model reproduce the article
+    via inference), converting MediaWiki HTML into clean Markdown on the device (30 s connect timeout,
+    120 s read timeout, 16 MiB response cap). When the default `en.wikipedia.org` endpoint is
+    active, tapping the switch on while no contact email is set opens a dialog titled
+    "Wikipedia contact email",
     reading "Wikipedia is a free resource and asks clients that use its API to include a contact
     email address in request headers so maintainers can reach out if needed. Providing one is
     optional, though strongly encouraged. It is stored encrypted and sent only over HTTPS to
@@ -2027,13 +2109,58 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     (optional)" (placeholder "you@example.com"; invalid entries show "Enter a valid email address
     such as name@example.com."; when earlier addresses exist in the encrypted MRU history, a
     trailing dropdown button labelled "Show previously entered email addresses" offers them), plus
-    "Cancel", "Enable without email" and "Save and enable". While Wikipedia is on, a row below the
-    switch titled "Contact email for Wikipedia headers" (click label "change contact email") shows
+    "Cancel", "Enable without email" and "Save and enable" (when a custom endpoint is active,
+    tapping the switch turns Wikipedia on at once without prompting for or sending an email). While
+    Wikipedia is on under the default endpoint, a row below the switch titled
+    "Contact email for Wikipedia headers" (click label "change contact email") shows
     "{email} · sent in User-Agent to en.wikipedia.org" when set or "None set · tap to add
     (encouraged by Wikipedia)" when unset; tapping opens the same dialog with "Cancel", "Clear
-    email" (when an address is set) and "Save". Requests carry
+    email" (when an address is set) and "Save". Requests to `en.wikipedia.org` carry
     `ProsePlow/{version} (https://github.com/wayneworkman/prose-plow; mailto:{email})` when set, or
-    `ProsePlow/{version} (https://github.com/wayneworkman/prose-plow)` otherwise.
+    `ProsePlow/{version} (https://github.com/wayneworkman/prose-plow)` otherwise (custom endpoints
+    always receive the form without an email address).
+- **MSET-24** Global Wikipedia settings (`settings/WikipediaSettings.kt`,
+  `settings/SettingsScreen.kt`, `settings/SettingsViewModel.kt`,
+  `core/.../core/wikipedia/WikipediaEndpoint.kt`). Under the heading "Wikipedia" on the main
+  Settings screen, the app shows "Used by every model that has Wikipedia turned on. Defaults to
+  English Wikipedia (https://en.wikipedia.org); accepts http:// or https:// MediaWiki addresses."
+  followed by:
+  - A text field labelled "Wikipedia endpoint" (placeholder "https://en.wikipedia.org"; trailing
+    clear button described as "Use default Wikipedia endpoint" when non-empty). Accepts `http://`
+    or `https://` base addresses (IPv4, bracketed IPv6, `localhost` or domain names, with an
+    optional `:port` and optional base path), normalising pasted `/wiki/...`, `/w/api.php` or
+    `/w/index.php` links to the MediaWiki base URL. Valid changes save as typed and clear the
+    in-memory Wikipedia article cache at once; supporting text reads
+    "Active: https://en.wikipedia.org (API at /w/api.php)." when default,
+    "Active: {baseUrl} (API at {apiPath})." when custom, or
+    "Enter a valid http:// or https:// Wikipedia address. Not saved until valid." while invalid
+    (leaving the previous valid endpoint active). Whenever the field is non-empty or a custom
+    endpoint is stored, an action button "Reset to default Wikipedia" restores
+    `https://en.wikipedia.org` in one tap. Whenever a valid custom endpoint is active, the section
+    automatically runs a two-step live connection check against it (using the build-configured probe
+    query `BuildConfig.WIKIPEDIA_PROBE_QUERY`, `"Alphabet"` by default, and limit
+    `BuildConfig.WIKIPEDIA_PROBE_SEARCH_LIMIT`, `1` by default; re-run automatically when trusted
+    certificates change or when "Test" is tapped): Step 1 searches via `action=query`
+    (showing "Search check: testing…", then green `Search check: connected (found "{title}").` on
+    success, or red `Search check failed: no articles returned for "{query}".` /
+    "Search check failed: {detail}" on failure), and only when Step 1 succeeds does Step 2 fetch and
+    render that first article via `action=parse` (showing `Article retrieval: testing "{title}"…`,
+    then green `Article retrieval: connected (read "{title}").` on success, or red
+    "Article retrieval failed: {detail}" on failure). On Android 17, while a custom endpoint is configured and
+    `ACCESS_LOCAL_NETWORK` has not yet been granted, the section also shows
+    "Android 17 requires local network permission to reach a Wikipedia server on your Wi-Fi or LAN."
+    with the button "Allow local network access" (sending a message in a chat whose model has
+    Wikipedia turned on for a LAN endpoint also requests that permission first if not yet granted).
+  - The "Contact email for Wikipedia headers" row (click label "change contact email"), showing the
+    MSET-23 lines when `en.wikipedia.org` is active, or
+    "{email} · saved for en.wikipedia.org (not sent to custom endpoints)" when set under a custom
+    endpoint and "None set · sent only when using en.wikipedia.org" when unset under a custom
+    endpoint.
+  - A row titled "Trusted certificates" (click label "open trusted certificates"), reading
+    "None trusted · inspect or trust self-signed HTTPS certificates" when empty,
+    "{n} trusted certificate · inspect or manage HTTPS certificates" for one, or
+    "{n} trusted certificates · inspect or manage HTTPS certificates" for several, opening the
+    Trusted certificates panel (STORE-35).
 
 ## 16. Security settings (SECSET)
 
@@ -2041,8 +2168,8 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
 `security/ScreenshotAllowance.kt`; tests `lock/SecurityViewModelTest.kt`.
 
 - **SECSET-01** The Settings screen is titled "Settings", has a back button described as "Back",
-  and holds three groups under the headings "Models" (MSET-02), "Security" and "About"
-  (ABOUT-01). The Security group holds, in this order, the items below.
+  and holds four groups under the headings "Models" (MSET-02), "Wikipedia" (MSET-24), "Security"
+  and "About" (ABOUT-01). The Security group holds, in this order, the items below.
 - **SECSET-02** The button "Change passphrase" (PASS-15).
 - **SECSET-03** The switch "Unlock with fingerprint", with the line "Your fingerprint unlocks the
   encryption key through the phone's secure hardware. Turning this on or off needs your
@@ -2329,12 +2456,16 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   engine adapts its threads by itself (NAT-03). On the phone that was tested, reading the
   conversation into the model was about a quarter slower in the background, and writing the
   answer was as fast as in front.
-- **BG-11** The app asks for six permissions: four for finishing an answer and keeping the
+- **BG-11** The app asks for seven permissions: four for finishing an answer and keeping the
   lock's time out of sight (the foreground service, its type, notifications, and keeping the
   processor awake), one that keeps the background maintenance job scheduled across restarts of the
-  device (BG-12, DEC-43), and `INTERNET` solely for HTTPS GET requests to `en.wikipedia.org` while a
-  model's Wikipedia tool is switched on (MSET-23, BUILD-01). Libraries add three more: two for the
-  use of biometrics, and one private permission of the app's own that guards its internal receivers.
+  device (BG-12, DEC-43), `INTERNET` solely for MediaWiki API GET requests to the configured
+  Wikipedia endpoint while a model's Wikipedia tool is switched on and for user-initiated TLS
+  certificate inspection in Settings (MSET-23, MSET-24, STORE-35, BUILD-01), and
+  `ACCESS_LOCAL_NETWORK` (a runtime permission on Android 17, off until requested when the user
+  configures or inspects a local-network MediaWiki endpoint, DEC-60). Libraries add three more: two
+  for the use of biometrics, and one private permission of the app's own that guards its internal
+  receivers.
   - **Parity note:** computing for minutes while the app is not on screen, or while the screen
     is off, is restricted on some platforms. The properties to preserve: an answer the user
     asked for is not lost by leaving the app if the platform allows it to go on; the user can
@@ -3261,9 +3392,10 @@ tests `settings/ThirdPartyNoticesTextTest.kt`, `ThirdPartyNoticesTest.kt`.
   {version}", and the button "About and licences".
 - **ABOUT-02** The About screen is titled "About" and shows, in this order:
   - "Prose Plow {version}";
-  - "Runs language models on this phone. Chats and Markdown files are stored encrypted on the
-    device; nothing leaves the phone unless Wikipedia is turned on for a model, which sends only
-    its lookups to en.wikipedia.org.";
+  - "Runs language models on this phone. Chats, Markdown files and trusted certificates are stored
+    encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model,
+    which sends only its lookups to the configured Wikipedia endpoint (en.wikipedia.org by
+    default).";
   - the heading "Models in this build", and for each model the build offers: its name, its
     description, the row that opens its model card (MSET-15) and "Licence: {licence}". A model
     whose licence is not recorded would show "Licence: not stated yet". A build without models
@@ -3315,12 +3447,15 @@ blocks), `ui/SecureInput.kt`; tests `SourceRulesTest.kt`,
   "More options", "Send", "Send the edited message", "Stop", "Copy message", "Edit message",
   "Answer again", "Copy code", "Cancel editing", "Go to the latest message", "Delete {title}",
   "Back", "Information", "Show details", "Hide details", "Show sources", "Hide sources",
-  "Options for {name}", "Show previously entered email addresses", and the two that empty a number
+  "Options for {name}", "Show previously entered email addresses",
+  "Use default Wikipedia endpoint", "Clear address", and the two that empty a number
   field). Icons that only repeat the words beside them have none.
 - **A11Y-02** Things that appear and matter are announced politely when they appear, without
   taking the focus: every notice and failure card; the messages under the fields of the set-up
-  and lock screens; the messages of the security settings; the line that says a number entry is
-  not valid; the line that says a message is being edited; the screen of a chat that cannot be
+  and lock screens; the messages of the security settings; the line that says a number entry, an
+  email address or a Wikipedia/HTTPS address is not valid; the two-step Wikipedia connection check
+  and certificate-fetching status lines; the line that says a message is being edited; the screen
+  of a chat that cannot be
   opened; the line that says a model is being loaded; "Statement {n} of {total}" when a
   statement of the terms appears (TERMS-19); and a failure under the terms' confirmation field.
 - **A11Y-03** A reply is not read out word by word while it streams. The line under it is
@@ -3329,14 +3464,16 @@ blocks), `ui/SecureInput.kt`; tests `SourceRulesTest.kt`,
   step of a progress bar, and the newest reply is announced once, when it is complete.
 - **A11Y-04** The line "This app uses AI, and AI can make mistakes." is never announced by
   itself, only when the user moves to it (CHAT-20).
-- **A11Y-05** The titles of Settings and of a model's page, the headings of the groups in
-  Settings and About, the headings "Tools" and "Context" on a model's page, every heading of the
+- **A11Y-05** The titles of Settings, Trusted certificates and a model's page, the headings of the
+  groups in Settings, Trusted certificates ("Fetched certificate", "Saved certificates") and About,
+  the headings "Tools" and "Context" on a model's page, every heading of the
   notices, and the titles of the terms' screens (TERMS-19) are marked as headings, so a screen
   reader can move from one to the next.
 - **A11Y-06** A row that is one action is read as one thing with what a tap does: a model's row
   in Settings ("open its settings"), the model card row and each verified Wikipedia source row
   ("open it in your browser"), the "Manage Markdown files" row ("open Markdown files"), the
-  "Contact email for Wikipedia headers" row ("change contact email"), and the
+  "Contact email for Wikipedia headers" row ("change contact email"), the
+  "Trusted certificates" row ("open trusted certificates"), and the
   title of the chat screen ("Switch model"). While the model picker is unavailable the title
   says why ("Unavailable while an answer is being written"), and in the picker the current model
   is reported as selected.
@@ -3367,11 +3504,14 @@ These are properties a build of the app is held to by the build itself or by tes
 its own means for each of them.
 
 - **BUILD-01** The build fails when the merged list of permissions contains anything outside a
-  fixed list: the six the app asks for (BG-11), the two the biometric library adds, and one
-  private permission a support library declares for the app's own internal receivers. The
-  manifest also binds `network_security_config.xml`, which forbids cleartext everywhere, leaves
-  the base trust-anchor set empty, and trusts system certificates solely for `en.wikipedia.org`
-  (without subdomains). The check is a step of the build and not a task beside it: what is
+  fixed list: the seven the app asks for (BG-11), the two the biometric library adds, and one
+  private permission a support library declares for the app's own internal receivers (ten entries).
+  The
+  manifest also binds `network_security_config.xml`, which trusts system CA certificates only
+  (never OS-wide user-installed CAs), while `WikipediaHttpClient` confines API requests to the
+  configured MediaWiki endpoint (`https://en.wikipedia.org` by default, MSET-24) and supplements
+  system CAs only with leaf certificates explicitly pinned for `host:port` inside the app's
+  encrypted store (STORE-35). The check is a step of the build and not a task beside it: what is
   packaged is the very list the check handed on, so nothing can be built or installed from a list
   that did not pass. The reason: a dependency can add a permission unnoticed. What a component
   requires of others (the job service's `BIND_JOB_SERVICE`) is not a permission of the app and is
@@ -3593,7 +3733,7 @@ This section is exact where the others describe. Each item carries one of three 
   | `toolName` | string or null | For a `TOOL` message, the function name; null otherwise |
   | `toolSummary` | string or null | For a `TOOL` message, the one-line summary shown in the chat; null otherwise |
   | `toolFailed` | boolean | For a `TOOL` message, whether the call failed; false otherwise |
-  | `sources` | array | Verified English Wikipedia articles (`{"title": "<title>", "url": "<url>"}`) read or cited in this message (MSG-24); empty otherwise |
+  | `sources` | array | Verified Wikipedia articles (`{"title": "<title>", "url": "<url>"}`) read, saved or cited in this message (MSG-24); empty otherwise |
   | `candidateSources` | array | For a `wiki_search` `TOOL` message, candidate Wikipedia articles (`{"title": "<title>", "url": "<url>"}`) available if cited later via `<sources>`; empty otherwise |
 
   | Field of `error` | Type | Meaning |
@@ -3632,22 +3772,32 @@ This section is exact where the others describe. Each item carries one of three 
     `directories` are empty, `note-index.enc` is deleted. Unknown fields are ignored, damaged index
     entries are backed up into `kept/` and skipped, and orphan `notes/*.enc` files are adopted at
     unlock.
+  - Trusted TLS certificates (STORE-35): `trusted-certs.enc` holds
+    `{"schemaVersion": 1, "certificates": [{"host": "<host>", "port": <port>, "trustedAtMillis":
+    <ms>, "sha256": "<AA:BB:...>", "derBase64": "<base64>"}, ...]}`. On reading, each entry's DER
+    bytes are parsed as X.509 and verified against `sha256`; damaged entries are skipped and
+    counted, marking the file partly read and backing up the original into `kept/` before the next
+    write.
   - The settings: `{"schemaVersion": 1, "settings": {...}}`, where `settings` has `systemPrompts`
     (an object from model id to text), `models` (an object from model id to an object with the
     optional numbers `temperature`, `maxNewTokens` and `contextTokens`, the last being the size
     chosen for the context, MSET-22), `tools` (an object from model id to an object with the
     optional booleans `markdownFiles` and `wikipedia`, MSET-23), the optional string
+    `wikipediaEndpoint` (written only when not the default `https://en.wikipedia.org`, MSET-24),
+    the optional string
     `wikipediaEmail` and optional array `wikipediaEmailHistory` (up to 10 validated email strings
     in most-recently-used order, MSET-23), the boolean `notificationsAsked`,
     the number `messageLifetimeDays` (SECSET-13, as in FMT-06) and the boolean `keepModelMemory`
     (SECSET-15). A value that is not set is not written, a model with nothing set has no entry,
+    `wikipediaEndpoint` is written only when non-default,
     `wikipediaEmail` and `wikipediaEmailHistory` are written only when non-empty,
     `notificationsAsked` is written only once it is true, `messageLifetimeDays` only when it is
     not 7, and `keepModelMemory` only when it is false; a `keepModelMemory` that is not a boolean
     is counted and read as the readable copy of FMT-06 says (false without one). On reading, unknown fields are ignored; a system prompt that is not text, a
     temperature that is not a number from 0 to 2, a longest reply that is not a whole number of at
     least 16 written as one, a context size that is not a whole number of at least 1,024 written as
-    one, a flag that is not a boolean, an invalid Wikipedia email address and a limit for messages
+    one, a flag that is not a boolean, an invalid Wikipedia endpoint URL, an invalid Wikipedia email
+    address and a limit for messages
     that is not one of the choices are left out and counted; anything counted, or a higher
     schema version, makes the settings "partly read" (STORE-16); text that is not such an object is
     "unreadable".
@@ -4022,7 +4172,8 @@ without these properties has not reached parity.
 ### The threats the app is designed for
 
 - **THREAT-01** Someone who holds the device, or a copy of its storage, without the passphrase
-  and without an enrolled finger. Every chat, draft, title, setting and system prompt is on
+  and without an enrolled finger. Every chat, draft, title, shared Markdown file, user-trusted TLS
+  certificate, setting and system prompt is on
   disk only encrypted (STORE-04). Every guess at the passphrase needs the device's own key
   store (KEY-03), so a copy of the storage cannot be used to guess away from the device, and
   guesses on the device through the app are slowed down (PASS-06).
@@ -4036,14 +4187,17 @@ without these properties has not reached parity.
 - **THREAT-04** Other apps. The app has one entry point, takes no taps through overlays,
   gives no text to autofill, to the keyboard's learning, to the text classifier or to entries
   other apps put into the selection menu, hides what is copied from the clipboard preview, takes
-  part in no backup and uses no network (PRIV-09 to PRIV-16, STORE-19).
+  part in no backup and opens no network connection unless Wikipedia is switched on for a model or
+  the user explicitly fetches a TLS certificate in Trusted certificates (PRIV-09 to PRIV-16,
+  STORE-19, STORE-35, MSET-23, MSET-24).
 - **THREAT-05** What a model writes. Images are never loaded, a link is only handed on after
   the user has seen its full address and confirmed it, and text that spells a chat marker does
   not close or open a turn (MD-03, MD-05, FMT-09).
 - **THREAT-06** What stays in memory after a lock. The key is erased from memory, the model's
   memory of the conversation is cleared, and once the app is out of sight its process is
   ended, which releases every copy that could not be overwritten (LOCK-17, END-01).
-- **THREAT-07** A build that gains a network permission, a network client or a model that is
+- **THREAT-07** A build that gains an unapproved manifest permission, a native library with a
+  network client or a model that is
   not the pinned one. The build checks for each of these and fails (BUILD-01 to BUILD-03).
 
 ### What the app does not protect against
@@ -4104,7 +4258,8 @@ without these properties has not reached parity.
   app's private storage: that the app is installed and which models it carries; how many chats
   there are, their sizes and when they were changed; how many shared Markdown files exist in
   `notes/`, their encrypted sizes and when their files were written (never their virtual `.md`
-  paths or folder names); whether the model's memory of a
+  paths or folder names); whether `trusted-certs.enc` exists, its encrypted size and when it was
+  last written (never the pinned hostnames or certificate bytes); whether the model's memory of a
   conversation is kept (STORE-24), of which chat, how large it is (which says roughly how long
   that conversation is), the date of the oldest message it was made from, and, by when the
   file last changed on the medium, roughly when the app last left the screen or locked after
@@ -4315,13 +4470,13 @@ only state a rule, the item says so and states its effect instead of inventing a
   is the app's own, fixed in the catalogue, built in one place and shown on the row that opens
   it; and that one place yields no address at all, rather than one that leads somewhere else,
   for a repository written in any unexpected way.
-- **DEC-33** *No network permission, enforced by the build; no native library with a network
-  client; no request through another process; models never downloaded* (BUILD-01, BUILD-02,
-  PRIV-16, MODEL-02). Reason: the app's promise is that it never uses the network, and a
-  dependency could otherwise add a permission unnoticed; llama.cpp's helper library carries an
-  HTTP client and a downloader; and a request made by another process on the app's behalf is
-  not prevented by the missing permission. Preserve: the promise as a property of the package
-  that is checked, not of the code's good behaviour.
+- **DEC-33** *Strict manifest permission allow-list enforced by the build; no native library with a
+  network client; no request through another process; models never downloaded* (BUILD-01, BUILD-02,
+  PRIV-16, MODEL-02). Reason: a dependency could otherwise add a permission unnoticed; llama.cpp's
+  helper library carries an HTTP client and a downloader; and a request made by another process on
+  the app's behalf (such as a downloadable-fonts provider) is not prevented by manifest
+  permissions. Preserve: the allow-list as a property of the package that is checked at build time,
+  and all network I/O isolated inside `network/WikipediaHttpClient.kt` (DEC-59, DEC-60).
 - **DEC-34** *No backup and no transfer to another device* (STORE-19). Stated as a rule. A fact
   beside it: the files would be of no use elsewhere, because the key they depend on cannot leave
   the device (KEY-03).
@@ -4517,11 +4672,30 @@ only state a rule, the item says so and states its effect instead of inventing a
   confined to `en.wikipedia.org`. Preserve: deterministic host quantisation without `llama-common`;
   all four models bundled; tools off by default per model; no network contact unless Wikipedia is
   turned on for the active model.
+- **DEC-60** *Configurable MediaWiki endpoint, encrypted `host:port` self-signed TLS leaf-certificate
+  pinning, direct Wikipedia-to-vault saving, and Android 17 `ACCESS_LOCAL_NETWORK`* (APP-02,
+  STORE-33, STORE-35, MSG-06, MSG-24, MSET-23, MSET-24, BG-11, BUILD-01, FMT-08, NOT-01, NOT-08).
+  The owner's decisions for `v0.3.0` (2026-12-20): a global
+  Wikipedia section in Settings lets the user replace the default `https://en.wikipedia.org`
+  MediaWiki endpoint with any `http://` or `https://` MediaWiki base URL (omitting the Wikimedia
+  contact email on custom endpoints, raising limits to 30 s connect, 120 s read and 16 MiB for
+  slower self-hosted instances, and running an automatic two-step search + first-article-retrieval
+  health check driven by build-only `WIKIPEDIA_PROBE_QUERY` / `WIKIPEDIA_PROBE_SEARCH_LIMIT`); a
+  dedicated Trusted certificates panel fetches a server's public
+  leaf certificate via a handshake-aborting TLS check that transmits no HTTP request, displays its
+  details and warnings, and stores user-trusted pins encrypted in `trusted-certs.enc` bound strictly
+  to `host:port`; `save_article_to_local_storage` (advertised and accepted only when both
+  `markdownFiles` and `wikipedia` are enabled) saves full rendered Wikipedia articles directly into
+  the encrypted Markdown vault without re-generating them via inference; and
+  `android.permission.ACCESS_LOCAL_NETWORK` joins the manifest allow-list (ten
+  merged entries total) so apps targeting Android 17 (`targetSdk = 37`) can reach LAN MediaWiki
+  mirrors once granted at run time.
 
 ## 27. Planned tools: design considerations (TOOL)
 
-**Update:** Shared encrypted Markdown files (`STORE-33`, `MSG-24`, `MSET-23`) and English
-Wikipedia search/read/grep (`MSG-24`, `MSET-23`, `BUILD-01`) are now built for tool-capable
+**Update:** Shared encrypted Markdown files (`STORE-33`, `MSG-24`, `MSET-23`), Wikipedia
+search/read/grep and direct `save_article_to_local_storage` vault saving (`MSG-24`, `MSET-23`,
+`MSET-24`, `BUILD-01`) are now built for tool-capable
 models. The remaining tools below (Brave web search, inline calculator, alarms, and background
 autonomous tasks) are **not** built; the design notes below record what the architecture provides
 and what remains open for those remaining tools.
@@ -4689,20 +4863,20 @@ the fixtures under `core/src/test/resources/golden/`.
   - Only intended: a notification for a finished tool run, and any notion of "needs attention".
   - To keep: whatever is added says nothing about its content, for the reason of DEC-30.
   - Open: its wording, and when it is shown.
-- **TOOL-13** *The network.* The intention: network code lives in a package of its own behind an
-  interface, talks only to named hosts, and is off until the user turns a tool on; the build's
-  list of permissions is widened deliberately and only for that.
-  - Provided today: its absence, which is enforced rather than merely true. The app declares no
-    network permission, the build fails on one (BUILD-01), a test asserts that neither the
-    manifest nor the build file names one, another asserts that the app contains no browser of
-    its own, and no native library with a network client is linked (BUILD-02).
-  - Only intended: all of the network code and its isolation. No such package or interface
-    exists.
+- **TOOL-13** *The network.* Network code lives in a package of its own (`network/`) behind core
+  interfaces (`WikipediaTransport`, `CertificateFetcher`), talks only to the configured MediaWiki
+  endpoint (or a user-submitted HTTPS host when inspecting a certificate), and is off until the
+  user turns a tool on; the build's list of permissions is enforced by `VerifyManifestPermissions`
+  (BUILD-01).
+  - Provided today: `network/WikipediaHttpClient.kt` is the single class in the app or core that
+    opens a network connection (enforced by `SourceRulesTest`, BUILD-06); no browser or `WebView`
+    exists in the app; no native library with a network client is linked (BUILD-02); and the chat,
+    settings and About screens state when Wikipedia lookups leave the phone and to which endpoint
+    (CHAT-21, MSET-23, MSET-24, ABOUT-02).
+  - Only intended (for future Brave web search): a separate opt-in search transport and encrypted
+    API token field in `AppSettings`.
   - To keep: a web tool does not change how a link written by a model is treated (MD-05), and
     it does not make inference or the delivery of models use the network (TOOL-02).
-  - Open: the hosts; what the user sees before a tool first uses the network; and the wording of
-    the three places where the app says today that nothing leaves the device (CHAT-21, MODEL-21,
-    ABOUT-02), which would no longer be true without qualification once a web tool is on.
 - **TOOL-14** *Alarms.* Nothing provides for them today. Setting and deleting an alarm is an
   action outside the app, on the user's device, which nothing in the app does at present;
   whatever permission it needs would be an addition to the list of BUILD-01. Open: everything
@@ -4725,7 +4899,9 @@ Parity includes the absences. A port that adds one of these has changed what the
 - **NOT-01** No background or unrequested network use. Inference and model delivery are strictly
   offline; no models, fonts, updates or remote configuration are ever downloaded. Only when the
   user explicitly switches on Wikipedia for a model (MSET-23) does the app send that model's
-  English Wikipedia API lookups over HTTPS to `en.wikipedia.org`, and to no other host.
+  MediaWiki API lookups to the configured Wikipedia endpoint (`https://en.wikipedia.org` by default,
+  MSET-24), or fetch a server's leaf certificate when explicitly submitted in Trusted certificates
+  (STORE-35).
 - **NOT-02** No account, no sign-in, no synchronisation between devices, no server of any kind.
 - **NOT-03** No analytics, no crash reporting, no advertising, no tracking, and no logging of
   anything by the app's own code.
@@ -4739,9 +4915,10 @@ Parity includes the absences. A port that adds one of these has changed what the
 - **NOT-06** No browser inside the app, no loading of images, no previews of links, and no link
   from a model that opens without a question.
 - **NOT-07** No chat attachments, pictures, voice input or spoken output: text only.
-- **NOT-08** No tools outside the app's own sandbox and English Wikipedia: a model cannot set an
-  alarm, run shell commands, touch files outside the shared encrypted Markdown vault (STORE-33),
-  or contact any host other than `en.wikipedia.org` when Wikipedia is turned on (section 27).
+- **NOT-08** No tools outside the app's own sandbox and the configured Wikipedia endpoint: a model
+  cannot set an alarm, run shell commands, touch files outside the shared encrypted Markdown vault
+  (STORE-33), or contact any host other than the configured MediaWiki endpoint when Wikipedia is
+  turned on (MSET-24, section 27).
 - **NOT-09** No model that the user downloads, imports or deletes; no runtime quantisation
   (Qwen3.5 0.8B is quantised at build time to `Q8_0` and the ported models ship
   as 16-bit floats, FMT-18); no use

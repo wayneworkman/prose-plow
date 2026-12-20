@@ -13,7 +13,8 @@ are packaged inside the APK and run on the phone's processor through
 five small patches. Nothing is downloaded while the app runs; chats and shared Markdown files are
 stored encrypted behind a lock that cannot be switched off (a passphrase, or a fingerprint that
 the passphrase has set up, and never a PIN), and nothing leaves the phone unless you turn on the
-Wikipedia tool for a model, which sends only its lookups over HTTPS to `en.wikipedia.org`.
+Wikipedia tool for a model, which sends only its lookups to the configured MediaWiki endpoint
+(`https://en.wikipedia.org` by default).
 
 <p align="center">
   <img src="docs/prose-plow-demo.gif" width="300"
@@ -32,7 +33,7 @@ effort until someone offers corrections by pull request.
 
 | | |
 | --- | --- |
-| Version | 0.2.0 |
+| Version | 0.3.0 |
 | Runs on | Android 9 (API 28) or later, 64-bit ARM (`arm64-v8a`) only |
 | Tested on | One phone: a Samsung Galaxy XCover7 Pro with Android 17 |
 | Built on | Ubuntu 24.04 LTS, x86_64, with command-line tools only (no part of Android Studio) |
@@ -100,13 +101,23 @@ Chats:
     the model's settings) provides a basic folder and `.md` explorer, create/rename/delete actions,
     a plain-text editor, `.md` and `.tar` (`.tar.gz`) import, and `.tar` export. Neither file
     contents nor `.md` paths appear in the clear on disk, and everything stays on the phone.
-  - **Wikipedia**: lets the model search English Wikipedia, grep articles and read article
-    outlines or sections converted to clean Markdown on the phone. Enabling prompts for an optional
-    contact email (with an encrypted dropdown of previously entered addresses) for Wikimedia's
-    `User-Agent` policy, and replies that use Wikipedia include a collapsed `Sources` list whose
-    app-verified `en.wikipedia.org` links open in the phone's default browser. While on, searches
-    and article titles the model looks up are sent over HTTPS to `en.wikipedia.org` (and to no
-    other host).
+  - **Wikipedia**: lets the model search Wikipedia, grep articles and read article
+    outlines or sections converted to clean Markdown on the phone (and, when **Markdown files** is
+    also turned on for the model, save a full rendered Wikipedia article straight into the encrypted
+    `.md` workspace via `save_article_to_local_storage` without having to reproduce the article text
+    token by token). A global **Wikipedia** section
+    in Settings sets the MediaWiki endpoint used by every model that has Wikipedia turned on,
+    defaulting to `https://en.wikipedia.org` and also accepting self-hosted `http://` or `https://`
+    MediaWiki addresses — automatically running a two-step live connection check (search plus
+    article retrieval of the first search result) with green pass or red failure status lines below
+    custom endpoints — alongside a dedicated **Trusted certificates** panel to fetch, inspect,
+    trust and remove self-signed TLS leaf certificates pinned strictly to `host:port` and stored
+    encrypted on the phone. Enabling Wikipedia under `en.wikipedia.org` prompts for an optional
+    contact email (with an encrypted dropdown of previously entered addresses; never sent to custom
+    endpoints) for Wikimedia's `User-Agent` policy, and replies that use Wikipedia include a
+    collapsed `Sources` list whose app-verified links open in the phone's default browser. While
+    on, searches and article titles the model looks up are sent only to the configured Wikipedia
+    endpoint.
 - **A model that continues text (`Shard-2`).** Unlike the three chat models, `Shard-2` writes on
   directly from what you write without chat roles or a system prompt, and has a special deletion
   token that retracts words as it writes (see [Shard-2: a model that continues
@@ -240,14 +251,17 @@ The lock and the encryption:
   blocked again. The preview in the app switcher stays hidden in any case. On Android 12 and
   older that preview can only be hidden by blocking screenshots altogether, so there the
   allowance is not available and the setting says so.
-- **Confined optional network permission.** The app asks for six permissions: four for finishing an
-  answer and keeping the lock's time out of sight (the foreground service and its type,
+- **Confined optional network permissions.** The app asks for seven permissions: four for finishing
+  an answer and keeping the lock's time out of sight (the foreground service and its type,
   notifications, and keeping the processor awake), `RECEIVE_BOOT_COMPLETED`, which keeps the
-  background maintenance job scheduled after the phone restarts, and `INTERNET`, used solely by
-  `WikipediaHttpClient` for HTTPS GET requests to `en.wikipedia.org` while a model's Wikipedia tool
-  is switched on (off by default, and confined at the platform TLS layer by
-  `network_security_config.xml` to `en.wikipedia.org` without subdomains). The build fails if the
-  merged manifest contains any permission that is not on its allow-list (those six, and the three
+  background maintenance job scheduled after the phone restarts, `INTERNET`, used solely by
+  `WikipediaHttpClient` for MediaWiki API GET requests to the configured Wikipedia endpoint
+  (`https://en.wikipedia.org` by default) while a model's Wikipedia tool is switched on (off by
+  default) and for user-initiated TLS certificate inspection in Settings (`network_security_config.xml`
+  trusts system CAs only, supplemented by leaf certificates pinned inside the app's encrypted
+  store), and `ACCESS_LOCAL_NETWORK`, requested at run time on Android 17 only when reaching a
+  user-configured local-network MediaWiki server or certificate. The build fails if the
+  merged manifest contains any permission that is not on its allow-list (those seven, and the three
   that the fingerprint and support libraries add).
 - **No backups.** The app's data is excluded from Android's cloud backup and from
   device-to-device transfer.
@@ -534,7 +548,8 @@ Everything is in the app's private storage.
 | `files/session-index.enc` | The list of chats: the title, dates, model and number of messages of each, and the date of its oldest message | Encrypted |
 | `files/notes/<id>.enc` | One shared Markdown file created in the Markdown files panel or by a model's file tools: its virtual `.md` path, UTF-8 text and timestamps | Encrypted |
 | `files/note-index.enc` | The index of shared Markdown files and empty folders | Encrypted |
-| `files/settings.enc` | The settings: the system prompt, the tools turned on, the optional Wikipedia contact email and its history, the temperature, the longest reply and the context size of each model, whether the app has asked for permission to show notifications, and how long messages are kept | Encrypted |
+| `files/trusted-certs.enc` | User-trusted TLS leaf certificates pinned strictly to `host:port` | Encrypted |
+| `files/settings.enc` | The settings: the system prompt, the tools turned on, the global Wikipedia endpoint, the optional `en.wikipedia.org` contact email and its history, the temperature, the longest reply and the context size of each model, whether the app has asked for permission to show notifications, and how long messages are kept | Encrypted |
 | `files/kept/*.enc` | Exact copies of files that could not be read completely, kept before they are replaced | Encrypted, as the original was |
 | `files/security/lock.json` | The lock configuration: salt, iteration count, the wrapped data key or keys, the lock timeout, whether an answer is finished after locking, the count and time of wrong passphrase attempts, a copy of how long messages are kept, the trusted time (see [Messages expire](#messages-expire)), whether background maintenance is on, and a copy of "Keep the model's memory after locking" | Plain JSON, because it must be readable before the app is unlocked. It holds no secret in the clear |
 
@@ -1086,8 +1101,10 @@ it or losing the phone loses the chats.
   the app's own, fixed in the build and shown on the row that opens it, which therefore opens at a
   tap. In both cases the app only passes the address to Android and has no in-app browser. When you
   turn on the Wikipedia tool for a model (off by default), searches and article titles that model
-  looks up are sent over HTTPS to `en.wikipedia.org`; network observers see connections to
-  `en.wikipedia.org`, and the Wikimedia servers receive the lookup query or article title.
+  looks up are sent to the configured MediaWiki endpoint (`https://en.wikipedia.org` by default, or
+  the `http://` / `https://` endpoint you set in Settings); network observers see connections to
+  that endpoint (and in cleartext if you chose an `http://` endpoint), and that server receives the
+  lookup query or article title.
 - **The sources of the build.** The llama.cpp commit, the Gradle distribution and the model
   files are pinned by hash. Maven and Python packages are pinned by version only, and the
   Android SDK packages by name.
@@ -1569,7 +1586,7 @@ it. `tools/sign-release.sh` signs such an APK later with
 your key, in the same way as the build (v3 only, alignment kept), and verifies it:
 
 ```sh
-tools/sign-release.sh app/build/outputs/apk/release/app-release-unsigned.apk prose-plow-0.2.0.apk
+tools/sign-release.sh app/build/outputs/apk/release/app-release-unsigned.apk prose-plow-0.3.0.apk
 ```
 
 `PROSEPLOW_SIGN=false` does the same as the property. A key made in another way works as well: a PKCS12 keystore, named with `PROSEPLOW_KEYSTORE`, whose
@@ -1592,6 +1609,8 @@ the environment variable of the same row, chooses otherwise:
 | Gradle property | Environment variable | Meaning |
 | --- | --- | --- |
 | `-Pproseplow.models=...` | `PROSEPLOW_MODELS` | `all` (the default), `none`, or ids separated by commas |
+| `-Pproseplow.wikipediaProbeQuery=...` | `PROSEPLOW_WIKIPEDIA_PROBE_QUERY` | Search term used by the Settings connection check on custom Wikipedia endpoints (`Alphabet` by default; build-time only) |
+| `-Pproseplow.wikipediaProbeSearchLimit=...` | `PROSEPLOW_WIKIPEDIA_PROBE_SEARCH_LIMIT` | Search limit (`1..15`, `1` by default) for the Settings connection check before retrieving the first returned article |
 
 ```sh
 # No model: quick to build and install, and the app says that it has none
@@ -1659,11 +1678,13 @@ cat app/build/reports/manifest-permissions/debug.txt     # every permission of t
 cat app/build/reports/native-packaging/packageDebug.txt  # models stored on 16 KiB boundaries, libraries aligned
 ```
 
-The first must list exactly nine: the six the app asks for,
+The first must list exactly ten: the seven the app asks for,
 `android.permission.FOREGROUND_SERVICE`, `android.permission.FOREGROUND_SERVICE_SPECIAL_USE`,
 `android.permission.POST_NOTIFICATIONS`, `android.permission.WAKE_LOCK`,
-`android.permission.RECEIVE_BOOT_COMPLETED` and `android.permission.INTERNET` (confined by
-`res/xml/network_security_config.xml` to `en.wikipedia.org`); the two that the
+`android.permission.RECEIVE_BOOT_COMPLETED`, `android.permission.INTERNET` and
+`android.permission.ACCESS_LOCAL_NETWORK` (confined in code to `WikipediaHttpClient`, with
+`ACCESS_LOCAL_NETWORK` requested at run time on Android 17 only for local-network MediaWiki
+servers); the two that the
 biometric library needs, `android.permission.USE_BIOMETRIC` and
 `android.permission.USE_FINGERPRINT`; and
 `us.theworkmans.proseplow.debug.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`, which protects the
@@ -1676,7 +1697,7 @@ and the check does not list it. To look at the APK itself with the SDK's tools:
 BT="$ANDROID_HOME/build-tools/37.0.0"
 APK=app/build/outputs/apk/debug/app-debug.apk
 
-"$BT/aapt2" dump permissions "$APK"                # the same nine permissions, read from the APK
+"$BT/aapt2" dump permissions "$APK"                # the same ten permissions, read from the APK
 "$BT/apksigner" verify --verbose --print-certs "$APK"
 "$BT/zipalign" -c -P 16 -v 4 "$APK" | tail -n 5    # ends with "Verification successful"
 unzip -l "$APK" | grep -E 'assets/models/|lib/arm64-v8a/'
@@ -1850,8 +1871,8 @@ None of it has been tried.
 
 | Suite | What it covers | Command |
 | --- | --- | --- |
-| `core` (JVM, 566 tests) | The rules of the terms (the list of states, the typed confirmation, the second without response, the way through the flow, and the random placement of the two buttons over many seeds); the chat model and its stored form, the expiry of messages, the prompt format of each model against the models' own templates, Qwen tool-call parsing and `<tool_response>` rendering, Markdown file tools and Wikipedia HTML-to-Markdown conversion, the model catalogue against the models' files, how large a context may be on a device and through which sizes it grows, and the inference engine over a scripted native layer: context budget, the growth of the context and what happens when it cannot grow, memory reuse and checkpoints (those that follow a reply among them), the model's own tokens put back for its answers, reading a conversation ahead after an answer (what it reads, what it never does, and what it gives way to), saving the memory and reading it back, and what happens to a saved image when the vault cannot tell or a restore is stopped, stop strings, cancellation | `./gradlew :core:test` |
-| `app` (JVM, 914 tests) | The lock and the encryption with software keys and virtual time: the terms before the set-up and before the lock screen (what is stored and when, a reset, "I do not agree", the failure screens), the wording of the terms against the digest of their version; the envelope, the sealed stream against frozen vectors, PBKDF2 against RFC vectors, the back-off, key rotation with a stop at every step, the atomic write, the mandatory lock, the trusted time; the encrypted stores, the shared encrypted Markdown vault, and the deletion of expired messages with and without the key; the store of the model's saved memory (its checks, free space, a cancelled or late save, a stuck disk) and its deletion before any change of the messages it was made from; when the session saves that memory and reads it back, the order at each kind of lock, the ten-second bound with a save and a disk that hang, a save stopped when the keep-alive ends, no keep-alive asked for a closing with nothing to save, the binding to the system prompt and tool definitions the model last read, the switch, and Android below 12; the real inference engine joined with that store over real files; the chat controller, multi-step tool execution, and the view models over a scripted engine, among them when an answer is read ahead and what stops that; rules about the sources (no logging, nothing decrypted in saved state, package dependencies, network confinement to `WikipediaHttpClient` and `en.wikipedia.org`); `FEATURES.md` against the app's wording, its own identifiers and its links; the third-party notices against the bundled models, the pinned llama.cpp and NDK, and the licence texts | `./gradlew :app:testDebugUnitTest` |
+| `core` (JVM, 574 tests) | The rules of the terms (the list of states, the typed confirmation, the second without response, the way through the flow, and the random placement of the two buttons over many seeds); the chat model and its stored form, the expiry of messages, the prompt format of each model against the models' own templates, Qwen tool-call parsing and `<tool_response>` rendering, Markdown file tools, Wikipedia endpoint parsing, two-step endpoint connection probing, X.509 certificate inspection/pinning, direct `save_article_to_local_storage` vault saving and Wikipedia HTML-to-Markdown conversion, the model catalogue against the models' files, how large a context may be on a device and through which sizes it grows, and the inference engine over a scripted native layer: context budget, the growth of the context and what happens when it cannot grow, memory reuse and checkpoints (those that follow a reply among them), the model's own tokens put back for its answers, reading a conversation ahead after an answer (what it reads, what it never does, and what it gives way to), saving the memory and reading it back, and what happens to a saved image when the vault cannot tell or a restore is stopped, stop strings, cancellation | `./gradlew :core:test` |
+| `app` (JVM, 931 tests) | The lock and the encryption with software keys and virtual time: the terms before the set-up and before the lock screen (what is stored and when, a reset, "I do not agree", the failure screens), the wording of the terms against the digest of their version; the envelope, the sealed stream against frozen vectors, PBKDF2 against RFC vectors, the back-off, key rotation with a stop at every step, the atomic write, the mandatory lock, the trusted time; the encrypted stores, the shared encrypted Markdown vault, the encrypted `host:port` trusted-certificate store, and the deletion of expired messages with and without the key; the store of the model's saved memory (its checks, free space, a cancelled or late save, a stuck disk) and its deletion before any change of the messages it was made from; when the session saves that memory and reads it back, the order at each kind of lock, the ten-second bound with a save and a disk that hang, a save stopped when the keep-alive ends, no keep-alive asked for a closing with nothing to save, the binding to the system prompt and tool definitions the model last read, the switch, and Android below 12; the real inference engine joined with that store over real files; the chat controller, multi-step tool execution, direct Wikipedia-to-vault article saving, custom HTTP/HTTPS MediaWiki endpoints, live two-step endpoint probing and self-signed TLS leaf-certificate pinning, and the view models over a scripted engine, among them when an answer is read ahead and what stops that; rules about the sources (no logging, nothing decrypted in saved state, package dependencies, network confinement to `WikipediaHttpClient`); `FEATURES.md` against the app's wording, its own identifiers and its links; the third-party notices against the bundled models, the pinned llama.cpp and NDK, and the licence texts | `./gradlew :app:testDebugUnitTest` |
 | `llama` (JVM, 18 tests) | The thread plan for a phone's processor, that the largest chunk the engine evaluates is the batch a session is opened with, and that the build and the catalogue agree on the names of the model assets | `./gradlew :llama:testDebugUnitTest` |
 | All of the above, lint, the permission check and the notices check | | `./gradlew check` (needs no model) |
 | Native host suite (58 tests) | Deterministic conversion and quantisation; PBKDF2 against RFC vectors; every tensor of the converted files against the checkpoint; tokenizers against the reference libraries; logits and greedy replies against the PyTorch reference, in 32 and in 16 bits; the generation session with every bundled file | `native/tools/host-check.sh` |
@@ -1954,8 +1975,8 @@ checkpoints, converting, "Adding a model", "Removing a model") and in `native/RE
 
 | Path | What it holds |
 | --- | --- |
-| `app/` | The Android application: the Compose screens, the lock and the encryption (`security/`), the encrypted stores and shared Markdown vault (`data/`), the Markdown files explorer and plain-text editor (`files/`), the isolated Wikipedia HTTPS client (`network/`), chat (`chat/`) and settings (`settings/`) |
-| `core/` | Plain Kotlin without any Android dependency: the chat model and conversation transcript formatter (`chat/`), the prompt format of each model, tool definitions/parsers, `.tar` archive support and Wikipedia-to-Markdown conversion (`tools/`, `wikipedia/`), the model catalogue, and the inference engine above the native layer |
+| `app/` | The Android application: the Compose screens, the lock and the encryption (`security/`), the encrypted stores, shared Markdown vault and pinned-certificate store (`data/`), the Markdown files explorer and plain-text editor (`files/`), the isolated Wikipedia HTTP/HTTPS and TLS certificate-inspection client (`network/`), chat (`chat/`) and settings (`settings/`) |
+| `core/` | Plain Kotlin without any Android dependency: the chat model and conversation transcript formatter (`chat/`), the prompt format of each model, tool definitions/parsers, `.tar` archive support, MediaWiki endpoint parsing/probing, X.509 certificate inspection/pinning and Wikipedia-to-Markdown conversion (`tools/`, `wikipedia/`), the model catalogue, and the inference engine above the native layer |
 | `llama/` | The Android library around the native code: the CMake build for arm64, the JNI binding, the packaging of the models, the checks on the finished APK, and the tests that run on a phone |
 | `native/` | Everything below the JVM: the patches to llama.cpp, the three architectures this project adds, the converters, the native library and the generation session, and the host tests. See `native/README.md`, and `native/patches/README.md` for moving llama.cpp to a newer commit |
 | `models/` | `manifest.json` with the pinned revisions and hashes, and `convert_models.py`. See `models/README.md` |
@@ -1983,10 +2004,12 @@ sections, from someone who has actually followed them.
   behaviour changes its item there, and a string that is added or reworded is quoted there in
   the same commit: a test fails otherwise and says what to do.
 - Logic that needs no Android belongs in `core`. `app` depends on `core`, never the reverse.
-- The app requests six permissions: four for finishing an answer out of sight, one that keeps
-  the background maintenance job across restarts, and `INTERNET` confined to `en.wikipedia.org` for
-  the optional Wikipedia tool (see [What the app does](#what-the-app-does)). The build checks the
-  merged manifest against an allow-list of nine entries (those six, the two the fingerprint library
+- The app requests seven permissions: four for finishing an answer out of sight, one that keeps
+  the background maintenance job across restarts, `INTERNET` confined to `WikipediaHttpClient`
+  for the optional Wikipedia tool and user-initiated TLS certificate inspection, and
+  `ACCESS_LOCAL_NETWORK` for reaching a user-configured LAN MediaWiki server on Android 17 (see
+  [What the app does](#what-the-app-does)). The build checks the
+  merged manifest against an allow-list of ten entries (those seven, the two the fingerprint library
   adds and the one the support library declares for the app's own receivers): a change that adds
   a permission, or a dependency that brings one, fails the build and needs a very good reason.
 - Model files, signing keys and `local.properties` are never committed.

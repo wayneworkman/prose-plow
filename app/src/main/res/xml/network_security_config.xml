@@ -1,17 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext traffic is forbidden everywhere, and the base trust-anchor set is empty so that
-         no host outside the explicit domain-config below is trusted even over TLS. -->
-    <base-config cleartextTrafficPermitted="false">
-        <trust-anchors />
-    </base-config>
-
-    <!-- Only English Wikipedia is trusted, solely for HTTPS requests made by
-         network/WikipediaHttpClient.kt while a model's Wikipedia tool is switched on. -->
-    <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="false">en.wikipedia.org</domain>
+    <!-- network/WikipediaHttpClient.kt is the single class in the app that opens a network
+         connection, confining every API request to the configured MediaWiki endpoint (defaulting to
+         https://en.wikipedia.org) and every certificate inspection to a user-submitted HTTPS host.
+         Cleartext is enabled here solely so a user-configured http:// MediaWiki endpoint (such as a
+         local mirror) is permitted by Android's HttpURLConnection; TLS trusts only system CAs
+         (never OS-wide user-installed CAs), supplemented in WikipediaHttpClient by leaf
+         certificates the user explicitly pinned inside the app's encrypted store. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
-    </domain-config>
+    </base-config>
 </network-security-config>

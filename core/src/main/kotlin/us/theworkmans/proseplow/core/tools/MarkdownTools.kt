@@ -181,7 +181,7 @@ object MarkdownPath {
  * Qwen CLI-style local Markdown file tools backed by a [MarkdownVault]: listing, regex/literal
  * searching, line-ranged reading, full writing, targeted string replacement and deletion.
  */
-class MarkdownTools(private val vault: MarkdownVault) {
+class MarkdownTools(internal val vault: MarkdownVault) {
 
     val definitions: List<ToolDefinition> = listOf(
         ToolDefinition(

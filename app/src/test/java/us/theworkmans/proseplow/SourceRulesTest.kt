@@ -792,15 +792,17 @@ class SourceRulesTest {
     }
 
     /**
-     * The app asks for six permissions: four for finishing an answer out of sight,
-     * RECEIVE_BOOT_COMPLETED for the background maintenance job across restarts, and INTERNET for
-     * the optional English Wikipedia tool. The build's allow-list for the merged manifest is those
-     * six and what the fingerprint library adds. Network security configuration blocks cleartext
-     * everywhere and confines TLS trust anchors strictly to `en.wikipedia.org`, and
-     * `WikipediaHttpClient.kt` is the only file in the app or core that opens a network connection.
+     * The app asks for seven permissions: four for finishing an answer out of sight,
+     * RECEIVE_BOOT_COMPLETED for the background maintenance job across restarts, INTERNET for the
+     * optional Wikipedia tool and user-initiated TLS certificate inspection, and
+     * ACCESS_LOCAL_NETWORK so Android 17 can reach a user-configured LAN MediaWiki endpoint when
+     * granted. The build's allow-list for the merged manifest is those seven and what the
+     * fingerprint and support libraries add. Network security configuration trusts system CAs only
+     * (never OS-wide user-installed CAs), and `WikipediaHttpClient.kt` is the only file in the app
+     * or core that opens a network connection.
      */
     @Test
-    fun theAppAsksForSixPermissionsAndConfinesTheNetworkToWikipedia() {
+    fun theAppAsksForSevenPermissionsAndConfinesTheNetworkToWikipedia() {
         val own = setOf(
             "android.permission.FOREGROUND_SERVICE",
             "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
@@ -808,11 +810,12 @@ class SourceRulesTest {
             "android.permission.WAKE_LOCK",
             "android.permission.RECEIVE_BOOT_COMPLETED",
             "android.permission.INTERNET",
+            "android.permission.ACCESS_LOCAL_NETWORK",
         )
         val manifest = File(module, "src/main/AndroidManifest.xml").readText().replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), "")
         val requested = Regex("""<uses-permission[^>]*android:name="([^"]+)"""").findAll(manifest).map { it.groupValues[1] }.toList()
         assertEquals(own, requested.toSet())
-        assertEquals("each once", 6, requested.size)
+        assertEquals("each once", 7, requested.size)
         val required = Regex("""android:permission="([^"]+)"""").findAll(manifest).map { it.groupValues[1] }.toList()
         assertEquals("only the job scheduler may bind the job", listOf("android.permission.BIND_JOB_SERVICE"), required)
         val job = Regex("""<service\b[^>]*MaintenanceJobService[^>]*>""").find(manifest)!!.value
@@ -823,20 +826,20 @@ class SourceRulesTest {
 
         val netConfig = File(module, "src/main/res/xml/network_security_config.xml").readText()
             .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), "")
-        assertTrue("cleartext never allowed", !netConfig.contains("cleartextTrafficPermitted=\"true\""))
-        assertTrue("base config denies cleartext and trusts nothing", Regex("""<base-config\s+cleartextTrafficPermitted="false">\s*<trust-anchors\s*/>\s*</base-config>""").containsMatchIn(netConfig))
-        val domains = Regex("""<domain\b[^>]*>([^<]+)</domain>""").findAll(netConfig).map { it.groupValues[1].trim() }.toList()
-        assertEquals("only English Wikipedia is trusted", listOf("en.wikipedia.org"), domains)
-        assertTrue("subdomains excluded", netConfig.contains("<domain includeSubdomains=\"false\">en.wikipedia.org</domain>"))
+        assertTrue("OS user-installed CAs are never trusted", !netConfig.contains("src=\"user\""))
+        assertTrue(
+            "base config trusts system CAs only",
+            Regex("""<base-config\s+cleartextTrafficPermitted="true">\s*<trust-anchors>\s*<certificates\s+src="system"\s*/>\s*</trust-anchors>\s*</base-config>""").containsMatchIn(netConfig),
+        )
 
         val allApp = sources(main)
         val coreRoot = File(module.parentFile, "core/src/main/kotlin/us/theworkmans/proseplow/core")
         val allCore = coreRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
-        for (word in listOf("openConnection(", "HttpsURLConnection")) {
+        for (word in listOf("openConnection(", "HttpsURLConnection", "HttpURLConnection")) {
             assertEquals("$word used outside WikipediaHttpClient", listOf("WikipediaHttpClient.kt"), users(allApp + allCore, word))
         }
         assertEquals("WikipediaHttpClient instantiated in one place", listOf("ProsePlowApp.kt", "WikipediaHttpClient.kt"), users(allApp + allCore, "WikipediaHttpClient"))
-        for (word in listOf("HttpURLConnection", "Socket(", "ServerSocket(", "OkHttpClient", "java.net.http", "CookieManager", "CookieHandler")) {
+        for (word in listOf("Socket(", "ServerSocket(", "OkHttpClient", "java.net.http", "CookieManager", "CookieHandler")) {
             assertEquals("$word must not be used anywhere", emptyList<String>(), users(allApp + allCore, word))
         }
 

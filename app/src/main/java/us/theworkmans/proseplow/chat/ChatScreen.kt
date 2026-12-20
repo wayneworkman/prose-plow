@@ -1,6 +1,8 @@
 package us.theworkmans.proseplow.chat
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -104,10 +106,12 @@ import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.data.SessionStore
 import us.theworkmans.proseplow.data.SettingsStore
 import us.theworkmans.proseplow.ui.AppToasts
 import us.theworkmans.proseplow.ui.Links
+import us.theworkmans.proseplow.ui.LocalNetworkPermission
 import us.theworkmans.proseplow.ui.MarkCopiedTextSensitive
 import us.theworkmans.proseplow.ui.NoticeCard
 import us.theworkmans.proseplow.ui.ProtectWindow
@@ -274,6 +278,7 @@ fun ChatScreen(
                             EmptyState(
                                 modelId = session.modelId.takeIf { state.canWrite && state.modelBanner !is ModelBanner.Failed },
                                 wikipediaOn = state.wikipediaOn,
+                                wikipediaEndpoint = state.wikipediaEndpoint,
                             )
                         else -> {
                             val uriHandler = remember(viewModel) {
@@ -294,6 +299,12 @@ fun ChatScreen(
                     }
                 }
                 if (session != null) {
+                    val localNetworkLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission(),
+                    ) {
+                        viewModel.send()
+                        followBottom.value = true
+                    }
                     InputBar(
                         text = viewModel.inputText,
                         hint = stringResource(ModelText.messageHintRes(session.modelId)),
@@ -302,8 +313,12 @@ fun ChatScreen(
                         generating = state.generating,
                         sendEnabled = state.canWrite && viewModel.inputSendable,
                         onSend = {
-                            viewModel.send()
-                            followBottom.value = true
+                            if (state.wikipediaOn && state.wikipediaEndpoint.usesLocalNetwork && !LocalNetworkPermission.isGranted(context)) {
+                                localNetworkLauncher.launch(LocalNetworkPermission.PERMISSION)
+                            } else {
+                                viewModel.send()
+                                followBottom.value = true
+                            }
                         },
                         onStop = viewModel::stop,
                         onCancelEdit = viewModel::cancelEdit,
@@ -588,7 +603,11 @@ private fun incompleteText(incomplete: SessionStore.Incomplete): String {
  * @param modelId the chat's model, or null when it cannot answer (the banner above says why).
  */
 @Composable
-private fun EmptyState(modelId: String?, wikipediaOn: Boolean = false) {
+private fun EmptyState(
+    modelId: String?,
+    wikipediaOn: Boolean = false,
+    wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -599,8 +618,13 @@ private fun EmptyState(modelId: String?, wikipediaOn: Boolean = false) {
         Text(stringResource(ModelText.emptyTitleRes(modelId)), style = MaterialTheme.typography.titleMedium)
         if (modelId == null) return@Column
         Spacer(Modifier.height(8.dp))
+        val hintText = when {
+            !wikipediaOn -> stringResource(ModelText.emptyHintRes(modelId), modelName(modelId))
+            wikipediaEndpoint.isDefault -> stringResource(R.string.empty_hint_wikipedia, modelName(modelId))
+            else -> stringResource(R.string.empty_hint_wikipedia_custom, modelName(modelId), wikipediaEndpoint.baseUrl)
+        }
         Text(
-            text = stringResource(if (wikipediaOn) R.string.empty_hint_wikipedia else ModelText.emptyHintRes(modelId), modelName(modelId)),
+            text = hintText,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -693,8 +717,8 @@ private fun MessageList(
     val error = session.error
     val trimmed = state.trimmedMessages
     val contextNote = state.contextNote
-    // What may be done to the conversation now: nothing while a reply is being written.
-    val canAct = !session.isGenerating && state.canWrite
+    // What may be done to the conversation now: nothing while a reply or tool step is running.
+    val canAct = !state.generating && state.canWrite
     val canContinue = canAct && ChatController.canContinue(session)
     val following = followBottom.value
     LaunchedEffect(listState, followBottom, following) {
@@ -735,6 +759,11 @@ private fun MessageList(
                         onOpenSource = onOpenSource,
                     )
                     Role.TOOL -> ToolMessage(message = message)
+                }
+            }
+            if (state.generating && !session.isGenerating) {
+                item(key = "tool-progress", contentType = "progress") {
+                    ToolTurnProgress(modelId = session.modelId, status = state.replyStatus)
                 }
             }
             if (contextNote != null) {
