@@ -23,8 +23,9 @@ LOCAL layers only; local layers see a window of 256 keys ((query - key) < 256), 
 with a fused gate|up projection; a final norm and a readout tied to the embedding.
 
 The copied code is under the licence that the model repository declares: `license: mit` in the
-metadata of the model card (README.md) of Glint-Research/Shard-2 at revision
-46b9eb99c475694a1129ad8f3a9825d244a8ec79, which models/manifest.json pins. The repository has
+metadata of the model card (README.md) of CompactAI/Shard2 at revision
+76060c1bf26032b6af504eddc7f3a084c8d4ec3f (preserving Glint-Research/Shard-2 at revision
+46b9eb99c475694a1129ad8f3a9825d244a8ec79), which models/manifest.json pins. The repository has
 no licence file, infer.py has no licence header, and no copyright line is given anywhere in it,
 so none is written here. The code is Glint-Research's, as the publisher of the repository, and
 the MIT permission notice is:

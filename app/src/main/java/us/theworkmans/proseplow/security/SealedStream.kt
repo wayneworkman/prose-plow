@@ -355,6 +355,9 @@ class StreamSealer internal constructor(
     /** The header of this stream: what its file begins with. */
     val header: StreamHeader = cipher.newStream(oldestMessageMillis)
 
+    /** The plaintext capacity of every chunk before the last, in bytes. */
+    val chunkBytes: Int get() = chunkSize
+
     @Volatile private var index = 0L
 
     @Volatile private var finished = false
@@ -433,6 +436,9 @@ class StreamOpener internal constructor(
      * @param header the header the stream begins with, as [SealedStream.parseHeader] read it.
      */
     constructor(cipher: ChunkCipher, purpose: String, header: StreamHeader) : this(cipher, purpose, header, SealedStream.CHUNK_SIZE)
+
+    /** The plaintext capacity of every chunk before the last, in bytes. */
+    val chunkBytes: Int get() = chunkSize
 
     private var index = 0L
 

@@ -131,6 +131,23 @@ class LockManager(
     private val trustedClock: TrustedClock = TrustedClock(clock),
     /** Stretches UTF-8 passphrase bytes with PBKDF2-HMAC-SHA256; defaults to [Pbkdf2.hmacSha256]. */
     private val stretchKey: (password: ByteArray, salt: ByteArray, iterations: Int, length: Int) -> ByteArray = Pbkdf2::hmacSha256,
+    /** Argon2id memory cost in KiB written into newly exported `.proseplow` backup headers. */
+    private val backupMemoryKiB: Int = Argon2id.DEFAULT_MEMORY_KIB,
+    /** Lowest Argon2id memory cost in KiB accepted when opening a `.proseplow` backup header (lower only in unit tests). */
+    val minBackupMemoryKiB: Int = Argon2id.DEFAULT_MEMORY_KIB,
+    /** Argon2id pass count written into newly exported `.proseplow` backup headers. */
+    private val backupIterations: Int = Argon2id.DEFAULT_ITERATIONS,
+    /** Argon2id lane count written into newly exported `.proseplow` backup headers. */
+    private val backupParallelism: Int = Argon2id.DEFAULT_PARALLELISM,
+    /** Stretches UTF-8 passphrase bytes with Argon2id (RFC 9106); defaults to [Argon2id.derive]. */
+    private val stretchBackupKey: (
+        password: ByteArray,
+        salt: ByteArray,
+        memoryKiB: Int,
+        iterations: Int,
+        parallelism: Int,
+        length: Int,
+    ) -> ByteArray = Argon2id::derive,
 ) {
     /**
      * The current configuration: null until a passphrase has been set up, and whenever [start]
@@ -142,6 +159,15 @@ class LockManager(
     /** The biometric key generation made by [prepareBiometricEnrollment] and not yet committed. */
     private var pendingBiometric: Int? = null
 
+    /** Rotated data key and binding wrap prepared before launching the system picker for a Settings restore. */
+    private class PendingRestore(
+        val key: DataKey,
+        val wrap: PassphraseWrap,
+        val binding: KeyId,
+    )
+
+    private var pendingRestore: PendingRestore? = null
+
     /**
      * Whether [config] is known to be what a restart finds even after a power loss. While it is
      * not, the configuration before it may still come back, so no key is deleted: see
@@ -151,6 +177,10 @@ class LockManager(
 
     init {
         require(iterations in 1..PassphraseWrap.MAX_ITERATIONS)
+        require(backupParallelism in Argon2id.MIN_PARALLELISM..Argon2id.MAX_PARALLELISM)
+        require(backupIterations in 1..BackupHeader.MAX_ITERATIONS)
+        require(minBackupMemoryKiB in (8 * backupParallelism)..Argon2id.MAX_MEMORY_KIB)
+        require(backupMemoryKiB in minBackupMemoryKiB..Argon2id.MAX_MEMORY_KIB && backupMemoryKiB % (4 * backupParallelism) == 0)
     }
 
     /**
@@ -160,6 +190,7 @@ class LockManager(
     @Throws(IOException::class)
     fun start(): StartResult {
         pendingBiometric = null
+        cancelPendingRestore()
         config = null
         configDurable = false
         val stored = try {
@@ -527,6 +558,24 @@ class LockManager(
         }
     }
 
+    /**
+     * Ends the period of fingerprint unlock now ([LockConfig.fingerprintPeriodStart] becomes
+     * null), so only the passphrase opens the app until the next passphrase check starts a new
+     * period. Fingerprint unlock itself stays set up and its key is untouched. If the write
+     * fails, the period has still ended in memory for this run.
+     */
+    fun expireFingerprintPeriod() {
+        val current = config ?: return
+        if (current.fingerprintPeriodStart == null) return
+        val updated = current.copy(fingerprintPeriodStart = null)
+        try {
+            save(updated)
+        } catch (_: IOException) {
+            config = updated
+            configDurable = false
+        }
+    }
+
     /** Stores [LockConfig.fingerprintPeriodSeconds]; one of [LockConfig.FINGERPRINT_PERIOD_CHOICES_SECONDS]. */
     @Throws(IOException::class)
     fun setFingerprintPeriod(seconds: Int) {
@@ -606,20 +655,37 @@ class LockManager(
     }
 
     /**
-     * The readable copy of how long messages are kept, in days ([LockConfig.messageLifetimeDays]);
+     * The readable copy of how long chats are kept, in hours ([LockConfig.messageLifetimeHours]);
      * the default while there is no configuration.
      */
-    val messageLifetimeDays: Int get() = config?.messageLifetimeDays ?: LockConfig.DEFAULT_MESSAGE_LIFETIME_DAYS
+    val messageLifetimeHours: Int get() = config?.messageLifetimeHours ?: LockConfig.DEFAULT_MESSAGE_LIFETIME_HOURS
 
     /**
-     * Stores the readable copy of how long messages are kept; one of
-     * [LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS]. Nothing is written when it already is [days].
+     * Stores the readable copy of how long chats are kept; one of
+     * [LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS]. Nothing is written when it already is [hours].
      */
     @Throws(IOException::class)
-    fun setMessageLifetimeDays(days: Int) {
-        require(days in LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS)
+    fun setMessageLifetimeHours(hours: Int) {
+        require(hours in LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS)
         val current = checkNotNull(config) { "No passphrase has been set up" }
-        if (current.messageLifetimeDays != days) save(current.copy(messageLifetimeDays = days))
+        if (current.messageLifetimeHours != hours) save(current.copy(messageLifetimeHours = hours))
+    }
+
+    /**
+     * The readable copy of how long pinned chats are kept, in hours
+     * ([LockConfig.pinnedLifetimeHours]); the default while there is no configuration.
+     */
+    val pinnedLifetimeHours: Int get() = config?.pinnedLifetimeHours ?: LockConfig.DEFAULT_PINNED_LIFETIME_HOURS
+
+    /**
+     * Stores the readable copy of how long pinned chats are kept; one of
+     * [LockConfig.PINNED_LIFETIME_CHOICES_HOURS]. Nothing is written when it already is [hours].
+     */
+    @Throws(IOException::class)
+    fun setPinnedLifetimeHours(hours: Int) {
+        require(hours in LockConfig.PINNED_LIFETIME_CHOICES_HOURS)
+        val current = checkNotNull(config) { "No passphrase has been set up" }
+        if (current.pinnedLifetimeHours != hours) save(current.copy(pinnedLifetimeHours = hours))
     }
 
     /** The readable copy of the switch that keeps the model's memory ([LockConfig.keepModelMemory]); on while there is no configuration. */
@@ -644,6 +710,20 @@ class LockManager(
     fun setFinishAnswerAfterLocking(enabled: Boolean) {
         val current = checkNotNull(config) { "No passphrase has been set up" }
         if (current.finishAnswerAfterLocking != enabled) save(current.copy(finishAnswerAfterLocking = enabled))
+    }
+
+    /** Base64 X.509 SPKI P-256 public key for locked pending-inbox drops, or null when not yet recorded. */
+    val inboxPublicKey: String? get() = config?.inboxPublicKey
+
+    /**
+     * Records [publicKeyBase64] as [LockConfig.inboxPublicKey] when valid and changed.
+     * @throws IllegalArgumentException if [publicKeyBase64] is not a valid Base64 P-256 SPKI key.
+     */
+    @Throws(IOException::class)
+    fun setInboxPublicKey(publicKeyBase64: String) {
+        require(LockConfig.isValidInboxPublicKey(publicKeyBase64)) { "Invalid inbox P-256 public key" }
+        val current = checkNotNull(config) { "No passphrase has been set up" }
+        if (current.inboxPublicKey != publicKeyBase64) save(current.copy(inboxPublicKey = publicKeyBase64))
     }
 
     /**
@@ -678,6 +758,7 @@ class LockManager(
      */
     fun reset(deleteData: () -> Boolean): ResetReport {
         pendingBiometric = null
+        cancelPendingRestore()
         val keysDeleted = try {
             vault.deleteAll()
             true
@@ -700,6 +781,232 @@ class LockManager(
         return ResetReport(keysDeleted = keysDeleted, dataDeleted = dataDeleted, configDeleted = configDeleted)
     }
 
+    /** True when nothing is set up or stored on disk, so first-run set-up or first-run restore is permitted (`SETUP-10`). */
+    @Throws(IOException::class)
+    fun canSetUp(): Boolean = config == null && store.read() == null && !encryptedDataExists()
+
+    /** Freshly salted [BackupHeader] using this manager's configured Argon2id parameters. */
+    fun newBackupHeader(requiresExportKey: Boolean): BackupHeader = BackupHeader.create(
+        requiresExportKey = requiresExportKey,
+        random = random,
+        memoryKiB = backupMemoryKiB,
+        iterations = backupIterations,
+        parallelism = backupParallelism,
+        minMemoryKiB = minBackupMemoryKiB,
+    )
+
+    /** Snapshot of the current lock configuration's non-secret policy settings for a backup bundle's metadata record. */
+    fun currentPolicyMetadata(appVersionCode: Long = 0L): BackupPolicyMetadata {
+        val current = checkNotNull(config) { "No passphrase has been set up" }
+        return BackupPolicyMetadata(
+            lockTimeoutSeconds = current.lockTimeoutSeconds,
+            finishAnswerAfterLocking = current.finishAnswerAfterLocking,
+            fingerprintPeriodSeconds = current.fingerprintPeriodSeconds,
+            backgroundMaintenance = current.backgroundMaintenance,
+            exportedAtWallMillis = clock.wallMillis().coerceIn(0, TrustedTime.MAX_WALL_MILLIS),
+            appVersionCode = appVersionCode.coerceAtLeast(0L),
+        )
+    }
+
+    /** Generates a fresh 256-bit [DataKey] for staging a first-run backup restore. */
+    fun generateDataKey(): DataKey = DataKey.generate(random)
+
+    /**
+     * Derives the 256-bit [DataKey] of a `.proseplow` bundle from [header], [passphrase] and
+     * optional 16-byte [exportKeyRaw] via Argon2id + HKDF-SHA256. Does not clear [passphrase] or
+     * [exportKeyRaw] (the caller wipes both).
+     */
+    fun deriveBackupKey(
+        header: BackupHeader,
+        passphrase: CharArray,
+        exportKeyRaw: ByteArray?,
+    ): DataKey {
+        require(PassphraseRules.checkEntered(passphrase) == null) { "The passphrase cannot be empty or exceed ${PassphraseRules.MAX_LENGTH} characters" }
+        return BackupKeyDerivation.deriveBundleKey(
+            header = header,
+            passphrase = passphrase,
+            exportKeyRaw = exportKeyRaw,
+            minMemoryKiB = minBackupMemoryKiB,
+            stretchBackupKey = stretchBackupKey,
+        )
+    }
+
+    /**
+     * Commits a verified first-run restore: wraps [newDataKey] under [passphrase] and a fresh
+     * hardware binding key, writes `lock.json` durably with the backup's [metadata] preferences
+     * and [terms], and runs [installFiles] to move the staged `.enc` files into place. If
+     * [installFiles] fails partway through, [cleanFailedInstall] removes any partially moved files
+     * before `lock.json` is deleted so `start()` remains in clean first-run set-up rather than
+     * `Unrecoverable(CONFIG_MISSING)`.
+     */
+    @Throws(IOException::class, GeneralSecurityException::class)
+    fun commitFirstRunRestore(
+        newDataKey: DataKey,
+        passphrase: CharArray,
+        metadata: BackupPolicyMetadata,
+        terms: TermsAgreement? = null,
+        cleanFailedInstall: () -> Unit = {},
+        installFiles: () -> Unit,
+    ): PassphraseResult.Success = withNfc(passphrase) { text ->
+        check(config == null) { "A passphrase is already set" }
+        require(!newDataKey.isDestroyed) { "The restored data key has been destroyed" }
+        require(PassphraseRules.checkNormalised(text) == null) { "The passphrase does not meet the rules" }
+        require(metadata.isValid()) { "The backup policy metadata is not valid" }
+        require(terms == null || terms.isValid()) { "The agreement to the terms is not valid" }
+        check(store.read() == null && !encryptedDataExists()) { "The app is already set up" }
+        ignoreFailure { vault.deleteAll() }
+        val binding = newBindingKey()
+        commitOrDelete(binding) {
+            val durable = save(
+                LockConfig(
+                    passphrase = passphraseWrap(newDataKey, text, binding.generation),
+                    lockTimeoutSeconds = metadata.lockTimeoutSeconds,
+                    finishAnswerAfterLocking = metadata.finishAnswerAfterLocking,
+                    fingerprintPeriodSeconds = metadata.fingerprintPeriodSeconds,
+                    backgroundMaintenance = metadata.backgroundMaintenance,
+                    highestKeyGeneration = binding.generation,
+                    fingerprintPeriodStart = periodStartNow(),
+                    trustedTime = trustedClock.mark(),
+                    acceptedTermsVersion = terms?.version ?: 0,
+                    acceptedTerms = terms,
+                ),
+            )
+            if (!durable) {
+                config = null
+                ignoreFailure { store.delete() }
+                throw IOException("The lock configuration could not be made durable")
+            }
+            try {
+                installFiles()
+            } catch (e: Exception) {
+                ignoreFailure { cleanFailedInstall() }
+                config = null
+                configDurable = false
+                ignoreFailure { store.delete() }
+                throw e
+            }
+        }
+        PassphraseResult.Success(newDataKey, PassphraseProof(clock.elapsedMillis()))
+    }
+
+    /**
+     * Verifies [currentPassphrase] for a restore from Security Settings (`PASS-12`) and, on
+     * success, immediately generates a rotated [DataKey] and wraps it under [currentPassphrase]
+     * and a fresh uncommitted binding key generation so the caller can wipe [currentPassphrase]
+     * before opening the system document picker without touching live `lock.json` or live data.
+     */
+    @Throws(IOException::class, GeneralSecurityException::class)
+    fun prepareSettingsRestore(currentPassphrase: CharArray): PassphraseResult {
+        val checked = checkPassphrase(currentPassphrase)
+        if (checked !is PassphraseResult.Success) return checked
+        checked.key.destroy()
+        val rotatedKey = prepareSettingsRestoreAfterUnlock(currentPassphrase)
+        return PassphraseResult.Success(rotatedKey, checked.proof)
+    }
+
+    /**
+     * Generates a rotated [DataKey] and pre-wraps it under an already-verified phone passphrase
+     * [verifiedPassphrase] and a fresh uncommitted binding key generation (used both by
+     * [prepareSettingsRestore] and when unlocking the phone right after picking a backup file
+     * under `"Lock after: Immediately"`).
+     */
+    @Throws(IOException::class, GeneralSecurityException::class)
+    fun prepareSettingsRestoreAfterUnlock(verifiedPassphrase: CharArray): DataKey {
+        check(config != null) { "No passphrase has been set up" }
+        cancelPendingRestore()
+        val rotatedKey = DataKey.generate(random)
+        val binding = newBindingKey()
+        val wrap = try {
+            withNfc(verifiedPassphrase) { text ->
+                passphraseWrap(rotatedKey, text, binding.generation)
+            }
+        } catch (e: Exception) {
+            rotatedKey.destroy()
+            ignoreFailure { vault.delete(binding) }
+            throw e
+        }
+        pendingRestore = PendingRestore(rotatedKey, wrap, binding)
+        return rotatedKey
+    }
+
+    /** True while a prepared Settings restore ticket is awaiting bundle verification. */
+    fun hasPendingRestore(): Boolean = pendingRestore?.key?.isDestroyed == false
+
+    /**
+     * Creates a staging-attempt [DataCrypto] over a copy of the prepared restore key so that a
+     * failed bundle check can destroy the attempt's cipher without invalidating the prepared key
+     * for a retry.
+     */
+    fun pendingRestoreStagingCrypto(): DataCrypto {
+        val prepared = checkNotNull(pendingRestore) { "No restore is prepared" }
+        if (prepared.key.isDestroyed) throw KeyDestroyedException()
+        return DataCrypto(DataKey(prepared.key.bytes), random)
+    }
+
+    /** Discards any uncommitted Settings restore key and deletes its uncommitted binding key. */
+    fun cancelPendingRestore() {
+        val prepared = pendingRestore ?: return
+        pendingRestore = null
+        prepared.key.destroy()
+        ignoreFailure { vault.delete(prepared.binding) }
+    }
+
+    /**
+     * Commits a verified Settings restore: installs the staged files, atomically updates
+     * `lock.json` to wrap the rotated [DataKey] under the current phone passphrase (clearing any
+     * old biometric wrap and adopting [metadata]'s lock preferences while keeping the existing
+     * terms agreement), deletes all superseded binding, biometric and per-job Keystore keys, and
+     * returns the rotated [DataKey] for the new unlocked session.
+     */
+    @Throws(IOException::class)
+    fun commitSettingsRestore(
+        metadata: BackupPolicyMetadata,
+        installFiles: () -> Unit,
+    ): DataKey {
+        val prepared = checkNotNull(pendingRestore) { "No restore is prepared" }
+        val current = checkNotNull(config) { "No passphrase has been set up" }
+        require(metadata.isValid()) { "The backup policy metadata is not valid" }
+        if (prepared.key.isDestroyed) throw KeyDestroyedException()
+        cancelBiometricEnrollment()
+        pendingRestore = null
+        try {
+            save(
+                current.copy(
+                    passphrase = prepared.wrap,
+                    biometric = null,
+                    fingerprintInvalidated = false,
+                    lockTimeoutSeconds = metadata.lockTimeoutSeconds,
+                    finishAnswerAfterLocking = metadata.finishAnswerAfterLocking,
+                    fingerprintPeriodSeconds = metadata.fingerprintPeriodSeconds,
+                    backgroundMaintenance = metadata.backgroundMaintenance,
+                    failedAttempts = 0,
+                    lastFailureWallMillis = 0,
+                    lastFailureElapsedMillis = 0,
+                    highestKeyGeneration = maxOf(current.highestKeyGeneration, prepared.binding.generation),
+                    fingerprintPeriodStart = periodStartNow(),
+                    messageLifetimeHours = LockConfig.DEFAULT_MESSAGE_LIFETIME_HOURS,
+                    pinnedLifetimeHours = LockConfig.DEFAULT_PINNED_LIFETIME_HOURS,
+                    trustedTime = trustedClock.mark(),
+                    keepModelMemory = true,
+                    inboxPublicKey = null,
+                ),
+            )
+        } catch (e: Exception) {
+            prepared.key.destroy()
+            ignoreFailure { vault.delete(prepared.binding) }
+            throw e
+        }
+        installFiles()
+        deleteUnreferencedKeys()
+        val oldJobIds = try {
+            vault.jobKeyIds()
+        } catch (_: Exception) {
+            emptySet()
+        }
+        for (jobId in oldJobIds) ignoreFailure { vault.deleteJobKey(jobId) }
+        return prepared.key
+    }
+
     fun isFresh(proof: PassphraseProof): Boolean {
         val age = clock.elapsedMillis() - proof.atElapsedMillis
         return age in 0..PROOF_VALIDITY_MILLIS
@@ -711,7 +1018,11 @@ class LockManager(
 
     /** A generation of [kind] above every one that exists or is referenced, so nothing in use is replaced. */
     private fun nextGeneration(kind: KeyKind): Int {
-        val used = (vault.keys() + config?.referencedKeys.orEmpty() + listOfNotNull(pendingBiometric?.let { KeyId(KeyKind.BIOMETRIC, it) }))
+        val pendingKeys = listOfNotNull(
+            pendingBiometric?.let { KeyId(KeyKind.BIOMETRIC, it) },
+            pendingRestore?.binding,
+        )
+        val used = (vault.keys() + config?.referencedKeys.orEmpty() + pendingKeys)
             .filter { it.kind == kind }
             .maxOfOrNull { it.generation } ?: 0
         val highest = maxOf(used, config?.highestKeyGeneration ?: 0)
@@ -751,7 +1062,10 @@ class LockManager(
     private fun deleteUnreferencedKeys() {
         if (!configDurable) return
         val current = config ?: return
-        val keep = current.referencedKeys + listOfNotNull(pendingBiometric?.let { KeyId(KeyKind.BIOMETRIC, it) })
+        val keep = current.referencedKeys + listOfNotNull(
+            pendingBiometric?.let { KeyId(KeyKind.BIOMETRIC, it) },
+            pendingRestore?.binding,
+        )
         val existing = try {
             vault.keys()
         } catch (_: Exception) {

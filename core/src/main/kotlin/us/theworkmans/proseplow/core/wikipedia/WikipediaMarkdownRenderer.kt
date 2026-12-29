@@ -21,7 +21,7 @@ import java.text.Normalizer
  * - nested unordered, ordered and definition lists (`* label` / `: detail` adjacency and
  *   colon-indented prose quote runs included);
  * - `<blockquote>` and `{{quote box}}` blocks walking all child elements in document order with
- *   `> — Source` attributions;
+ *   `> -- Source` attributions;
  * - `<math>` LaTeX alt-text converted to readable Unicode and plain math notation;
  * - infoboxes, navboxes, hatnotes, images, galleries and apparatus sections (`References`,
  *   `See also`, `External links`, compound `References and notes`, etc.) excluded, along with

@@ -2,11 +2,13 @@ package us.theworkmans.proseplow
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.view.View
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +40,8 @@ import kotlinx.coroutines.launch
 import us.theworkmans.proseplow.background.NotificationPermission
 import us.theworkmans.proseplow.lock.FingerprintOfferDialog
 import us.theworkmans.proseplow.lock.LockedContent
+import us.theworkmans.proseplow.lock.RestoreBackupDialog
+import us.theworkmans.proseplow.lock.backupRestoreErrorRes
 import us.theworkmans.proseplow.security.BiometricLauncher
 import us.theworkmans.proseplow.security.BiometricNotice
 import us.theworkmans.proseplow.security.BiometricPurpose
@@ -109,6 +113,51 @@ class MainActivity : FragmentActivity() {
      * and the app is the same otherwise.
      */
     private val askForNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val saveExportedBackup = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val appLock = container.appLock
+        if (uri == null) {
+            appLock.completeSaveExportedBackup(null)
+        } else {
+            appLock.completeSaveExportedBackup { contentResolver.openOutputStream(uri) }
+        }
+    }
+
+    private val openSetupRestoreDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val appLock = container.appLock
+        if (uri == null) {
+            appLock.onSetupRestoreDocumentChosen(null)
+        } else {
+            appLock.onSetupRestoreDocumentChosen { contentResolver.openInputStream(uri) }
+        }
+    }
+
+    private val openSettingsRestoreDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val appLock = container.appLock
+        if (uri == null) {
+            appLock.onSettingsRestoreDocumentChosen(null)
+        } else {
+            appLock.onSettingsRestoreDocumentChosen { contentResolver.openInputStream(uri) }
+        }
+    }
+
+    private val openUsbBackupDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val appLock = container.appLock
+        if (uri == null) {
+            appLock.onUsbShareBackupDocumentChosen(null, null)
+        } else {
+            val displayName = resolveOpenableDisplayName(uri) ?: uri.lastPathSegment
+            appLock.onUsbShareBackupDocumentChosen(displayName) { contentResolver.openInputStream(uri) }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -203,6 +252,78 @@ class MainActivity : FragmentActivity() {
                 }
                 AppToasts.show(this@MainActivity, getString(text), long = true)
                 appLock.noticeShown()
+            }
+        }
+        lifecycleScope.launch {
+            appLock.backupRestored.collect { restored ->
+                if (restored) {
+                    AppToasts.show(this@MainActivity, getString(R.string.security_backup_restored), long = true)
+                    appLock.backupRestoredShown()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.backupExportedToast.collect { exported ->
+                if (exported) {
+                    AppToasts.show(this@MainActivity, getString(R.string.security_backup_exported), long = true)
+                    appLock.backupExportedToastShown()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.backupErrorToast.collect { error ->
+                if (error != null) {
+                    AppToasts.show(this@MainActivity, getString(backupRestoreErrorRes(error)), long = true)
+                    appLock.backupErrorToastShown()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.pendingExportSaveRequest.collect { request ->
+                if (request != null) {
+                    appLock.onExportSavePickerLaunched(request.id)
+                    try {
+                        saveExportedBackup.launch(request.suggestedFileName)
+                    } catch (_: RuntimeException) {
+                        appLock.onExportSavePickerLaunchFailed()
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.pendingSetupRestoreOpenRequest.collect { requestId ->
+                if (requestId != 0) {
+                    appLock.onSetupRestorePickerLaunched()
+                    try {
+                        openSetupRestoreDocument.launch(arrayOf("*/*"))
+                    } catch (_: RuntimeException) {
+                        appLock.onSetupRestorePickerLaunchFailed()
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.pendingSettingsRestoreOpenRequest.collect { requestId ->
+                if (requestId != 0) {
+                    appLock.onSettingsRestorePickerLaunched()
+                    try {
+                        openSettingsRestoreDocument.launch(arrayOf("*/*"))
+                    } catch (_: RuntimeException) {
+                        appLock.onSettingsRestorePickerLaunchFailed()
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            appLock.pendingUsbShareBackupOpenRequest.collect { requestId ->
+                if (requestId != 0) {
+                    appLock.onUsbShareBackupPickerLaunched()
+                    try {
+                        openUsbBackupDocument.launch(arrayOf("*/*"))
+                    } catch (_: RuntimeException) {
+                        appLock.onUsbShareBackupPickerLaunchFailed()
+                    }
+                }
             }
         }
         // The first time an answer is started, and never again: may the app say when one is ready?
@@ -301,6 +422,24 @@ class MainActivity : FragmentActivity() {
         DiscardedTouchNotice.showIfDue(this)
     }
 
+    private fun resolveOpenableDisplayName(uri: Uri): String? =
+        runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+
     private fun setAppContent() {
         composeView.setContent {
             ProsePlowTheme {
@@ -334,7 +473,11 @@ class MainActivity : FragmentActivity() {
                 val contentKey = remember(generation) { activityState.contentKey(generation) }
                 key(contentKey) {
                     CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
-                        AppNavigation(session = session, appLock = appLock)
+                        AppNavigation(
+                            session = session,
+                            appLock = appLock,
+                            permissionPlatform = container.permissionPlatform,
+                        )
                     }
                 }
                 val offer by appLock.fingerprintOffer.collectAsStateWithLifecycle()
@@ -344,6 +487,16 @@ class MainActivity : FragmentActivity() {
                         offer = it,
                         onAccept = { scope.launch { appLock.acceptFingerprintOffer() } },
                         onDecline = { scope.launch { appLock.declineFingerprintOffer() } },
+                    )
+                }
+                val restorePrompt by appLock.settingsRestorePrompt.collectAsStateWithLifecycle()
+                restorePrompt?.let { prompt ->
+                    RestoreBackupDialog(
+                        requiresExportKey = prompt.header.requiresExportKey,
+                        busy = prompt.busy,
+                        error = prompt.error,
+                        onSubmit = appLock::submitSettingsRestore,
+                        onDismiss = appLock::cancelSettingsRestorePrompt,
                     )
                 }
             }

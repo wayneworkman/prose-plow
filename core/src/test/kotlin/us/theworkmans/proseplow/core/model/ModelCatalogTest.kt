@@ -151,7 +151,7 @@ class ModelCatalogTest {
         assertEquals(emptyList<Int>(), model.bannedTokenIds)
         assertEquals(4096, model.deletionTokenId)
         assertFalse(model.supportsSystemPrompt)
-        assertEquals("Glint-Research/Shard-2", model.sourceRepository)
+        assertEquals("CompactAI/Shard2", model.sourceRepository)
         assertEquals("MIT", model.licence)
         // Bundled since the licence its model card declares was accepted (FEATURES.md, DEC-57).
         assertTrue(model.bundled)

@@ -53,6 +53,7 @@ import us.theworkmans.proseplow.core.chat.MessageStatus
 import us.theworkmans.proseplow.core.chat.WikiSource
 import us.theworkmans.proseplow.core.engine.FinishReason
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
+import us.theworkmans.proseplow.core.speech.ProseSpeechCleaner
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
 import us.theworkmans.proseplow.core.wikipedia.WikipediaUrl
 import us.theworkmans.proseplow.ui.NoticeCard
@@ -118,9 +119,15 @@ fun AssistantMessage(
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
     onOpenSource: (String) -> Unit = {},
+    ttsAvailable: Boolean = false,
+    isReadingAloud: Boolean = false,
+    onToggleReadAloud: () -> Unit = {},
 ) {
     val streaming = message.status == MessageStatus.STREAMING
     val answer = QwenToolFormat.visibleText(message.text, streaming = streaming)
+    val hasSpeakable = remember(message.text, streaming, ttsAvailable) {
+        ttsAvailable && !streaming && ProseSpeechCleaner.hasSpeakableProse(message.text)
+    }
     val hasToolCalls = !streaming && QwenToolFormat.parseAssistantReply(message.text).let { it.calls.isNotEmpty() || it.hadMalformedCall }
     if (!streaming && hasToolCalls && answer.isEmpty() && message.status == MessageStatus.COMPLETE) return
     Column(
@@ -148,6 +155,16 @@ fun AssistantMessage(
         if (streaming) {
             ReplyProgress(model, status, hasText = answer.isNotEmpty())
         } else if (!hasToolCalls || message.status == MessageStatus.STOPPED) {
+            if (isReadingAloud) {
+                Text(
+                    text = stringResource(R.string.voice_output_status_reading),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
             val note = when {
                 message.status == MessageStatus.STOPPED && answer.isEmpty() -> stringResource(R.string.note_stopped_empty)
                 message.status == MessageStatus.STOPPED -> stringResource(R.string.note_stopped)
@@ -171,6 +188,28 @@ fun AssistantMessage(
                 if (canContinue) TextButton(onClick = onContinue) { Text(stringResource(R.string.continue_reply)) }
                 if (answer.isNotEmpty()) {
                     MessageAction(R.drawable.ic_copy, stringResource(R.string.copy_message), onClick = { onCopy(ModelText.copiedReply(message.modelId, message.text)) })
+                }
+                if (hasSpeakable || isReadingAloud) {
+                    if (isReadingAloud) {
+                        IconButton(
+                            onClick = onToggleReadAloud,
+                            colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_stop),
+                                contentDescription = stringResource(R.string.voice_output_stop),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    } else {
+                        MessageAction(
+                            icon = R.drawable.ic_volume_up,
+                            description = stringResource(R.string.voice_output_read),
+                            onClick = onToggleReadAloud,
+                        )
+                    }
+                }
+                if (answer.isNotEmpty()) {
                     MessageAction(R.drawable.ic_refresh, stringResource(R.string.regenerate), enabled = canRegenerate, onClick = onRegenerate)
                 }
             }
@@ -179,8 +218,8 @@ fun AssistantMessage(
 }
 
 /**
- * Collapsed list of verified English Wikipedia articles attached to an assistant reply. Tapping a
- * source hands its canonical `en.wikipedia.org` URL to the phone's external browser.
+ * Collapsed list of verified Wikipedia articles and Brave web search results attached to an
+ * assistant reply. Tapping a source hands its verified URL to the phone's external browser.
  */
 @Composable
 private fun SourcesSection(
@@ -329,6 +368,11 @@ private fun ReplyProgress(model: String?, status: ReplyStatus?, hasText: Boolean
             when (status.activity) {
                 ToolActivity.MARKDOWN_FILES -> R.string.status_using_files
                 ToolActivity.WIKIPEDIA -> R.string.status_using_wikipedia
+                ToolActivity.CALCULATOR -> R.string.status_calculating
+                ToolActivity.BRAVE_SEARCH -> R.string.status_searching_web
+                ToolActivity.WEB_FETCH -> R.string.status_fetching_web
+                ToolActivity.TIMERS -> R.string.status_using_timers
+                ToolActivity.SCHEDULES -> R.string.status_using_schedules
             },
         )
         ReplyStatus.Preparing, null -> stringResource(R.string.status_preparing)

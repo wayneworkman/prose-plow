@@ -26,12 +26,13 @@ enum class MessageStatus {
 }
 
 /**
- * One verified English Wikipedia article referenced by a tool step or attached to an assistant
- * reply. Both [title] and [url] come from MediaWiki's canonical title and the app's own URL
- * builder, never from free-form URL text written by a model.
+ * One verified Wikipedia article or Brave web search result referenced by a tool step or attached
+ * to an assistant reply. Both [title] and [url] come from a verified MediaWiki or Brave Search API
+ * response (never from free-form URL text invented by a model).
  *
- * @property title canonical English Wikipedia article title.
- * @property url canonical `https://en.wikipedia.org/wiki/...` address built by the app.
+ * @property title canonical Wikipedia article title or sanitised web page title.
+ * @property url canonical Wikipedia URL built by the app, or validated `https://` / `http://`
+ *   result URL returned by Brave Search.
  */
 @Serializable
 data class WikiSource(
@@ -58,11 +59,12 @@ data class WikiSource(
  * @property toolSummary for a [Role.TOOL] message, a short one-line summary shown in the chat;
  *   null otherwise.
  * @property toolFailed for a [Role.TOOL] message, true when the tool call was rejected or failed.
- * @property sources verified Wikipedia articles shown under an assistant reply, or read/saved by a
- *   `wiki_read` / `wiki_grep` / `save_article_to_local_storage` [Role.TOOL] message.
- * @property candidateSources verified Wikipedia search-hit articles returned by a `wiki_search`
- *   [Role.TOOL] message, kept so later citations in the chat can resolve exact titles without
- *   trusting model-written URLs.
+ * @property sources verified Wikipedia or web sources shown under an assistant reply, or
+ *   read/saved by a `wiki_read` / `wiki_grep` / `save_article_to_local_storage` [Role.TOOL]
+ *   message.
+ * @property candidateSources verified Wikipedia or Brave web search hits returned by a
+ *   `wiki_search` or `brave_search` [Role.TOOL] message, kept so citations in the chat can resolve
+ *   exact titles or URLs without trusting model-written URLs.
  */
 @Serializable
 data class ChatMessage(

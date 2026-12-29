@@ -25,8 +25,8 @@ plugins {
 fun setting(property: String, environment: String): Provider<String> =
     providers.gradleProperty(property).orElse(providers.environmentVariable(environment))
 
-// The three directories outside the repository have defaults under ~/proseplow, the places the
-// README's build instructions use, so that a build that follows them needs no setting at all.
+// The three directories outside the repository have defaults under ~/proseplow, the places
+// docs/building.md uses, so that a build that follows it needs no setting at all.
 val proseplowHome: String = File(System.getProperty("user.home"), "proseplow").path
 
 // Which models go into the APK: "all" (the default: an app is built to be used), "none", or
@@ -267,7 +267,22 @@ abstract class ConvertModels @Inject constructor(private val exec: ExecOperation
 
         val sources = File(checkpointDirectory.get())
         val python = File(pythonEnvironment.get(), "bin/python")
-        val missing = pending.filter { checkpointOf(sources, it) == null }
+        val missingSources = pending.flatMap { entry ->
+            buildList {
+                if (checkpointOf(sources, entry.id, "model", entry.repository, entry.revision) == null) {
+                    add(PackageModels.ExtraSource(entry.id, "model", entry.repository, entry.revision))
+                }
+                for (extra in entry.extraSources) {
+                    if (checkpointOf(sources, extra.id, extra.repoType, extra.repository, extra.revision) == null) {
+                        add(extra)
+                    }
+                }
+            }
+        }.distinctBy { "${it.repoType}:${it.repository}:${it.revision}" }
+        val missing = pending.filter { entry ->
+            checkpointOf(sources, entry.id, "model", entry.repository, entry.revision) == null ||
+                entry.extraSources.any { checkpointOf(sources, it.id, it.repoType, it.repository, it.revision) == null }
+        }
         // Both are checked before either is reported, so that one message says everything that is missing.
         val noPython = !python.canExecute()
         if (missing.isNotEmpty() || noPython) {
@@ -276,18 +291,19 @@ abstract class ConvertModels @Inject constructor(private val exec: ExecOperation
                 buildString {
                     if (noPython) {
                         append("Converting ${pending.joinToString { it.id }} needs the Python environment, and there is none at ${pythonEnvironment.get()} ")
-                        append("(no bin/python). Create it as README.md, \"The Python environment\", says, or name the one you have with ")
+                        append("(no bin/python). Create it as docs/building.md, \"The Python environment\", says, or name the one you have with ")
                         append("-Pproseplow.venv=<dir> or PROSEPLOW_VENV.\n")
                         if (missing.isNotEmpty()) append("\n")
                     }
                     if (missing.isNotEmpty()) {
                         append("Not converted yet, and no checkpoint to convert from: ${missing.joinToString { it.id }}.\n")
                         append("The checkpoints are looked for in $sources (-Pproseplow.modelSrc=<dir> or PROSEPLOW_MODEL_SRC to look elsewhere).\n")
-                        append("Download ${if (missing.size == 1) "it" else "them"} at the pinned revision (README.md, \"Get the model checkpoints\")")
+                        append("Download ${if (missingSources.size == 1) "it" else "them"} at the pinned revision (docs/building.md, \"Get the model checkpoints\")")
                         append(if (noPython) ", once the Python environment is there:\n\n" else ":\n\n")
-                        for (entry in missing) {
-                            append("    \"$hf\" download ${entry.repository} --revision ${entry.revision} \\\n")
-                            append("        --local-dir \"${File(sources, entry.id)}\"\n")
+                        for (src in missingSources) {
+                            val typeFlag = if (src.repoType == "dataset") "--repo-type dataset " else ""
+                            append("    \"$hf\" download $typeFlag${src.repository} --revision ${src.revision} \\\n")
+                            append("        --local-dir \"${File(sources, src.id)}\"\n")
                         }
                         append("\nOr leave ${if (missing.size == 1) "it" else "them"} out of the APK: -Pproseplow.models=<ids> names the models to bundle, -Pproseplow.models=none bundles none.")
                     }
@@ -296,7 +312,7 @@ abstract class ConvertModels @Inject constructor(private val exec: ExecOperation
         }
 
         for (entry in pending) {
-            logger.lifecycle("$path: converting ${entry.id} from ${checkpointOf(sources, entry)} (one model at a time)")
+            logger.lifecycle("$path: converting ${entry.id} from ${checkpointOf(sources, entry.id, "model", entry.repository, entry.revision)} (one model at a time)")
             val started = System.nanoTime()
             val result = exec.exec {
                 commandLine(
@@ -316,13 +332,13 @@ abstract class ConvertModels @Inject constructor(private val exec: ExecOperation
             if (result.exitValue == MISSING_PACKAGES) {
                 throw GradleException(
                     "The Python environment at ${pythonEnvironment.get()} lacks packages the converters need (named above). " +
-                        "Run `pip install -r native/requirements.txt` in it (README.md, \"The Python environment\").",
+                        "Run `pip install -r native/requirements.txt` in it (docs/building.md, \"The Python environment\").",
                 )
             }
             if (result.exitValue != 0) {
                 throw GradleException(
                     "${entry.id}: models/convert_models.py failed (exit ${result.exitValue}); its message is above. A checkpoint file " +
-                        "that is not the pinned one is replaced by downloading it again (README.md, \"Get the model checkpoints\").",
+                        "that is not the pinned one is replaced by downloading it again (docs/building.md, \"Get the model checkpoints\").",
                 )
             }
             logger.lifecycle("$path: ${entry.id} converted in ${(System.nanoTime() - started) / 1_000_000_000} s")
@@ -334,12 +350,14 @@ abstract class ConvertModels @Inject constructor(private val exec: ExecOperation
         const val MISSING_PACKAGES = 3
     }
 
-    /** The directory of [entry]'s checkpoint under [sources], in either layout convert_models.py accepts, or null. */
-    private fun checkpointOf(sources: File, entry: PackageModels.Entry): File? =
-        listOf(
-            File(sources, entry.id),
-            File(sources, "models--${entry.repository.replace("/", "--")}/snapshots/${entry.revision}"),
+    /** The directory of a checkpoint or dataset under [sources], in either layout convert_models.py accepts, or null. */
+    private fun checkpointOf(sources: File, id: String, repoType: String, repository: String, revision: String): File? {
+        val prefix = if (repoType == "dataset") "datasets" else "models"
+        return listOf(
+            File(sources, id),
+            File(sources, "$prefix--${repository.replace("/", "--")}/snapshots/$revision"),
         ).firstOrNull { it.isDirectory }
+    }
 
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -447,8 +465,18 @@ abstract class PackageModels : DefaultTask() {
         }
     }
 
+    /** One extra input repository pinned alongside a model in models/manifest.json. */
+    class ExtraSource(val id: String, val repoType: String, val repository: String, val revision: String)
+
     /** One model of the manifest that can be packaged, with where its checkpoint is published. */
-    class Entry(val id: String, val output: String, val sha256: String, val repository: String, val revision: String)
+    class Entry(
+        val id: String,
+        val output: String,
+        val sha256: String,
+        val repository: String,
+        val revision: String,
+        val extraSources: List<ExtraSource> = emptyList(),
+    )
 
     companion object {
         const val ASSET_DIRECTORY = "models"
@@ -463,7 +491,7 @@ abstract class PackageModels : DefaultTask() {
             if (wanted.isEmpty() || wanted == listOf("none")) return emptyList()
             @Suppress("UNCHECKED_CAST") // The manifest's shape is fixed by models/README.md.
             val models = (JsonSlurper().parse(manifest) as Map<String, Any?>)["models"] as List<Map<String, Any?>>
-            val bundled = models.filter { it["status"] == "ready" && it["purpose"] == "bundled" }
+            val bundled = models.filter { it["status"] == "ready" && it["purpose"] in setOf("bundled", "bundled-speech") }
             val chosen = if (wanted == listOf("all")) {
                 bundled
             } else {
@@ -483,7 +511,17 @@ abstract class PackageModels : DefaultTask() {
                 val id = model["id"] as String
                 val sha256 = model["output_sha256"] as String?
                     ?: throw GradleException("$id has no output_sha256 in models/manifest.json; a model is only packaged against a pinned hash.")
-                Entry(id, model["output"] as String, sha256, model["repository"] as String, model["revision"] as String)
+                @Suppress("UNCHECKED_CAST")
+                val rawExtras = (model["extra_sources"] as? Map<String, Map<String, Any?>>).orEmpty()
+                val extras = rawExtras.entries.sortedBy { it.key }.map { (_, spec) ->
+                    ExtraSource(
+                        id = spec["id"] as String,
+                        repoType = (spec["repo_type"] as? String) ?: "model",
+                        repository = spec["repository"] as String,
+                        revision = spec["revision"] as String,
+                    )
+                }
+                Entry(id, model["output"] as String, sha256, model["repository"] as String, model["revision"] as String, extras)
             }
         }
     }

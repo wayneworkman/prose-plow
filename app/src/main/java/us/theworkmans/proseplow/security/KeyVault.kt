@@ -36,6 +36,32 @@ data class KeyId(val kind: KeyKind, val generation: Int) {
         const val ALIAS_PREFIX = "proseplow."
 
         /**
+         * Prefix of every non-user-authenticated per-job AES-256-GCM Keystore key wrapping an armed
+         * background wakeup bundle (`files/armed-jobs/<jobId>.enc`). Begins with [ALIAS_PREFIX] so
+         * [KeyVault.deleteAll] wipes every armed job key on reset or orphaned set-up clean-up, while
+         * remaining distinct from [parse] so [LockManager] never sweeps active armed job keys during
+         * binding/biometric key rotation.
+         */
+        const val JOB_ALIAS_PREFIX = "proseplow.job."
+        private val JOB_ID_REGEX = Regex("[A-Za-z0-9_-]{1,64}")
+
+        /** True when [jobId] is a valid identifier for a per-job Keystore key. */
+        fun isValidJobId(jobId: String): Boolean = JOB_ID_REGEX.matches(jobId)
+
+        /** Keystore alias (without test namespace) for [jobId]. */
+        fun jobAlias(jobId: String): String {
+            require(isValidJobId(jobId)) { "Invalid job key id" }
+            return JOB_ALIAS_PREFIX + jobId
+        }
+
+        /** Extracts the job id from a bare (un-namespaced) Keystore [alias], or null if not a job key. */
+        fun parseJobId(alias: String): String? {
+            if (!alias.startsWith(JOB_ALIAS_PREFIX)) return null
+            val id = alias.substring(JOB_ALIAS_PREFIX.length)
+            return id.takeIf(::isValidJobId)
+        }
+
+        /**
          * The highest generation there can be. Every generation up to it has an alias that
          * [parse] reads back (at most this many digits), so no key of the app can ever be
          * invisible to [KeyVault.keys] and escape the clean-up. Far beyond any real use (one
@@ -74,9 +100,10 @@ data class KeyId(val kind: KeyKind, val generation: Int) {
  *   opens once its binding key is deleted.
  * - The biometric key (AES-256-GCM, strong biometric authentication for every use, invalidated
  *   when biometrics are enrolled or removed) wraps the data key for fingerprint unlock.
- *
- * There is no key that opens the data without the user: the lock is mandatory, and the data key
- * only ever exists wrapped by the passphrase key and, optionally, the biometric key.
+ * - Per-job wakeup keys (`proseplow.job.<jobId>`, AES-256-GCM, no user authentication) wrap only a
+ *   single armed wakeup timer's staged payload (`files/armed-jobs/<jobId>.enc`) and are deleted
+ *   immediately when a one-shot timer fires or is cancelled; the master data key never touches a
+ *   per-job key and remains unreachable while locked.
  */
 interface KeyVault {
     /** Creates (or replaces) the binding key of [generation]. */
@@ -96,6 +123,35 @@ interface KeyVault {
 
     /** As [biometricEncryptCipher], for unwrapping a blob encrypted with [iv]. */
     fun biometricDecryptCipher(generation: Int, iv: ByteArray): Cipher
+
+    /** Creates (or replaces) a non-user-authenticated AES-256-GCM key scoped strictly to [jobId]. */
+    fun createJobKey(jobId: String)
+
+    /**
+     * Encrypts [plaintext] with the per-job AES-256-GCM key of [jobId] and authenticated [aad],
+     * returning `iv (12 bytes) || ciphertext || tag (16 bytes)`.
+     *
+     * @throws KeyUnavailableException if the per-job key is missing or unusable.
+     */
+    fun sealWithJobKey(jobId: String, aad: ByteArray, plaintext: ByteArray): ByteArray
+
+    /**
+     * Decrypts [wrapped] (`iv || ciphertext || tag`) with the per-job AES-256-GCM key of [jobId]
+     * and authenticated [aad].
+     *
+     * @throws KeyUnavailableException if the per-job key is missing or unusable.
+     * @throws UndecryptableException if [wrapped] is malformed or authentication fails.
+     */
+    fun openWithJobKey(jobId: String, aad: ByteArray, wrapped: ByteArray): ByteArray
+
+    /** True when the per-job key for [jobId] exists in the vault. */
+    fun hasJobKey(jobId: String): Boolean = jobId in jobKeyIds()
+
+    /** Deletes the per-job key for [jobId] if it exists. */
+    fun deleteJobKey(jobId: String)
+
+    /** Identifiers of all per-job wakeup keys currently present in the vault. */
+    fun jobKeyIds(): Set<String>
 
     /** The app's keys that exist (in a known alias form). */
     fun keys(): Set<KeyId>

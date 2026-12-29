@@ -21,7 +21,9 @@ import us.theworkmans.proseplow.AppSession
 import us.theworkmans.proseplow.SessionFixture
 import us.theworkmans.proseplow.close
 import us.theworkmans.proseplow.core.chat.ChatErrorKind
+import us.theworkmans.proseplow.core.chat.ChatSearchQuery
 import us.theworkmans.proseplow.core.chat.ChatSession
+import us.theworkmans.proseplow.core.chat.MessageLifetime
 import us.theworkmans.proseplow.core.chat.MessageStatus
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.engine.EngineError
@@ -157,7 +159,7 @@ class ChatControllerTest {
         assertEquals(EngineState.Ready(qwen), session.state.engine)
 
         session.close()
-        assertEquals("a chat with nothing in it is not stored", emptyList<String>(), app.fileNames())
+        assertEquals("a chat with nothing in it is not stored", listOf("inbox-priv.enc"), app.fileNames())
         assertEquals(1, app.engine.forgetKeepingSavedCount)
     }
 
@@ -214,7 +216,7 @@ class ChatControllerTest {
         assertEquals("the question is on disk before the model has said a word", "Count", app.stored(id)!!.messages[0].text)
         assertEquals(MessageStatus.STREAMING, app.stored(id)!!.messages[1].status)
 
-        assertEquals("and so is the list that names the chat", listOf("session-index.enc", "sessions/$id.enc"), app.fileNames())
+        assertEquals("and so is the list that names the chat", listOf("inbox-priv.enc", "session-index.enc", "sessions/$id.enc"), app.fileNames())
 
         // Words arrive every 400 ms. The file follows lazily: at most a second behind, not once a word.
         advanceTimeBy(1_300)
@@ -232,7 +234,7 @@ class ChatControllerTest {
         assertFalse(app.diskContains("three"))
 
         session.close()
-        assertEquals(listOf("session-index.enc", "sessions/$id.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$id.enc"), app.fileNames())
         val again = unlocked()
         assertEquals("the app opens to the chat that was on screen", session.openSession, again.openSession)
         assertEquals(session.state.chats, again.state.chats)
@@ -1062,7 +1064,7 @@ class ChatControllerTest {
         assertEquals(kept, session.id)
         session.close()
 
-        assertEquals(listOf("session-index.enc", "sessions/$kept.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$kept.enc"), app.fileNames())
         session = unlocked()
         assertEquals(listOf(kept), session.state.chats.map { it.id })
         assertFalse(session.state.chats.any { it.id == empty })
@@ -1202,7 +1204,7 @@ class ChatControllerTest {
         assertFalse(File(app.layout.sessions, "$doomed.enc").exists())
         session.close()
 
-        assertEquals(listOf("session-index.enc", "sessions/$kept.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$kept.enc"), app.fileNames())
         session = unlocked()
         assertEquals(listOf(kept), session.state.chats.map { it.id })
         session.close()
@@ -1228,7 +1230,7 @@ class ChatControllerTest {
         assertEquals(listOf(onScreen), session.state.chats.map { it.id })
         assertFalse(File(app.layout.sessions, "$doomed.enc").exists())
         session.close()
-        assertEquals(listOf("session-index.enc", "sessions/$onScreen.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$onScreen.enc"), app.fileNames())
     }
 
     @Test
@@ -1245,7 +1247,7 @@ class ChatControllerTest {
         assertEquals(boris, session.openSession.modelId)
         assertEquals(emptyList<Any>(), session.state.chats)
         session.close()
-        assertEquals("only the index is left, and it is empty", listOf("session-index.enc"), app.fileNames())
+        assertEquals("only the index is left, and it is empty", listOf("inbox-priv.enc", "session-index.enc"), app.fileNames())
         session = unlocked()
         assertEquals(emptyList<Any>(), session.state.chats)
         assertEquals(emptyList<Any>(), session.openSession.messages)
@@ -1273,7 +1275,7 @@ class ChatControllerTest {
         runCurrent()
         assertFalse("no late word of the reply wrote the file again", File(app.layout.sessions, "$doomed.enc").exists())
         session.close()
-        assertEquals(listOf("session-index.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc"), app.fileNames())
     }
 
     // --- Files that cannot be read -------------------------------------------------------------
@@ -1389,7 +1391,7 @@ class ChatControllerTest {
         assertEquals("Was I saved?", session.state.chats.single().title)
         assertEquals("the app still starts with a new chat: the orphan was not the one on screen", emptyList<Any>(), session.openSession.messages)
         session.close()
-        assertEquals("and the index now lists it", listOf("session-index.enc", "sessions/orphan.enc"), app.fileNames())
+        assertEquals("and the index now lists it", listOf("inbox-priv.enc", "session-index.enc", "sessions/orphan.enc"), app.fileNames())
     }
 
     // --- The end of the session ----------------------------------------------------------------
@@ -1488,6 +1490,125 @@ class ChatControllerTest {
 
         assertEquals("turn stayed active across the hand-off", listOf(true), turnActiveTransitions)
         observer.cancel()
+        session.close()
+    }
+
+    @Test
+    fun pinnedChatsGroupAboveUnpinnedByRecencyAndUnpinningRestoresChronologicalPlace() = runTest {
+        var session = unlocked()
+        exchange(session, "Oldest chat", "One.")
+        val oldest = session.id
+        session.chat.newChat()
+        app.clock.advance(1_000)
+        exchange(session, "Middle chat", "Two.")
+        val middle = session.id
+        session.chat.newChat()
+        app.clock.advance(1_000)
+        exchange(session, "Newest chat", "Three.")
+        val newest = session.id
+
+        assertEquals(listOf(newest, middle, oldest), session.state.chats.map { it.id })
+
+        // Pin oldest and middle: pinned group comes first ordered by recency (middle, oldest), then unpinned (newest).
+        session.chat.setPinned(oldest, pinned = true)
+        session.chat.setPinned(middle, pinned = true)
+        runCurrent()
+        assertEquals(listOf(middle, oldest, newest), session.state.chats.map { it.id })
+        assertEquals(listOf(true, true, false), session.state.chats.map { it.pinned })
+
+        // Survives lock/unlock with files in pinned-sessions/ and sessions/.
+        session.close()
+        assertTrue(File(app.layout.pinnedSessions, "$oldest.enc").exists())
+        assertTrue(File(app.layout.pinnedSessions, "$middle.enc").exists())
+        assertTrue(File(app.layout.sessions, "$newest.enc").exists())
+
+        session = unlocked()
+        assertEquals(listOf(middle, oldest, newest), session.state.chats.map { it.id })
+
+        // Unpinning oldest (which was never loaded in this session!) moves its file back to sessions/ and restores chronological order.
+        session.chat.setPinned(oldest, pinned = false)
+        runCurrent()
+        assertEquals(listOf(middle, newest, oldest), session.state.chats.map { it.id })
+        assertTrue(File(app.layout.sessions, "$oldest.enc").exists())
+        assertFalse(File(app.layout.pinnedSessions, "$oldest.enc").exists())
+        session.close()
+    }
+
+    @Test
+    fun cancellingAQueuedSearchBeforeIoDispatcherRunsWipesQueryAndRemovesSearchJob() = runTest {
+        app = SessionFixture(temp.root, testScheduler)
+        val unloaded = ChatSession(id = "unloaded-1", createdAtMillis = 10, modelId = qwen)
+            .withUserMessage("Contains sensitive search phrase inside body", app.clock)
+        app.plant(unloaded)
+        val session = app.open()
+        runCurrent()
+        assertFalse(session.chat.isLoaded("unloaded-1"))
+
+        val query = checkNotNull(ChatSearchQuery.compile("sensitive search phrase"))
+        var matches = 0
+        var doneCalls = 0
+
+        // StandardTestDispatcher queues the launched job without executing its body until runCurrent().
+        val job = session.chat.launchSearchScan(
+            query = query,
+            unloadedIds = listOf("unloaded-1"),
+            onMatch = { _, _ -> matches++ },
+            onDone = { doneCalls++ },
+        )
+        assertEquals(1, session.chat.activeSearchJobCount)
+        job.cancel()
+        runCurrent()
+
+        assertEquals("cancelled job never ran its scan body", 0, matches)
+        assertTrue("query code points must be wiped even when cancelled before dispatch", query.isWiped)
+        assertEquals("cancelled search job must be removed from searchJobs", 0, session.chat.activeSearchJobCount)
+        assertEquals(1, doneCalls)
+        session.close()
+    }
+
+    @Test
+    fun unpinningAnUnloadedChatAndImmediatelyOpeningItNeverOrphansOrResurrectsAnExpiredChat() = runTest {
+        var session = unlocked()
+        session.changeMessageLifetime(MessageLifetime.ONE_HOUR)
+        exchange(session, "Old pinned chat", "Pinned reply.")
+        val expiredPinnedId = session.id
+        session.chat.setPinned(expiredPinnedId, pinned = true)
+
+        session.chat.newChat()
+        app.clock.advance(2 * MessageLifetime.HOUR_MILLIS)
+        exchange(session, "Recent pinned chat", "Fresh reply.")
+        val freshPinnedId = session.id
+        session.chat.setPinned(freshPinnedId, pinned = true)
+
+        session.chat.newChat()
+        exchange(session, "Active chat", "Here.")
+        val activeId = session.id
+        session.close()
+
+        // Unlock: only activeId is loaded into memory; expiredPinnedId and freshPinnedId are unloaded in pinned-sessions/.
+        session = unlocked()
+        assertFalse(session.chat.isLoaded(expiredPinnedId))
+        assertFalse(session.chat.isLoaded(freshPinnedId))
+
+        // 1. Race setPinned(expiredPinnedId, false) and openChat(expiredPinnedId) before writer drains!
+        session.chat.setPinned(expiredPinnedId, pinned = false)
+        session.chat.openChat(expiredPinnedId)
+        runCurrent()
+
+        assertEquals("expired chat was not placed on screen", activeId, session.id)
+        assertFalse("expired chat was removed from list", expiredPinnedId in session.state.chats.map { it.id })
+        assertNull("expired chat file was deleted from disk", app.stored(expiredPinnedId))
+        assertEquals(ChatNotice.CHAT_GONE, session.nextNotice())
+
+        // 2. Race setPinned(freshPinnedId, false) and openChat(freshPinnedId) before writer drains!
+        session.chat.setPinned(freshPinnedId, pinned = false)
+        session.chat.openChat(freshPinnedId)
+        runCurrent()
+
+        assertEquals("non-expired unpinned chat opened cleanly", freshPinnedId, session.id)
+        assertFalse(session.openSession.pinned)
+        assertTrue("file moved cleanly to sessions/", File(app.layout.sessions, "$freshPinnedId.enc").exists())
+        assertFalse("file removed from pinned-sessions/", File(app.layout.pinnedSessions, "$freshPinnedId.enc").exists())
         session.close()
     }
 }

@@ -9,17 +9,25 @@
 find_program(PROSEPLOW_PYTHON NAMES python3 python REQUIRED)
 message(STATUS "Python for the tests: ${PROSEPLOW_PYTHON}")
 
-foreach (_test test_pbkdf2 test_quantize test_peacebell_logits test_peacebell_tokenizer test_plain_tokenizer test_qwen test_boris2_logits test_boris2_chat test_shard2_logits)
+foreach (_test test_argon2id test_pbkdf2 test_quantize test_peacebell_logits test_peacebell_tokenizer test_plain_tokenizer test_qwen test_boris2_logits test_boris2_chat test_shard2_logits)
     add_executable(${_test} ${_test}.cpp)
     target_include_directories(${_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(${_test} PRIVATE proseplow_native llama)
     target_compile_options(${_test} PRIVATE -Wall -Wextra -Wpedantic)
 endforeach()
 
+foreach (_speech_test test_silero_vad test_whisper test_kokoro_tts)
+    add_executable(${_speech_test} ${_speech_test}.cpp)
+    target_include_directories(${_speech_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(${_speech_test} PRIVATE proseplow_speech)
+    target_compile_options(${_speech_test} PRIVATE -Wall -Wextra -Wpedantic)
+endforeach()
+
 add_executable(proseplow_quantize_test_bin ../convert/quantize.cpp)
 target_link_libraries(proseplow_quantize_test_bin PRIVATE llama)
 target_compile_options(proseplow_quantize_test_bin PRIVATE -Wall -Wextra -Wpedantic)
 
+add_test(NAME native.argon2id COMMAND test_argon2id)
 add_test(NAME native.pbkdf2 COMMAND test_pbkdf2)
 add_test(NAME native.quantize
     COMMAND test_quantize
@@ -87,3 +95,16 @@ endforeach()
 # what the app's prompt format assumes.
 proseplow_add_test(qwen3.5-0.8b.convert-determinism convert-determinism qwen3.5-0.8b)
 proseplow_add_test(qwen3.5-0.8b.load-generate       qwen-load-generate  qwen3.5-0.8b)
+
+# Speech models: deterministic GGUF conversion, embedded 16 KiB-aligned open_fd + truncation
+# refusal, and F32/F16 accuracy against the ONNX (Silero VAD) and PyTorch (Whisper base.en)
+# references.
+proseplow_add_test(silero-vad.convert-determinism      convert-determinism silero-vad)
+proseplow_add_test(silero-vad.reference-f32            speech-ref-f32      silero-vad)
+proseplow_add_test(silero-vad.reference-f16            speech-ref-f16      silero-vad)
+proseplow_add_test(whisper-base.en.convert-determinism convert-determinism whisper-base.en)
+proseplow_add_test(whisper-base.en.reference-f32       speech-ref-f32      whisper-base.en)
+proseplow_add_test(whisper-base.en.reference-f16       speech-ref-f16      whisper-base.en)
+proseplow_add_test(kokoro-82m.convert-determinism      convert-determinism kokoro-82m)
+proseplow_add_test(kokoro-82m.reference-f32            speech-ref-f32      kokoro-82m)
+proseplow_add_test(kokoro-82m.reference-f16            speech-ref-f16      kokoro-82m)

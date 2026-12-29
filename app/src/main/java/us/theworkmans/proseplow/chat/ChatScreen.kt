@@ -1,5 +1,6 @@
 package us.theworkmans.proseplow.chat
 
+import android.Manifest
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -104,8 +105,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.core.chat.ChatSession
+import us.theworkmans.proseplow.core.chat.MessageLifetime
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.web.WebFetchPromptReason
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.data.SessionStore
 import us.theworkmans.proseplow.data.SettingsStore
@@ -134,9 +137,11 @@ import us.theworkmans.proseplow.ui.rememberCopyToClipboard
 fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenSettings: () -> Unit,
+    onOpenSchedulesTimers: () -> Unit = {},
     onOpenMarkdownFiles: () -> Unit = {},
     onOpenInformation: () -> Unit,
     onLock: () -> Unit,
+    onLockAndRequirePassphrase: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val session = state.session
@@ -173,9 +178,32 @@ fun ChatScreen(
         viewModel.writeFailureShown()
         snackbarHostState.showSnackbar(resources.getString(R.string.session_write_failed, failure))
     }
-    // The keyboard would cover the bottom of the list of chats.
+    LaunchedEffect(state.voiceNotice) {
+        val notice = state.voiceNotice ?: return@LaunchedEffect
+        viewModel.voiceNoticeShown()
+        val message = when (notice) {
+            VoiceNotice.PERMISSION_NEEDED -> resources.getString(R.string.voice_notice_permission_needed)
+            VoiceNotice.REMOVED_WHEN_LOCKED -> resources.getString(R.string.voice_notice_removed_when_locked)
+            VoiceNotice.BLOCKED_IN_APP -> resources.getString(R.string.voice_notice_blocked_in_app)
+            VoiceNotice.MICROPHONE_FAILED -> resources.getString(R.string.voice_notice_mic_failed)
+            VoiceNotice.MODEL_FAILED -> resources.getString(R.string.voice_notice_model_failed)
+        }
+        snackbarHostState.showSnackbar(message)
+    }
+    LaunchedEffect(state.voiceOutputNotice) {
+        val notice = state.voiceOutputNotice ?: return@LaunchedEffect
+        viewModel.voiceOutputNoticeShown()
+        val message = when (notice) {
+            VoiceOutputNotice.PLAYBACK_FAILED -> resources.getString(R.string.voice_output_notice_failed)
+        }
+        snackbarHostState.showSnackbar(message)
+    }
+    // The keyboard would cover the bottom of the list of chats, and closing the drawer clears search.
     LaunchedEffect(drawerState.targetValue) {
         if (drawerState.targetValue == DrawerValue.Open) keyboard?.hide()
+    }
+    LaunchedEffect(drawerState.currentValue) {
+        if (drawerState.currentValue == DrawerValue.Closed) viewModel.clearSearch()
     }
     BackHandler(enabled = drawerState.isOpen, onBack = closeDrawer)
 
@@ -195,6 +223,10 @@ fun ChatScreen(
                     closeDrawer()
                 },
                 onDelete = viewModel::requestDelete,
+                onSchedulesTimers = {
+                    closeDrawer()
+                    onOpenSchedulesTimers()
+                },
                 onMarkdownFiles = {
                     closeDrawer()
                     onOpenMarkdownFiles()
@@ -204,6 +236,15 @@ fun ChatScreen(
                     onOpenSettings()
                 },
                 nowMillis = viewModel::nowMillis,
+                activeTimerCount = state.activeTimerCount,
+                pinnedCount = state.pinnedCount,
+                searchQuery = state.searchQuery,
+                searchActive = state.searchActive,
+                searchScanning = state.searchScanning,
+                searchResults = state.searchResults,
+                onSearchQueryChange = viewModel::onSearchQueryChange,
+                onClearSearch = viewModel::clearSearch,
+                onTogglePin = viewModel::requestTogglePin,
             )
         },
     ) {
@@ -241,14 +282,20 @@ fun ChatScreen(
                         IconButton(onClick = viewModel::newChat) {
                             Icon(painterResource(R.drawable.ic_new_chat), contentDescription = stringResource(R.string.new_chat))
                         }
+                        val openSummary = state.chat.chats.firstOrNull { it.id == openId }
                         OverflowMenu(
                             canCopy = transcript != null,
-                            canDelete = state.chat.chats.any { it.id == openId } || state.chat.open is OpenChat.Unreadable,
+                            canPin = openSummary != null,
+                            isPinned = openSummary?.pinned == true,
+                            canDelete = openSummary != null || state.chat.open is OpenChat.Unreadable,
                             onCopy = { transcript?.let { copy(it, copied) } },
+                            onTogglePin = { viewModel.requestTogglePin(openId) },
+                            onSchedulesTimers = onOpenSchedulesTimers,
                             onMarkdownFiles = onOpenMarkdownFiles,
                             onSettings = onOpenSettings,
                             onDelete = { viewModel.requestDelete(openId) },
                             onLock = onLock,
+                            onLockAndRequirePassphrase = onLockAndRequirePassphrase,
                         )
                     },
                 )
@@ -278,6 +325,8 @@ fun ChatScreen(
                             EmptyState(
                                 modelId = session.modelId.takeIf { state.canWrite && state.modelBanner !is ModelBanner.Failed },
                                 wikipediaOn = state.wikipediaOn,
+                                braveSearchOn = state.braveSearchOn,
+                                webFetchOn = state.webFetchOn,
                                 wikipediaEndpoint = state.wikipediaEndpoint,
                             )
                         else -> {
@@ -305,6 +354,11 @@ fun ChatScreen(
                         viewModel.send()
                         followBottom.value = true
                     }
+                    val micPermissionLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.RequestPermission(),
+                    ) { granted ->
+                        viewModel.onVoicePermissionResult(granted)
+                    }
                     InputBar(
                         text = viewModel.inputText,
                         hint = stringResource(ModelText.messageHintRes(session.modelId)),
@@ -312,8 +366,20 @@ fun ChatScreen(
                         editing = state.editingMessageId != null,
                         generating = state.generating,
                         sendEnabled = state.canWrite && viewModel.inputSendable,
+                        voiceAvailable = state.voiceAvailable && state.canWrite,
+                        voiceRecording = state.voiceRecording,
+                        voiceTranscribing = state.voiceTranscribing,
+                        onVoiceToggle = {
+                            if (viewModel.onVoiceMicTapped() == VoiceTapOutcome.REQUEST_OS_PERMISSION) {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
                         onSend = {
-                            if (state.wikipediaOn && state.wikipediaEndpoint.usesLocalNetwork && !LocalNetworkPermission.isGranted(context)) {
+                            if (state.wikipediaOn &&
+                                state.wikipediaEndpoint.usesLocalNetwork &&
+                                !LocalNetworkPermission.isGranted(context) &&
+                                !LocalNetworkPermission.isRemovedUntilKill()
+                            ) {
                                 localNetworkLauncher.launch(LocalNetworkPermission.PERMISSION)
                             } else {
                                 viewModel.send()
@@ -332,6 +398,13 @@ fun ChatScreen(
     state.deleteRequest?.let { request ->
         DeleteChatDialog(request, onConfirm = viewModel::confirmDelete, onDismiss = viewModel::dismissDelete)
     }
+    state.unpinExpiredRequest?.let { request ->
+        UnpinExpiredChatDialog(
+            request = request,
+            onConfirm = viewModel::confirmUnpinExpired,
+            onDismiss = viewModel::dismissUnpinExpired,
+        )
+    }
     state.linkRequest?.let { link ->
         LinkDialog(
             link = link,
@@ -346,6 +419,28 @@ fun ChatScreen(
                 copy(link, copied)
             },
             onDismiss = viewModel::dismissLink,
+        )
+    }
+    state.braveSearchRequest?.let { prompt ->
+        BraveSearchConfirmDialog(
+            query = prompt.query,
+            onAllowOnce = viewModel::allowBraveSearchOnce,
+            onAllowSession = viewModel::allowBraveSearchForSession,
+            onDeny = viewModel::denyBraveSearch,
+        )
+    }
+    state.webFetchRequest?.let { prompt ->
+        WebFetchConfirmDialog(
+            prompt = prompt,
+            onAllowOnce = viewModel::allowWebFetchOnce,
+            onAlwaysAllowDomain = viewModel::alwaysAllowWebFetchDomain,
+            onDeny = viewModel::denyWebFetch,
+        )
+    }
+    if (state.voiceChatConfirmNeeded) {
+        VoiceChatConfirmDialog(
+            onConfirm = viewModel::confirmVoiceInChat,
+            onDismiss = viewModel::dismissVoiceInChat,
         )
     }
 }
@@ -447,12 +542,17 @@ private fun ChatTitle(
 @Composable
 private fun OverflowMenu(
     canCopy: Boolean,
+    canPin: Boolean,
+    isPinned: Boolean,
     canDelete: Boolean,
     onCopy: () -> Unit,
+    onTogglePin: () -> Unit,
+    onSchedulesTimers: () -> Unit,
     onMarkdownFiles: () -> Unit,
     onSettings: () -> Unit,
     onDelete: () -> Unit,
     onLock: () -> Unit,
+    onLockAndRequirePassphrase: (() -> Unit)?,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -472,6 +572,28 @@ private fun OverflowMenu(
                 onClick = {
                     open = false
                     onCopy()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(if (isPinned) R.string.unpin_chat else R.string.pin_chat)) },
+                leadingIcon = {
+                    Icon(
+                        painterResource(if (isPinned) R.drawable.ic_pin_filled else R.drawable.ic_pin),
+                        contentDescription = null,
+                    )
+                },
+                enabled = canPin,
+                onClick = {
+                    open = false
+                    onTogglePin()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.schedules_timers_title)) },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_timer), contentDescription = null) },
+                onClick = {
+                    open = false
+                    onSchedulesTimers()
                 },
             )
             DropdownMenuItem(
@@ -508,6 +630,16 @@ private fun OverflowMenu(
                     onLock()
                 },
             )
+            if (onLockAndRequirePassphrase != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.security_lock_require_passphrase)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_lock), contentDescription = null) },
+                    onClick = {
+                        open = false
+                        onLockAndRequirePassphrase()
+                    },
+                )
+            }
         }
     }
 }
@@ -606,6 +738,8 @@ private fun incompleteText(incomplete: SessionStore.Incomplete): String {
 private fun EmptyState(
     modelId: String?,
     wikipediaOn: Boolean = false,
+    braveSearchOn: Boolean = false,
+    webFetchOn: Boolean = false,
     wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
 ) {
     Column(
@@ -619,9 +753,30 @@ private fun EmptyState(
         if (modelId == null) return@Column
         Spacer(Modifier.height(8.dp))
         val hintText = when {
-            !wikipediaOn -> stringResource(ModelText.emptyHintRes(modelId), modelName(modelId))
-            wikipediaEndpoint.isDefault -> stringResource(R.string.empty_hint_wikipedia, modelName(modelId))
-            else -> stringResource(R.string.empty_hint_wikipedia_custom, modelName(modelId), wikipediaEndpoint.baseUrl)
+            !wikipediaOn && !braveSearchOn && !webFetchOn ->
+                stringResource(ModelText.emptyHintRes(modelId), modelName(modelId))
+            wikipediaOn && !braveSearchOn && !webFetchOn && wikipediaEndpoint.isDefault ->
+                stringResource(R.string.empty_hint_wikipedia, modelName(modelId))
+            wikipediaOn && !braveSearchOn && !webFetchOn ->
+                stringResource(R.string.empty_hint_wikipedia_custom, modelName(modelId), wikipediaEndpoint.baseUrl)
+            !wikipediaOn && braveSearchOn && !webFetchOn ->
+                stringResource(R.string.empty_hint_brave, modelName(modelId))
+            !wikipediaOn && !braveSearchOn && webFetchOn ->
+                stringResource(R.string.empty_hint_web_fetch, modelName(modelId))
+            wikipediaOn && braveSearchOn && !webFetchOn && wikipediaEndpoint.isDefault ->
+                stringResource(R.string.empty_hint_wikipedia_and_brave, modelName(modelId))
+            wikipediaOn && braveSearchOn && !webFetchOn ->
+                stringResource(R.string.empty_hint_wikipedia_custom_and_brave, modelName(modelId), wikipediaEndpoint.baseUrl)
+            wikipediaOn && !braveSearchOn && webFetchOn && wikipediaEndpoint.isDefault ->
+                stringResource(R.string.empty_hint_wikipedia_and_web_fetch, modelName(modelId))
+            wikipediaOn && !braveSearchOn && webFetchOn ->
+                stringResource(R.string.empty_hint_wikipedia_custom_and_web_fetch, modelName(modelId), wikipediaEndpoint.baseUrl)
+            !wikipediaOn && braveSearchOn && webFetchOn ->
+                stringResource(R.string.empty_hint_brave_and_web_fetch, modelName(modelId))
+            wikipediaEndpoint.isDefault ->
+                stringResource(R.string.empty_hint_wikipedia_brave_and_web_fetch, modelName(modelId))
+            else ->
+                stringResource(R.string.empty_hint_wikipedia_custom_brave_and_web_fetch, modelName(modelId), wikipediaEndpoint.baseUrl)
         }
         Text(
             text = hintText,
@@ -757,6 +912,9 @@ private fun MessageList(
                         onRegenerate = { viewModel.regenerate(message.id) },
                         onContinue = { viewModel.continueReply(message.id) },
                         onOpenSource = onOpenSource,
+                        ttsAvailable = state.ttsAvailable && !state.generating,
+                        isReadingAloud = state.speakingMessageId == message.id,
+                        onToggleReadAloud = { viewModel.toggleReadAloud(message.id) },
                     )
                     Role.TOOL -> ToolMessage(message = message)
                 }
@@ -819,6 +977,10 @@ private fun InputBar(
     editing: Boolean,
     generating: Boolean,
     sendEnabled: Boolean,
+    voiceAvailable: Boolean,
+    voiceRecording: Boolean,
+    voiceTranscribing: Boolean,
+    onVoiceToggle: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
     onCancelEdit: () -> Unit,
@@ -862,6 +1024,19 @@ private fun InputBar(
                 }
             }
         }
+        if (voiceRecording || voiceTranscribing) {
+            Text(
+                text = stringResource(
+                    if (voiceRecording) R.string.voice_status_listening else R.string.voice_status_transcribing,
+                ),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -882,6 +1057,33 @@ private fun InputBar(
                 shape = RoundedCornerShape(24.dp),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             )
+            if (!generating && voiceAvailable) {
+                if (voiceRecording || voiceTranscribing) {
+                    FilledIconButton(
+                        onClick = onVoiceToggle,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_stop),
+                            contentDescription = stringResource(R.string.voice_input_stop),
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = onVoiceToggle,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_mic),
+                            contentDescription = stringResource(R.string.voice_input_start),
+                        )
+                    }
+                }
+            }
             if (generating) {
                 FilledIconButton(
                     onClick = onStop,
@@ -939,6 +1141,28 @@ private fun AiNotice(barColor: Color) {
 }
 
 @Composable
+private fun VoiceChatConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.voice_confirm_chat_title)) },
+        text = {
+            ProtectWindow()
+            Text(stringResource(R.string.voice_confirm_chat_message))
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(stringResource(R.string.voice_confirm_allow))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel))
+            }
+        },
+    )
+}
+
+@Composable
 private fun DeleteChatDialog(request: DeleteRequest, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -958,6 +1182,43 @@ private fun DeleteChatDialog(request: DeleteRequest, onConfirm: () -> Unit, onDi
                 onClick = onConfirm,
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) { Text(stringResource(R.string.delete)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+@Composable
+private fun UnpinExpiredChatDialog(request: UnpinExpiredRequest, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val limitLabel = stringResource(
+        when (request.lifetime) {
+            MessageLifetime.ONE_HOUR -> R.string.message_lifetime_1_hour
+            MessageLifetime.TWELVE_HOURS -> R.string.message_lifetime_12_hours
+            MessageLifetime.TWENTY_FOUR_HOURS -> R.string.message_lifetime_24_hours
+            MessageLifetime.THREE_DAYS -> R.string.message_lifetime_3_days
+            MessageLifetime.SEVEN_DAYS -> R.string.message_lifetime_7_days
+            MessageLifetime.THIRTY_DAYS -> R.string.message_lifetime_30_days
+            MessageLifetime.NINETY_DAYS -> R.string.message_lifetime_90_days
+            MessageLifetime.NEVER -> R.string.message_lifetime_never
+        },
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.unpin_expired_chat_title)) },
+        text = {
+            ProtectWindow()
+            Text(
+                if (request.title.isEmpty()) {
+                    stringResource(R.string.unpin_expired_chat_message_untitled, limitLabel)
+                } else {
+                    stringResource(R.string.unpin_expired_chat_message, request.title, limitLabel)
+                },
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { Text(stringResource(R.string.unpin_and_delete)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
@@ -995,5 +1256,118 @@ private fun LinkDialog(link: String, onOpen: () -> Unit, onCopy: () -> Unit, onD
             if (canOpen) TextButton(onClick = onOpen) { Text(stringResource(R.string.link_open)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/**
+ * Mandatory confirmation dialog shown before any model-initiated `brave_search` query is sent to
+ * `api.search.brave.com`. Shows the exact sanitised single-line (`<= 120`-char) query string and
+ * offers "Allow once", "Allow all this session" (in-memory only, reset on lock), and "Deny".
+ */
+@Composable
+private fun BraveSearchConfirmDialog(
+    query: String,
+    onAllowOnce: () -> Unit,
+    onAllowSession: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDeny,
+        title = { Text(stringResource(R.string.brave_confirm_title)) },
+        text = {
+            ProtectWindow()
+            MarkCopiedTextSensitive {
+                Column(
+                    modifier = Modifier.plainSelectionMenu(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(stringResource(R.string.brave_confirm_message))
+                    SelectionContainer {
+                        Text(
+                            text = query,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onAllowSession) {
+                Text(stringResource(R.string.brave_confirm_allow_session))
+            }
+            TextButton(onClick = onAllowOnce) {
+                Text(stringResource(R.string.brave_confirm_allow_once))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDeny) {
+                Text(stringResource(R.string.brave_confirm_deny))
+            }
+        },
+    )
+}
+
+/**
+ * Full-URL confirmation dialog shown before any `web_fetch` request whose target domain is not in
+ * `Allowed domains` or whose URL was constructed or modified by the model rather than followed
+ * verbatim from a user message, verified Brave Search result, or earlier `[Anchor][N]` link.
+ */
+@Composable
+private fun WebFetchConfirmDialog(
+    prompt: WebFetchPrompt,
+    onAllowOnce: () -> Unit,
+    onAlwaysAllowDomain: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    val displayedUrl = remember(prompt.url) { Links.displayText(prompt.url) }
+    val messageText = when (prompt.reason) {
+        WebFetchPromptReason.UNLISTED_DOMAIN ->
+            stringResource(R.string.web_fetch_confirm_unlisted, prompt.domain)
+        WebFetchPromptReason.MODEL_CONSTRUCTED_URL ->
+            stringResource(R.string.web_fetch_confirm_model_url)
+        WebFetchPromptReason.CROSS_HOST_REDIRECT ->
+            stringResource(R.string.web_fetch_confirm_redirect, prompt.domain)
+    }
+    AlertDialog(
+        onDismissRequest = onDeny,
+        title = { Text(stringResource(R.string.web_fetch_confirm_title)) },
+        text = {
+            ProtectWindow()
+            MarkCopiedTextSensitive {
+                Column(
+                    modifier = Modifier.plainSelectionMenu(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(messageText)
+                    SelectionContainer(
+                        modifier = Modifier
+                            .heightIn(max = 240.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = displayedUrl,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (prompt.canAlwaysAllowDomain) {
+                TextButton(onClick = onAlwaysAllowDomain) {
+                    Text(stringResource(R.string.web_fetch_confirm_always_allow, prompt.domain))
+                }
+            }
+            TextButton(onClick = onAllowOnce) {
+                Text(stringResource(R.string.web_fetch_confirm_allow_once))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDeny) {
+                Text(stringResource(R.string.web_fetch_confirm_deny))
+            }
+        },
     )
 }

@@ -457,6 +457,62 @@ class WikipediaEndpointAndCertTest {
         assertTrue(rejectedGarbage)
     }
 
+    @Test
+    fun `LocalNetworkHost classifies IPv4-mapped and translated IPv6 LAN literals as local while keeping loopback and public IPv6 non-local`() {
+        // LAN / private IPv4, IPv6 ULA/link-local, IPv4-mapped/translated IPv6 LAN, single-label and .local/.lan hosts.
+        for (lanHost in listOf(
+            "192.168.1.50",
+            "10.0.0.5",
+            "172.24.0.1",
+            "169.254.1.2",
+            "100.64.0.10",
+            "[fd00::1]",
+            "[fc00::1]",
+            "[fe80::1]",
+            "[::ffff:192.168.1.1]",
+            "::ffff:192.168.1.1",
+            "[::ffff:c0a8:0101]",
+            "[::ffff:10.1.2.3]",
+            "[::ffff:0:192.168.1.1]",
+            "[64:ff9b::192.168.1.1]",
+            "[2002:c0a8:0101::1]",
+            "mediawiki",
+            "wiki.local",
+            "wiki.lan",
+            "wiki.home.arpa.",
+        )) {
+            assertTrue("Expected LAN host: $lanHost", LocalNetworkHost.isLocalOrPrivateHost(lanHost))
+        }
+
+        // Loopback (IPv4, IPv6, IPv4-mapped/translated loopback, localhost, *.localhost), zero and public addresses.
+        for (nonLanHost in listOf(
+            "localhost",
+            "LOCALHOST.",
+            "sub.localhost",
+            "api.sub.localhost.",
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "[::1]",
+            "::1",
+            "[0:0:0:0:0:0:0:1]",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.1",
+            "[::ffff:7f00:0001]",
+            "[::ffff:0:127.0.0.1]",
+            "[::ffff:0.0.0.0]",
+            "[64:ff9b::127.0.0.1]",
+            "[2002:7f00:0001::1]",
+            "en.wikipedia.org",
+            "93.184.216.34",
+            "[2620:0:861:ed1a::1]",
+            "[::ffff:93.184.216.34]",
+        )) {
+            assertFalse("Expected non-LAN host: $nonLanHost", LocalNetworkHost.isLocalOrPrivateHost(nonLanHost))
+        }
+    }
+
     private fun generateSelfSignedCert(
         dname: String,
         san: String?,

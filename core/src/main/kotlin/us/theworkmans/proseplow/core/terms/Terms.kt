@@ -14,11 +14,11 @@ object Terms {
     /**
      * The version of the terms this build asks for. It is raised whenever the wording of a
      * statement, the wording of the two lines above the confirmation field, [BLOCKED_STATES] or
-     * the default of how long messages are kept changes: an agreement on record with a lower
+     * the default of how long chats are kept changes: an agreement on record with a lower
      * version is asked for again. A test of the app holds a digest of all of them to this
      * number, so that changing one without raising it fails the build.
      */
-    const val TERMS_VERSION = 2
+    const val TERMS_VERSION = 3
 
     /**
      * The US states named in the second statement: every state with an enacted law on chatbots

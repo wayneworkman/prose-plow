@@ -1,0 +1,4 @@
+* Offline English voice input (Whisper base.en + Silero VAD) and reply readout (Kokoro-82M).
+* Optional Qwen3.5 0.8B tools: 34-digit calculator, Brave Search, Web fetch, stopwatch, countdown wakeup timers and recurring schedules.
+* Portable .proseplow encrypted backups (256 MiB Argon2id + 10-word export key) and USB-C ADB app sharing.
+* Chat search and pinning, sub-day chat expiry, 2d/3d fingerprint windows, "Lock & require passphrase", and remove-only Permissions audit/revocation panel.

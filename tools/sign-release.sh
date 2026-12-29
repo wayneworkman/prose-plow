@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Signs an unsigned release APK with your key (tools/signing-key.sh) and verifies the result.
+# Signs an unsigned release APK with your key (tools/signing-key.sh) and verifies the result
+# (see docs/building.md, "Build a release APK").
 #
 #   tools/sign-release.sh [unsigned.apk] [signed.apk]
 #

@@ -12,6 +12,7 @@ import us.theworkmans.proseplow.core.chat.ChatMessage
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.MessageLifetime
 import us.theworkmans.proseplow.core.chat.MessageLifetime.Companion.DAY_MILLIS
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.chat.SessionCodec
 import us.theworkmans.proseplow.security.AppFiles
@@ -34,18 +35,29 @@ class MemoryExpiryTest {
     private val cipher = TestKeys.cipher()
     private val files by lazy { AppFiles(temp.newFolder("files"), temp.newFolder("cache")) }
     private val layout by lazy { DataLayout(files) }
-    private val memory by lazy { ModelMemoryFiles(layout.modelMemory, layout.sessions) }
+    private val memory by lazy { ModelMemoryFiles(layout.modelMemory, layout.sessions, layout.pinnedSessions) }
 
     /** Whole seconds: file systems keep dates to the second at least. */
     private val now = 1_700_000_000_000L
 
-    private fun sweep(days: Int = MessageLifetime.SEVEN_DAYS.storedDays) =
-        ExpiredFiles(layout.sessions, layout.kept, layout.sessionIndex, memory).sweep(days, now)
+    private fun sweep(
+        hours: Int = MessageLifetime.SEVEN_DAYS.storedHours,
+        pinnedHours: Int = PinnedChatLifetime.UNTIL_UNPINNED.storedHours,
+    ) =
+        ExpiredFiles(layout.sessions, layout.kept, layout.sessionIndex, memory, layout.pinnedSessions)
+            .sweep(hours, now, pinnedHours)
 
     /** A chat file dated [date]; its content is not read by the clean-up. */
     private fun chatFile(id: String, date: Long) = File(layout.sessions, "$id.enc").apply {
         parentFile!!.mkdirs()
         writeText("a chat")
+        setLastModified(date)
+    }
+
+    /** A pinned chat file dated [date]; its content is not read by the clean-up. */
+    private fun pinnedChatFile(id: String, date: Long) = File(layout.pinnedSessions, "$id.enc").apply {
+        parentFile!!.mkdirs()
+        writeText("a pinned chat")
         setLastModified(date)
     }
 
@@ -75,15 +87,15 @@ class MemoryExpiryTest {
     /** Catches the name rule depending on the limit, which "Never" or an unreadable copy of it would switch off. */
     @Test
     fun aMemoryWithoutItsChatGoesWhateverTheLimitSays() {
-        for (days in listOf(MessageLifetime.SEVEN_DAYS.storedDays, MessageLifetime.NEVER.storedDays, 5)) {
+        for (hours in listOf(MessageLifetime.SEVEN_DAYS.storedHours, MessageLifetime.NEVER.storedHours, 5)) {
             chatFile("kept", now - 400 * DAY_MILLIS)
             memoryFile("orphan", now - 1_000)
             memoryFile("kept", now - 400 * DAY_MILLIS)
             memoryFile("x", now, name = "not a chat.enc")
             memoryFile("x", now, name = "notes.txt")
-            sweep(days)
-            val expected = if (days == MessageLifetime.SEVEN_DAYS.storedDays) listOf("notes.txt") else listOf("kept.enc", "notes.txt")
-            assertEquals("days $days", expected, left())
+            sweep(hours)
+            val expected = if (hours == MessageLifetime.SEVEN_DAYS.storedHours) listOf("notes.txt") else listOf("kept.enc", "notes.txt")
+            assertEquals("hours $hours", expected, left())
             layout.modelMemory.deleteRecursively()
             layout.sessions.deleteRecursively()
         }
@@ -102,12 +114,12 @@ class MemoryExpiryTest {
     /** Catches temporary files of a save that never ended surviving a start, whatever their date and the limit. */
     @Test
     fun temporaryFilesGoAtEveryStart() {
-        for (days in listOf(MessageLifetime.SEVEN_DAYS.storedDays, MessageLifetime.NEVER.storedDays, 5)) {
+        for (hours in listOf(MessageLifetime.SEVEN_DAYS.storedHours, MessageLifetime.NEVER.storedHours, 5)) {
             chatFile("c1", now)
             memoryFile("c1", now, name = "c1.enc.tmp")
             memoryFile("c1", now, name = "other.tmp")
-            sweep(days)
-            assertEquals("days $days", emptyList<String>(), left())
+            sweep(hours)
+            assertEquals("hours $hours", emptyList<String>(), left())
         }
     }
 
@@ -123,6 +135,30 @@ class MemoryExpiryTest {
         val afterDelete = memory.generation
         memory.deleteAll()
         assertTrue(memory.generation > afterDelete)
+    }
+
+    @Test
+    fun savedMemoryOfAPinnedChatIsNotAnOrphanAndFollowsThePinnedChatLifetime() {
+        pinnedChatFile("pinned-40d", now - 40 * DAY_MILLIS)
+        memoryFile("pinned-40d", now - 40 * DAY_MILLIS)
+        pinnedChatFile("pinned-100d", now - 100 * DAY_MILLIS)
+        memoryFile("pinned-100d", now - 100 * DAY_MILLIS)
+
+        // Under 7-day regular lifetime + Until unpinned, both pinned chats' saved memories survive!
+        sweep(
+            hours = MessageLifetime.SEVEN_DAYS.storedHours,
+            pinnedHours = PinnedChatLifetime.UNTIL_UNPINNED.storedHours,
+        )
+        assertEquals(listOf("pinned-100d.enc", "pinned-40d.enc"), left())
+
+        // Under 90-day pinned ceiling, the 100-day memory and its pinned chat expire while the 40-day one stays!
+        sweep(
+            hours = MessageLifetime.SEVEN_DAYS.storedHours,
+            pinnedHours = PinnedChatLifetime.NINETY_DAYS.storedHours,
+        )
+        assertEquals(listOf("pinned-40d.enc"), left())
+        assertTrue(File(layout.pinnedSessions, "pinned-40d.enc").exists())
+        assertFalse(File(layout.pinnedSessions, "pinned-100d.enc").exists())
     }
 
     // --- With the key: the memory first, then the chat ---
@@ -165,12 +201,12 @@ class MemoryExpiryTest {
         throw SimulatedCrash()
     }
 
-    /** Catches a prune, an edit or a deletion that writes the chat before its memory is gone, or forgets the memory. */
+    /** Catches an expiry, an edit or a deletion that removes or rewrites the chat before its memory is gone, or forgets the memory. */
     @Test
-    fun aPruneAnEditAndADeletionRemoveTheMemoryBeforeTheChatIsWritten() {
+    fun anExpiryAnEditAndADeletionRemoveTheMemoryBeforeTheChatIsTouched() {
         val all = chat.messages.map { it.text }
         val changes: List<Pair<String, (SessionStore) -> Unit>> = listOf(
-            "a prune" to { it.expire("c1", MessageLifetime.SEVEN_DAYS, now) },
+            "an expiry" to { it.expire("c1", MessageLifetime.SEVEN_DAYS, now) },
             "an edit" to { it.save(chat.copy(messages = chat.messages.take(2) + chat.messages[2].copy(text = "Edited")), dropMemoryFirst = true) },
             "a deletion" to { it.delete("c1") },
         )

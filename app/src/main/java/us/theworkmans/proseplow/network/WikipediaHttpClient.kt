@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import us.theworkmans.proseplow.BuildConfig
 import us.theworkmans.proseplow.core.wikipedia.CertificateFetcher
 import us.theworkmans.proseplow.core.wikipedia.CertificateTarget
+import us.theworkmans.proseplow.core.wikipedia.LocalNetworkHost
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEmail
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
@@ -15,6 +16,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
@@ -27,13 +29,16 @@ import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * The single class in the app that opens a network connection:
+ * One of the three classes in the app that open a network connection (alongside
+ * [BraveSearchHttpClient], pinned to `https://api.search.brave.com/res/v1/web/search`, and
+ * [WebFetchHttpClient]):
  * - an HTTP(S) GET client confined to the currently configured [WikipediaEndpoint]'s `/w/api.php`
  *   path ([WikipediaTransport]), invoked only while the active model's Wikipedia tool switch is on;
  * - and a short handshake-only TLS leaf-certificate reader ([CertificateFetcher]) invoked only when
@@ -65,6 +70,9 @@ class WikipediaHttpClient(
     private val readTimeoutMillis: Int = READ_TIMEOUT_MILLIS,
     private val maxResponseBytes: Int = MAX_RESPONSE_BYTES,
     private val systemTrustManagerProvider: () -> X509TrustManager = ::defaultSystemTrustManager,
+    private val localNetworkAllowed: () -> Boolean = { true },
+    private val onLocalNetworkUsed: () -> Unit = {},
+    private val dnsResolver: (String) -> Array<InetAddress> = InetAddress::getAllByName,
 ) : WikipediaTransport, WikipediaTransportFactory, CertificateFetcher {
 
     @Throws(IOException::class)
@@ -91,6 +99,13 @@ class WikipediaHttpClient(
             "Refused URI outside configured Wikipedia API endpoint"
         }
 
+        if (targetsLocalNetwork(activeEndpoint.host, isDefaultEndpoint = activeEndpoint.isDefault)) {
+            if (!localNetworkAllowed()) {
+                throw IOException(LOCAL_NETWORK_REMOVED_MESSAGE)
+            }
+            onLocalNetworkUsed()
+        }
+
         val rawConnection = uri.toURL().openConnection()
         val connection = (rawConnection as? HttpURLConnection)
             ?: throw IOException("Expected HttpURLConnection.")
@@ -101,6 +116,7 @@ class WikipediaHttpClient(
                 connection = https,
                 targetHost = activeEndpoint.host,
                 targetPort = activeEndpoint.effectivePort,
+                localNetworkAllowed = localNetworkAllowed(),
                 allTrusted = trustedCertificates(),
                 systemTrustManager = systemTrustManagerProvider(),
             )
@@ -124,7 +140,16 @@ class WikipediaHttpClient(
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("Accept-Encoding", "identity")
 
-            val status = connection.responseCode
+            val status = try {
+                connection.responseCode
+            } catch (e: SSLHandshakeException) {
+                val blockedCause = generateSequence<Throwable>(e) { it.cause }
+                    .firstOrNull { it is CertificateException && it.message == LOCAL_NETWORK_REMOVED_MESSAGE }
+                if (blockedCause != null) {
+                    throw IOException(blockedCause.message, e)
+                }
+                throw e
+            }
             val connectedPort = if (connection.url.port == -1) {
                 if (connection.url.protocol == "https") WikipediaEndpoint.DEFAULT_HTTPS_PORT else WikipediaEndpoint.DEFAULT_HTTP_PORT
             } else {
@@ -169,6 +194,14 @@ class WikipediaHttpClient(
             "Refused invalid certificate inspection URI"
         }
 
+        val allowLocal = localNetworkAllowed()
+        if (targetsLocalNetwork(target.host, isDefaultEndpoint = target.host.equals(WikipediaEndpoint.DEFAULT.host, ignoreCase = true))) {
+            if (!allowLocal) {
+                throw IOException(LOCAL_NETWORK_REMOVED_MESSAGE)
+            }
+            onLocalNetworkUsed()
+        }
+
         val capturedLeaf = AtomicReference<ByteArray?>(null)
         val captureTrustManager = object : X509ExtendedTrustManager() {
             private fun captureAndAbort(chain: Array<out X509Certificate>?): Nothing {
@@ -182,11 +215,21 @@ class WikipediaHttpClient(
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) =
                 captureAndAbort(chain)
 
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+                val peerAddress = socket?.inetAddress
+                if (!allowLocal && peerAddress != null && LocalNetworkHost.isLocalOrPrivateAddress(peerAddress)) {
+                    throw CertificateException(LOCAL_NETWORK_REMOVED_MESSAGE)
+                }
                 captureAndAbort(chain)
+            }
 
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+                val peerHost = engine?.peerHost
+                if (!allowLocal && peerHost != null && LocalNetworkHost.isLocalOrPrivateHost(peerHost)) {
+                    throw CertificateException(LOCAL_NETWORK_REMOVED_MESSAGE)
+                }
                 captureAndAbort(chain)
+            }
 
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 throw CertificateException("Client certificates not used.")
@@ -219,6 +262,14 @@ class WikipediaHttpClient(
             connection.hostnameVerifier = HostnameVerifier { _, _ -> false }
             try {
                 connection.connect()
+            } catch (e: SSLHandshakeException) {
+                val blockedCause = generateSequence<Throwable>(e) { it.cause }
+                    .firstOrNull { it is CertificateException && it.message == LOCAL_NETWORK_REMOVED_MESSAGE }
+                if (blockedCause != null) {
+                    throw IOException(blockedCause.message, e)
+                }
+                capturedLeaf.get()?.let { return@withContext it }
+                throw e
             } catch (e: IOException) {
                 capturedLeaf.get()?.let { return@withContext it }
                 throw e
@@ -234,6 +285,20 @@ class WikipediaHttpClient(
         }
     }
 
+    private fun targetsLocalNetwork(host: String, isDefaultEndpoint: Boolean): Boolean {
+        if (isDefaultEndpoint) return false
+        if (LocalNetworkHost.isLocalOrPrivateHost(host)) return true
+        val unbracketed = host.removeSurrounding("[", "]")
+        val lower = unbracketed.lowercase()
+        if (lower == "localhost" || lower.endsWith(".localhost")) return false
+        if (host.startsWith('[') || unbracketed.all { it in '0'..'9' || it == '.' }) return false
+        return try {
+            dnsResolver(unbracketed).any(LocalNetworkHost::isLocalOrPrivateAddress)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     companion object {
         const val CONNECT_TIMEOUT_MILLIS: Int = 30_000
         const val READ_TIMEOUT_MILLIS: Int = 120_000
@@ -241,6 +306,7 @@ class WikipediaHttpClient(
 
         private const val HTTP_TOO_MANY_REQUESTS = 429
         private const val CAPTURE_ABORT_MESSAGE = "Certificate captured for user inspection."
+        private const val LOCAL_NETWORK_REMOVED_MESSAGE = "Local network access has been removed."
 
         internal fun buildApiUri(
             params: Map<String, String>,
@@ -259,6 +325,7 @@ class WikipediaHttpClient(
             connection: HttpsURLConnection,
             targetHost: String,
             targetPort: Int,
+            localNetworkAllowed: Boolean,
             allTrusted: List<TrustedCertificate>,
             systemTrustManager: X509TrustManager,
         ) {
@@ -268,6 +335,7 @@ class WikipediaHttpClient(
             val trustManager = PinnedOrSystemTrustManager(
                 targetHost = targetHost,
                 targetPort = targetPort,
+                localNetworkAllowed = localNetworkAllowed,
                 pinsForTarget = pinsForTarget,
                 systemTrustManager = systemTrustManager,
             )
@@ -328,6 +396,7 @@ class WikipediaHttpClient(
 private class PinnedOrSystemTrustManager(
     private val targetHost: String,
     private val targetPort: Int,
+    private val localNetworkAllowed: Boolean,
     private val pinsForTarget: List<TrustedCertificate>,
     private val systemTrustManager: X509TrustManager,
 ) : X509ExtendedTrustManager() {
@@ -346,6 +415,10 @@ private class PinnedOrSystemTrustManager(
 
     @Suppress("UNCHECKED_CAST")
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+        val peerAddress = socket?.inetAddress
+        if (!localNetworkAllowed && peerAddress != null && LocalNetworkHost.isLocalOrPrivateAddress(peerAddress)) {
+            throw CertificateException("Local network access has been removed.")
+        }
         if (isPinnedLeaf(chain)) return
         if (systemTrustManager is X509ExtendedTrustManager) {
             systemTrustManager.checkServerTrusted(chain as Array<X509Certificate>?, authType, socket)
@@ -356,6 +429,10 @@ private class PinnedOrSystemTrustManager(
 
     @Suppress("UNCHECKED_CAST")
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+        val peerHost = engine?.peerHost
+        if (!localNetworkAllowed && peerHost != null && LocalNetworkHost.isLocalOrPrivateHost(peerHost)) {
+            throw CertificateException("Local network access has been removed.")
+        }
         if (isPinnedLeaf(chain)) return
         if (systemTrustManager is X509ExtendedTrustManager) {
             systemTrustManager.checkServerTrusted(chain as Array<X509Certificate>?, authType, engine)

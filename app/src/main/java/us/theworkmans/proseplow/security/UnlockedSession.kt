@@ -1,5 +1,7 @@
 package us.theworkmans.proseplow.security
 
+import java.io.File
+
 /**
  * Everything that holds or reads decrypted data while the app is unlocked: the stores, their
  * writers, whatever works on their content, and the state of the screens. [AppLock] has one made
@@ -50,13 +52,22 @@ interface UnlockedSession {
     fun resume() {}
 
     /**
-     * How long messages are kept, in days as [LockConfig.messageLifetimeDays] counts them, as the
+     * How long chats are kept, in hours as [LockConfig.messageLifetimeHours] counts them, as the
      * session's own (encrypted) settings say. Read under the lock's mutex at every unlock, which
      * writes the readable copy in the lock configuration from it, so that what the locked app
      * deletes follows the real setting. Null for a session that has no such setting, whose
      * unlock then leaves the copy as it is.
      */
-    val messageLifetimeDays: Int? get() = null
+    val messageLifetimeHours: Int? get() = null
+
+    /**
+     * How long pinned chats are kept, in hours as [LockConfig.pinnedLifetimeHours] counts them,
+     * as the session's own (encrypted) settings say. Read under the lock's mutex at every unlock,
+     * which writes the readable copy in the lock configuration from it, so that what the locked
+     * app deletes of pinned chats follows the real setting. Null for a session that has no such
+     * setting, whose unlock then leaves the copy as it is.
+     */
+    val pinnedLifetimeHours: Int? get() = null
 
     /**
      * Whether the model's memory is kept across a lock, as the session's own (encrypted)
@@ -65,6 +76,13 @@ interface UnlockedSession {
      * setting, whose unlock then leaves the copy as it is.
      */
     val keepModelMemorySetting: Boolean? get() = null
+
+    /**
+     * Base64-encoded NIST P-256 X.509 SPKI public key matching `files/inbox-priv.enc`, read under
+     * the lock's mutex at set-up and every unlock so [LockConfig.inboxPublicKey] stays recorded for
+     * locked background wakeup runs. Null for a session that keeps no pending inbox.
+     */
+    val inboxPublicKeyBase64: String? get() = null
 
     /**
      * Main thread: whether a close as [SessionClose.UNATTENDED] would keep anything at all for
@@ -89,6 +107,27 @@ interface UnlockedSession {
      * keeps nothing more either way.
      */
     fun hurryClose() {}
+
+    /**
+     * Ingests any pending locked-wakeup items and flushes all queued store writes to disk before
+     * an encrypted `.proseplow` backup bundle reads the session's files.
+     */
+    suspend fun prepareForBackupExport() {}
+
+    /**
+     * Adopts an already-validated `.proseplow` encrypted backup temp file ([stagedFile], with user
+     * [displayName]) inspected by [AppLock] for USB app sharing, or deletes [stagedFile] when the
+     * session does not accept USB backup attachments.
+     */
+    fun adoptStagedUsbShareBackup(displayName: String?, stagedFile: File) {
+        stagedFile.delete()
+    }
+
+    /**
+     * Reports a failure (`invalidFile = true` for a non-`.proseplow` / invalid `"PPB"` header, or
+     * `false` for an I/O error) from the activity-level USB backup document picker while unlocked.
+     */
+    fun onUsbShareBackupPickFailed(invalidFile: Boolean) {}
 
     /**
      * Stops all work of the session, gives the writes that are queued their time to reach the

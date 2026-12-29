@@ -22,9 +22,15 @@ object ModelCard {
     /** True when [text] is a repository as Hugging Face names them: an owner, one slash, a name. */
     fun isRepository(text: String): Boolean = REPOSITORY.matches(text) && ".." !in text
 
+    /** The card's address for [sourceRepository] without the scheme (`huggingface.co/owner/name`), or null. */
+    fun addressOfRepository(sourceRepository: String): String? = sourceRepository.takeIf(::isRepository)?.let { "$HOST/$it" }
+
+    /** The card's full HTTPS URL for [sourceRepository], or null when [addressOfRepository] is. */
+    fun urlOfRepository(sourceRepository: String): String? = addressOfRepository(sourceRepository)?.let { "https://$it" }
+
     /** The card's address as it is shown, without the scheme (`huggingface.co/owner/name`); null when the model's repository is not one. */
-    fun address(model: ModelSpec): String? = model.sourceRepository.takeIf(::isRepository)?.let { "$HOST/$it" }
+    fun address(model: ModelSpec): String? = addressOfRepository(model.sourceRepository)
 
     /** The card's address as it is opened; null when [address] is. */
-    fun url(model: ModelSpec): String? = address(model)?.let { "https://$it" }
+    fun url(model: ModelSpec): String? = urlOfRepository(model.sourceRepository)
 }

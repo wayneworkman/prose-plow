@@ -78,10 +78,10 @@
       "trained_context": 4096,
       "context_bytes_per_token": 40960,
       "file_context": 8192,
-      "note": "Architecture shard2 (a port of ours): a model that continues text and has a deletion token. The checkpoint is a pickle; the converter loads it with weights_only=True and in no other way, and infer.py is never run (the tests read it as text). Bundled. Its licence is the declaration license: mit in the metadata of the model card at the pinned revision; the repository has no licence file and no copyright notice, and the card's declaration was accepted as the model's licence on 2026-11-23 (FEATURES.md, DEC-57), after the model had been validation only from 2026-11-22. The purpose and the bundled flag of the app's catalogue change together. Its trained_context is the 4,096 tokens the model card calls trained; the positions of the file reach 8,192 (file_context), which is what a session reports as the model's largest context, and a conversation beyond 4,096 tokens is untested.",
+      "note": "Architecture shard2 (a port of ours): a model that continues text and has a deletion token. The checkpoint is a pickle; the converter loads it with weights_only=True and in no other way, and infer.py is never run (the tests read it as text). Bundled. Originally published at Glint-Research/Shard-2 (revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79) and now pinned to its preservation repository CompactAI/Shard2 (revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f), with byte-for-byte identical weights, configuration, tokeniser and reference script. Its licence is the declaration license: mit in the metadata of the model card at both pinned revisions; neither repository has a licence file or copyright notice, and the card's declaration was accepted as the model's licence on 2026-11-23 (FEATURES.md, DEC-57). The purpose and the bundled flag of the app's catalogue change together. Its trained_context is the 4,096 tokens the model card calls trained; the positions of the file reach 8,192 (file_context), which is what a session reports as the model's largest context, and a conversation beyond 4,096 tokens is untested.",
       "name": "Shard-2",
-      "repository": "Glint-Research/Shard-2",
-      "revision": "46b9eb99c475694a1129ad8f3a9825d244a8ec79",
+      "repository": "CompactAI/Shard2",
+      "revision": "76060c1bf26032b6af504eddc7f3a084c8d4ec3f",
       "converter": "shard2",
       "ftype": "f16",
       "output": "shard-2-f16.gguf",
@@ -118,6 +118,78 @@
         "model.safetensors.index.json": "d8a08838a613b025eb7952ed9db11696213e57e76a375661ef5c12f9dd5dcf4e",
         "tokenizer.json": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
         "tokenizer_config.json": "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
+      }
+    },
+    {
+      "id": "whisper-base.en",
+      "status": "ready",
+      "purpose": "bundled-speech",
+      "note": "Architecture whisper (a ggml C++ speech-to-text implementation in native/speech/): OpenAI's English-only 74M encoder-decoder speech recognition checkpoint, converted to F16 GGUF with F32 LayerNorm weights, biases and 80x201 Mel filterbank, and GPT-2 byte-level BPE vocabulary byte slices stored as metadata. OpenAI's upstream release (github.com/openai/whisper) licenses the code and weights under MIT (Copyright (c) 2022 OpenAI); the Hugging Face repository card metadata declares license: apache-2.0.",
+      "name": "Whisper base.en",
+      "repository": "openai/whisper-base.en",
+      "revision": "911407f4214e0e1d82085af863093ec0b66f9cd6",
+      "converter": "whisper",
+      "ftype": "f16",
+      "output": "whisper-base.en-f16.gguf",
+      "output_sha256": "c0481f1706931f962fd808100a1bc16005ba2ae1d5181ae52e36909269a283e3",
+      "files": {
+        "README.md": "767c687e78cb62c9607ce6ff077ab3368dae8072cee8cab6aeaa1246fc6a021c",
+        "added_tokens.json": "560be47bea388757f8d4cc185c5d82067426cbb6361e38016dd90ddc01ab203a",
+        "config.json": "160c1df40a60d4ef5a6014d536fd845c33aabfd1f318458ac7f87cfe91ebbe76",
+        "generation_config.json": "c5750f05d94777579e00ce26ef65e5d87c108439f90e3ac519df2587b9d5d41f",
+        "model.safetensors": "d4dd5542fd6a1d35639e21384238f3bfe6c557c849d392b5905d33ee29e71db5",
+        "preprocessor_config.json": "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666",
+        "vocab.json": "3ba3c3109ff33976c4bd966589c11ee14fcaa1f4c9e5e154c2ed7f99d80709e7"
+      }
+    },
+    {
+      "id": "silero-vad",
+      "status": "ready",
+      "purpose": "bundled-speech",
+      "note": "Architecture silero_vad (a ggml C++ 16 kHz voice activity detector in native/speech/): the 16 kHz STFT, 4-layer 1D convolution encoder, 128-unit LSTM and sigmoid head extracted deterministically from onnx/model.onnx without an ONNX runtime. Licensed under MIT (LICENSE in the repository at the pinned revision, Copyright (c) 2020-present Silero Team).",
+      "name": "Silero VAD",
+      "repository": "onnx-community/silero-vad",
+      "revision": "e71cae966052b992a7eca6b17738916ce0eca4ec",
+      "converter": "silero_vad",
+      "ftype": "f16",
+      "output": "silero-vad-f16.gguf",
+      "output_sha256": "efa47820df7d74b0c6724f986d84f54869348158866886a32602af877a09d0a3",
+      "files": {
+        "LICENSE": "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b",
+        "README.md": "394ac7912169c60fa95cc6c33c615f78368749f0f305b6cb43058a28233cf00a",
+        "onnx/model.onnx": "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808"
+      }
+    },
+    {
+      "id": "kokoro-82m",
+      "status": "ready",
+      "purpose": "bundled-speech",
+      "note": "Architecture kokoro (a ggml C++ 24 kHz English text-to-speech implementation in native/speech/): hexgrad's 82M-parameter StyleTTS 2 + ISTFTNet checkpoint (kokoro-v1_0.pth) and default US-English voice style matrix (voices/af_heart.pt), both loaded strictly with weights_only=True, with WeightNorm pairs folded to float32, eligible 2D/3D weights cast to float16, and hexgrad/misaki's Apache-2.0 US-English G2P pronunciation lexicon (us_gold.json and us_silver.json) embedded inside the GGUF. Both hexgrad/Kokoro-82M and datasets/hexgrad/misaki declare license: apache-2.0.",
+      "name": "Kokoro-82M",
+      "repository": "hexgrad/Kokoro-82M",
+      "revision": "f3ff3571791e39611d31c381e3a41a3af07b4987",
+      "converter": "kokoro",
+      "ftype": "f16",
+      "output": "kokoro-82m-f16.gguf",
+      "output_sha256": "34d0f0cb0183d8944b9bcc9ba4956351b25b22236de5b33fdeda613f9fef19b3",
+      "files": {
+        "README.md": "91dcabced89db6f109b8786642f50402d3ee87450e8189589b6f85520e7f4d78",
+        "config.json": "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f",
+        "kokoro-v1_0.pth": "496dba118d1a58f5f3db2efc88dbdc216e0483fc89fe6e47ee1f2c53f18ad1e4",
+        "voices/af_heart.pt": "0ab5709b8ffab19bfd849cd11d98f75b60af7733253ad0d67b12382a102cb4ff"
+      },
+      "extra_sources": {
+        "lexicon": {
+          "id": "misaki-en",
+          "repo_type": "dataset",
+          "repository": "hexgrad/misaki",
+          "revision": "7a6093fd11124188077f2dc16397cc465466d59a",
+          "files": {
+            "README.md": "4bcf87ecfbbb8e07a01b21415a970c8b53a5283bf6872b657040d3f45c9241f7",
+            "us_gold.json": "8507f89840f0813b10cf584740942f58e9cc9ad3660e24088b442ab0a6b126be",
+            "us_silver.json": "ea0e1abca0c9b18fb0d3402034633a337154a3153e9a9f49f97d668c908e140c"
+          }
+        }
       }
     }
   ]

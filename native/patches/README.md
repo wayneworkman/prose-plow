@@ -59,7 +59,7 @@ These files repeat the commit as text, and you must update them by hand (section
 
 | File | What names the commit |
 | --- | --- |
-| `README.md` | The llama.cpp row of the versions table (`Commit \`<hash>\``), and the expected output of `git submodule status` under "Get the source" |
+| `docs/building.md` | The llama.cpp row of the versions table (`Commit \`<hash>\``), and the expected output of `git submodule status` under "Get the source" |
 | `app/notices/notices.json` | The entry `native:llama.cpp` (`"commit"` and `"version"`), and every entry inside llama.cpp whose `"version"` is `"as in llama.cpp <first 7 characters>"` |
 | `app/notices/NOTICES.txt` | The line `llama.cpp and ggml (commit <hash> of https://github.com/ggml-org/llama.cpp)` |
 
@@ -94,11 +94,11 @@ counts them must be in the last table. A sentence that only names one patch (suc
 | --- | --- | --- |
 | git, GNU patch, bash, tar, `systemd-run` | The system (on Ubuntu, `patch` is its own package) | Everything |
 | Network access | | Section 3 (one fetch) |
-| The Python virtualenv with `native/requirements.txt` installed (CMake, Ninja, PyTorch and the converters' packages) | `native/README.md`, "What you need", which creates it with `python3 -m venv` and `pip install -r native/requirements.txt` (the root `README.md` repeats this under "The Python environment") | Step 2.5 and section 6 (host build, conversions, host tests) |
-| All five model checkpoints, including the optional `peacebell-v1-148m` | The root `README.md`, "Get the model checkpoints", which downloads each one at the revision `models/manifest.json` pins | Step 2.5 and sections 6.3, 6.4 and 6.6. Without a checkpoint its tests are skipped, and a skipped test proves nothing. Shard-2 matters because its hooks are part of patch 0001 |
-| The JDK and Android SDK packages | The root `README.md`, "Build from source on Ubuntu 24.04" | Sections 6.5 and 6.6 |
+| The Python virtualenv with `native/requirements.txt` installed (CMake, Ninja, PyTorch and the converters' packages) | `native/README.md`, "What you need", which creates it with `python3 -m venv` and `pip install -r native/requirements.txt` (`docs/building.md` repeats this under "The Python environment") | Step 2.5 and section 6 (host build, conversions, host tests) |
+| All five model checkpoints, including the optional `peacebell-v1-148m` | `docs/building.md`, "Get the model checkpoints", which downloads each one at the revision `models/manifest.json` pins | Step 2.5 and sections 6.3, 6.4 and 6.6. Without a checkpoint its tests are skipped, and a skipped test proves nothing. Shard-2 matters because its hooks are part of patch 0001 |
+| The JDK and Android SDK packages | `docs/building.md`, "Build from source on Ubuntu 24.04" | Sections 6.5 and 6.6 |
 | An arm64 Android phone with USB debugging enabled, and `adb` | `native/README.md`, "On the phone" | Section 6.6 |
-| About 30 GB of free disk | The root `README.md`, "Disk space and time" | Section 6 |
+| About 30 GB of free disk | `docs/building.md`, "Disk space and time" | Section 6 |
 
 **Sections 3 and 4 need neither the virtualenv nor the checkpoints.** Moving the pin and
 re-applying the patches use only git, patch and the project's shell scripts. If you do not have
@@ -155,7 +155,7 @@ before you go on. If you cannot fix it, stop and ask.
    ```
 
    This prints nothing, `false` or `input`. If it prints `true`, stop: clone again with
-   `git clone -c core.autocrlf=false --recurse-submodules ...`, as the root `README.md` says
+   `git clone -c core.autocrlf=false --recurse-submodules ...`, as `docs/building.md` says
    for Windows.
 
 4. The tools exist:
@@ -206,7 +206,7 @@ EOF
 
 - `PROSEPLOW_VENV`: the directory of the virtualenv that `native/README.md` ("What you need")
   had you create, the one that holds `bin/python`.
-- `PROSEPLOW_MODEL_SRC`: the directory that the root `README.md` ("Get the model checkpoints")
+- `PROSEPLOW_MODEL_SRC`: the directory that `docs/building.md` ("Get the model checkpoints")
   had you download the checkpoints into, the one that holds one directory per model id.
 
 If you do not have them yet (see 2.1), leave both lines as they are. Sourcing the file then
@@ -994,7 +994,7 @@ section 1:
 ```sh
 . work/pin-move/session.sh
 sed -i "s/$OLD/$NEW/g; s/as in llama.cpp ${OLD:0:7}/as in llama.cpp ${NEW:0:7}/g" \
-    README.md app/notices/notices.json app/notices/NOTICES.txt
+    docs/building.md app/notices/notices.json app/notices/NOTICES.txt
 git grep -n -I -e "$OLD" -e "${OLD:0:7}" -- .
 ```
 
@@ -1010,7 +1010,7 @@ git -C third_party/llama.cpp diff "$OLD" "$NEW" -- src include ggml/include ggml
 ```
 
 Both commands must print nothing. If either prints something, upstream changed its licence or
-the code it carries from others. Stop and ask: the root `README.md` ("Keeping the notices
+the code it carries from others. Stop and ask: `docs/development.md` ("Keeping the notices
 right") describes the review, and it is not part of this runbook.
 
 ### 7.3 Counts and descriptions of the patches
@@ -1029,7 +1029,7 @@ and replace the numbers, or you keep them and say that they are carried over. `<
 
 | File | Search for this text | If you measured again | If you did not |
 | --- | --- | --- | --- |
-| `README.md` | `They were measured for a build of` | Put the sizes of `$PIN_WORK/apk-libraries.txt` into the table after that sentence, and into the sentence that begins `All thirteen libraries of that build together were` (the total of all thirteen, and of the twelve without `libandroidx.graphics.path.so`). In the sentence you searched for, replace ``commit `<the seven characters it names>` `` with ``the commit that moved llama.cpp to `<new 7>` `` | Leave it: the sentence already names the commit it was measured at |
+| `docs/building.md` | `They were measured for a build of` | Put the sizes of `$PIN_WORK/apk-libraries.txt` into the table after that sentence, and into the sentence that begins `All thirteen libraries of that build together were` (the total of all thirteen, and of the twelve without `libandroidx.graphics.path.so`). In the sentence you searched for, replace ``commit `<the seven characters it names>` `` with ``the commit that moved llama.cpp to `<new 7>` `` | Leave it: the sentence already names the commit it was measured at |
 | `native/README.md` | `measured for a build of` | The same for the table that follows, its `all twelve` row, the total of thirteen in the same paragraph, and the same replacement of the commit | Leave it, for the same reason |
 | `native/README.md` | `For orientation, the values measured when this was written (6 threads, a desktop CPU with AVX2):` | Put the values from the `-V` output of the host tests into the table that follows and the two paragraphs after it | Replace `when this was written` in that line with ``with llama.cpp at `<old 7>` `` |
 | `native/README.md` | `### What was measured` | Put the values from `$PIN_WORK/phone-run.txt` into the table of that section | Add one line after the heading, with a blank line before and after it: ``Measured with llama.cpp at `<old 7>`; not measured again after the move to `<new 7>`.`` |
@@ -1039,7 +1039,7 @@ and replace the numbers, or you keep them and say that they are carried over. `<
 
 ```sh
 . work/pin-move/session.sh
-git add README.md native/README.md app/notices
+git add docs/building.md native/README.md app/notices
 git status --short
 git diff --cached -- . ':!native/patches/README.md' | grep -n -E '^\+.*(/home/|/Users/)' || echo "no personal paths"
 ```
@@ -1111,7 +1111,7 @@ git submodule update --init third_party/llama.cpp
 - [ ] 6.2 Host build succeeds (section 5 if not)
 - [ ] 6.3 All five models convert to their pinned hashes
 - [ ] 6.4 `ctest`: 100% passed, only `peacebell-bpe-packages` skipped
-- [ ] 7.2 Commit replaced in `README.md` and the notices, `git grep` for the old hash is empty, licence and copyright diff is empty
+- [ ] 7.2 Commit replaced in `docs/building.md` and the notices, `git grep` for the old hash is empty, licence and copyright diff is empty
 - [ ] 6.5 `./gradlew --no-daemon check` and `:app:assembleDebug` succeed, thirteen libraries listed
 - [ ] 6.6 Phone: `OK (...)`, no failures, 0002's prompt speed holds
 - [ ] 7.1 Submodule, `UPSTREAM_COMMIT` and only the changed patches staged

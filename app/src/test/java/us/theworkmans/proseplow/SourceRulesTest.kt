@@ -91,6 +91,11 @@ class SourceRulesTest {
             val other = imports(file).filter { it.startsWith("$app.") && allowed.none(it::startsWith) && it != "$app.BuildConfig" }
             assertEquals("${file.name} in network imports another package of the app", emptyList<String>(), other)
         }
+        for (file in sources("$main/usb")) {
+            val allowed = listOf("$app.core.", "$app.ui.", "$app.usb.")
+            val other = imports(file).filter { it.startsWith("$app.") && allowed.none(it::startsWith) && it != "$app.R" }
+            assertEquals("${file.name} in usb imports a package it must not know", emptyList<String>(), other)
+        }
     }
 
     /**
@@ -125,12 +130,22 @@ class SourceRulesTest {
         }
         // And nothing below the screens knows them.
         for (file in sources("$main/chat")) {
-            val upwards = imports(file).filter { it.startsWith("$app.settings.") || it.startsWith("$app.lock.") || it.startsWith("$app.files.") }
+            val upwards = imports(file).filter {
+                it.startsWith("$app.settings.") || it.startsWith("$app.lock.") || it.startsWith("$app.files.") ||
+                    it.startsWith("$app.timers.") || it.startsWith("$app.usb.")
+            }
             assertEquals("${file.name} in chat imports a screen that is not its own", emptyList<String>(), upwards)
         }
         for (file in sources("$main/files")) {
-            val upwards = imports(file).filter { it.startsWith("$app.chat.") || it.startsWith("$app.settings.") || it.startsWith("$app.lock.") }
+            val upwards = imports(file).filter {
+                it.startsWith("$app.chat.") || it.startsWith("$app.settings.") || it.startsWith("$app.lock.") ||
+                    it.startsWith("$app.timers.") || it.startsWith("$app.usb.")
+            }
             assertEquals("${file.name} in files imports a screen that is not its own", emptyList<String>(), upwards)
+        }
+        for (file in sources("$main/timers")) {
+            val upwards = imports(file).filter { it.startsWith("$app.lock.") || it.startsWith("$app.files.") || it.startsWith("$app.usb.") }
+            assertEquals("${file.name} in timers imports a screen that is not its own", emptyList<String>(), upwards)
         }
     }
 
@@ -141,7 +156,7 @@ class SourceRulesTest {
      */
     @Test
     fun nothingDecryptedCanReachTheSavedInstanceState() {
-        for (file in sources("$main/chat") + sources("$main/files") + sources("$main/settings") + sources("$main/data")) {
+        for (file in sources("$main/chat") + sources("$main/files") + sources("$main/timers") + sources("$main/settings") + sources("$main/data") + sources("$main/usb")) {
             assertTrue("${file.name} uses a SavedStateHandle", imports(file).none { it.endsWith(".SavedStateHandle") })
             val saved = file.readLines().map { it.trim() }.filter { it.contains("rememberSaveable") && !it.startsWith("import ") && !it.startsWith("*") }
             for (line in saved) {
@@ -153,8 +168,8 @@ class SourceRulesTest {
 
     @Test
     fun theUnlockedAppsSourcesArePlainAscii() {
-        val files = sources("$main/chat") + sources("$main/files") + sources("$main/data") + sources("$main/settings") + sources("$main/network") +
-            listOf("AppSession.kt", "AppNavigation.kt", "ui/Notices.kt", "ui/Links.kt").map { File(module, "$main/$it") }
+        val files = sources("$main/chat") + sources("$main/files") + sources("$main/timers") + sources("$main/data") + sources("$main/settings") + sources("$main/network") + sources("$main/usb") +
+            listOf("AppSession.kt", "AppNavigation.kt", "WakeupRunner.kt", "ui/Notices.kt", "ui/Links.kt").map { File(module, "$main/$it") }
         for (file in files) {
             val lines = file.readLines().withIndex().filter { (_, line) -> line.any { it.code > 127 } }.map { it.index + 1 }
             assertEquals("${file.name} has characters outside ASCII on these lines; escape them, or move the text to strings.xml", emptyList<Int>(), lines)
@@ -162,16 +177,22 @@ class SourceRulesTest {
     }
 
     /**
-     * Every Kotlin source of the module, tests included, is plain ASCII. A character outside it
-     * is written as an escape: two strings that only differ in how an accent is composed look
-     * the same on screen, a combining mark between quotes is invisible, and an editor that
-     * normalises what it saves would change either without a trace.
+     * Every Kotlin source in the repository (`:app`, `:core` and `:llama`, tests included) is plain
+     * ASCII. A character outside it is written as an escape: two strings that only differ in how an
+     * accent is composed look the same on screen, a combining mark between quotes is invisible, and
+     * an editor that normalises what it saves would change either without a trace.
      */
     @Test
     fun everyKotlinSourceIsPlainAscii() {
-        for (file in sources("src/main/java") + sources("src/test/java") + sources("src/androidTest/java")) {
+        val repoRoot = checkNotNull(module.parentFile)
+        val allKotlinFiles = listOf("app/src", "core/src", "llama/src").flatMap { dir ->
+            val root = File(repoRoot, dir)
+            assertTrue("$root is where the sources are", root.isDirectory)
+            root.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        }
+        for (file in allKotlinFiles) {
             val lines = file.readLines().withIndex().filter { (_, line) -> line.any { it.code > 127 } }.map { it.index + 1 }
-            assertEquals("${file.name} has characters outside ASCII on these lines; write them as \\u escapes", emptyList<Int>(), lines)
+            assertEquals("${file.relativeTo(repoRoot).path} has characters outside ASCII on these lines; write them as \\u escapes", emptyList<Int>(), lines)
         }
     }
 
@@ -267,10 +288,17 @@ class SourceRulesTest {
 
     @Test
     fun noLoggingAndNoMarkersInMainCode() {
-        for (file in sources(main)) {
+        val repoRoot = checkNotNull(module.parentFile)
+        val allMainFiles = listOf("app/src/main", "core/src/main", "llama/src/main").flatMap { dir ->
+            val root = File(repoRoot, dir)
+            assertTrue("$root is where the main sources are", root.isDirectory)
+            root.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        }
+        for (file in allMainFiles) {
             val text = file.readText()
-            assertTrue("${file.name} logs", imports(file).none { it == "android.util.Log" || it.startsWith("java.util.logging") } && !text.contains("println("))
-            assertTrue("${file.name} has a marker", !text.contains("TODO") && !text.contains("FIXME"))
+            val path = file.relativeTo(repoRoot).path
+            assertTrue("$path logs", imports(file).none { it == "android.util.Log" || it.startsWith("java.util.logging") } && !text.contains("println("))
+            assertTrue("$path has a marker", !text.contains("TODO") && !text.contains("FIXME"))
         }
     }
 
@@ -434,7 +462,7 @@ class SourceRulesTest {
         assertTrue(frame.contains("AlertDialog(\nonDismissRequest = onDismiss,\nproperties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),"))
         assertTrue("and gets the window's other protections", frame.contains("ProtectWindow()"))
         val withAField = dialogs.filterValues { it.contains("PassphraseField(") }
-        assertEquals(listOf("NewPassphraseDialog", "ConfirmPassphraseDialog"), withAField.keys.toList())
+        assertEquals(listOf("NewPassphraseDialog", "ConfirmPassphraseDialog", "RestoreBackupDialog"), withAField.keys.toList())
         for ((name, body) in withAField) {
             assertTrue("$name opens a window of its own", !opensAWindow.containsMatchIn(body))
             val framed = body.indexOf("PassphraseDialog(", startIndex = body.indexOf('{'))
@@ -700,7 +728,7 @@ class SourceRulesTest {
             assertEquals("$word could carry something of an answer into a notification", emptyList<String>(), users(all, word))
         }
         assertTrue("a text with arguments is not a fixed text", notifications.none { Regex("""getString\([^)]*,""").containsMatchIn(it) })
-        for (name in listOf("AnswerNotifications.kt", "AnswerService.kt", "AnswerWork.kt", "MaintenanceJob.kt", "MaintenanceSchedule.kt")) {
+        for (name in listOf("AnswerNotifications.kt", "AnswerService.kt", "AnswerWork.kt", "MaintenanceJob.kt", "MaintenanceSchedule.kt", "WakeupAlarm.kt")) {
             val reach = imports(File(module, "$main/background/$name")).filter { import -> listOf("$app.chat.", "$app.core.", "$app.data.", "$app.settings.").any(import::startsWith) }
             assertEquals("$name can reach what an answer is made of", emptyList<String>(), reach)
         }
@@ -736,7 +764,11 @@ class SourceRulesTest {
         assertTrue(service.contains("android:foregroundServiceType=\"specialUse\""))
         val property = Regex("""<property\s+android:name="android\.app\.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\s+android:value="([^"]+)"""").find(manifest)
         assertTrue("the special use must be stated", property != null && property.groupValues[1].length > 40)
-        assertTrue("no receiver, and no provider of the app's own", !manifest.contains("<receiver"))
+        val receivers = Regex("""<receiver\b[^>]*>""").findAll(manifest).map { it.value }.toList()
+        assertEquals("only the three non-exported internal receivers", 3, receivers.size)
+        assertTrue(receivers.any { it.contains("android:name=\".background.WakeupAlarmReceiver\"") && it.contains("android:exported=\"false\"") })
+        assertTrue(receivers.any { it.contains("android:name=\".background.WakeupBootReceiver\"") && it.contains("android:exported=\"false\"") })
+        assertTrue(receivers.any { it.contains("android:name=\".usb.UsbPermissionReceiver\"") && it.contains("android:exported=\"false\"") })
 
         val all = sources(main)
         val file = File(module, "$main/background/AnswerService.kt")
@@ -792,17 +824,23 @@ class SourceRulesTest {
     }
 
     /**
-     * The app asks for seven permissions: four for finishing an answer out of sight,
-     * RECEIVE_BOOT_COMPLETED for the background maintenance job across restarts, INTERNET for the
-     * optional Wikipedia tool and user-initiated TLS certificate inspection, and
-     * ACCESS_LOCAL_NETWORK so Android 17 can reach a user-configured LAN MediaWiki endpoint when
-     * granted. The build's allow-list for the merged manifest is those seven and what the
-     * fingerprint and support libraries add. Network security configuration trusts system CAs only
-     * (never OS-wide user-installed CAs), and `WikipediaHttpClient.kt` is the only file in the app
-     * or core that opens a network connection.
+     * The app asks for nine permissions: four for finishing an answer or countdown wakeup out of
+     * sight, RECEIVE_BOOT_COMPLETED for the background maintenance job and re-registering armed
+     * countdown alarms (when armed-jobs/schedule.json exists) across restarts, SCHEDULE_EXACT_ALARM
+     * for punctual countdown wakeups (with inexact fallback), INTERNET for the optional Wikipedia,
+     * Brave Search and Web fetch tools and user-initiated TLS certificate inspection,
+     * ACCESS_LOCAL_NETWORK so Android 17 can reach a user-configured LAN MediaWiki, certificate or
+     * Web fetch endpoint when granted, and RECORD_AUDIO confined strictly to VoiceInputController
+     * for in-memory on-device English voice input. The build's allow-list for the merged manifest
+     * is those nine and what the fingerprint and support libraries add (twelve entries). Network
+     * security configuration
+     * trusts system CAs only (never OS-wide user-installed CAs), and `WikipediaHttpClient.kt`,
+     * `BraveSearchHttpClient.kt` (pinned strictly to `https://api.search.brave.com/res/v1/web/search`)
+     * and `WebFetchHttpClient.kt` are the only files in the app or core that open a network
+     * connection.
      */
     @Test
-    fun theAppAsksForSevenPermissionsAndConfinesTheNetworkToWikipedia() {
+    fun theAppAsksForNinePermissionsAndConfinesNetworkAndMicrophoneToTheirDedicatedSeam() {
         val own = setOf(
             "android.permission.FOREGROUND_SERVICE",
             "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
@@ -811,11 +849,13 @@ class SourceRulesTest {
             "android.permission.RECEIVE_BOOT_COMPLETED",
             "android.permission.INTERNET",
             "android.permission.ACCESS_LOCAL_NETWORK",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.SCHEDULE_EXACT_ALARM",
         )
         val manifest = File(module, "src/main/AndroidManifest.xml").readText().replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), "")
         val requested = Regex("""<uses-permission[^>]*android:name="([^"]+)"""").findAll(manifest).map { it.groupValues[1] }.toList()
         assertEquals(own, requested.toSet())
-        assertEquals("each once", 7, requested.size)
+        assertEquals("each once", 9, requested.size)
         val required = Regex("""android:permission="([^"]+)"""").findAll(manifest).map { it.groupValues[1] }.toList()
         assertEquals("only the job scheduler may bind the job", listOf("android.permission.BIND_JOB_SERVICE"), required)
         val job = Regex("""<service\b[^>]*MaintenanceJobService[^>]*>""").find(manifest)!!.value
@@ -835,13 +875,82 @@ class SourceRulesTest {
         val allApp = sources(main)
         val coreRoot = File(module.parentFile, "core/src/main/kotlin/us/theworkmans/proseplow/core")
         val allCore = coreRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
-        for (word in listOf("openConnection(", "HttpsURLConnection", "HttpURLConnection")) {
-            assertEquals("$word used outside WikipediaHttpClient", listOf("WikipediaHttpClient.kt"), users(allApp + allCore, word))
+        for (word in listOf("openConnection(", "HttpsURLConnection")) {
+            assertEquals(
+                "$word used outside network tool clients",
+                listOf("BraveSearchHttpClient.kt", "WebFetchHttpClient.kt", "WikipediaHttpClient.kt"),
+                users(allApp + allCore, word),
+            )
         }
+        assertEquals(
+            "HttpURLConnection used only in WebFetchHttpClient and WikipediaHttpClient",
+            listOf("WebFetchHttpClient.kt", "WikipediaHttpClient.kt"),
+            users(allApp + allCore, "HttpURLConnection"),
+        )
         assertEquals("WikipediaHttpClient instantiated in one place", listOf("ProsePlowApp.kt", "WikipediaHttpClient.kt"), users(allApp + allCore, "WikipediaHttpClient"))
+        assertEquals("BraveSearchHttpClient instantiated in one place", listOf("BraveSearchHttpClient.kt", "ProsePlowApp.kt"), users(allApp + allCore, "BraveSearchHttpClient"))
+        assertEquals("WebFetchHttpClient instantiated in one place", listOf("ProsePlowApp.kt", "WebFetchHttpClient.kt"), users(allApp + allCore, "WebFetchHttpClient"))
+        val webClient = code(File(module, "$main/network/WebFetchHttpClient.kt"))
+        assertTrue(webClient.contains("connection.instanceFollowRedirects = false"))
+        assertTrue(webClient.contains("connection.useCaches = false"))
+        assertTrue(webClient.any { it.contains("WebAddressGuard.isBlockedHostLiteral(") })
+        assertTrue(webClient.any { it.contains("WebAddressGuard::isBlockedAddress") })
+        val braveClient = code(File(module, "$main/network/BraveSearchHttpClient.kt"))
+        assertTrue(braveClient.contains("const val SCHEME: String = \"https\""))
+        assertTrue(braveClient.contains("const val HOST: String = \"api.search.brave.com\""))
+        assertTrue(braveClient.contains("const val PATH: String = \"/res/v1/web/search\""))
+        assertTrue(braveClient.contains("const val ENDPOINT_URL: String = \"https://api.search.brave.com/res/v1/web/search\""))
+        assertTrue(braveClient.contains("connection.instanceFollowRedirects = false"))
+        assertTrue(braveClient.contains("connection.useCaches = false"))
+        assertTrue(
+            "BraveSearchHttpClient trusts system CAs only, never user-pinned custom certificates",
+            braveClient.none { it.contains("TrustedCertificate") },
+        )
         for (word in listOf("Socket(", "ServerSocket(", "OkHttpClient", "java.net.http", "CookieManager", "CookieHandler")) {
             assertEquals("$word must not be used anywhere", emptyList<String>(), users(allApp + allCore, word))
         }
+        assertEquals(
+            "AudioRecord is confined strictly to VoiceInputController",
+            listOf("VoiceInputController.kt"),
+            users(allApp + allCore, "AudioRecord"),
+        )
+        assertEquals(
+            "MediaRecorder is confined strictly to VoiceInputController",
+            listOf("VoiceInputController.kt"),
+            users(allApp + allCore, "MediaRecorder"),
+        )
+        assertEquals(
+            "AudioTrack is confined strictly to VoiceOutputController",
+            listOf("VoiceOutputController.kt"),
+            users(allApp + allCore, "AudioTrack"),
+        )
+        assertEquals(
+            "ACTION_AUDIO_BECOMING_NOISY is confined strictly to VoiceOutputController",
+            listOf("VoiceOutputController.kt"),
+            users(allApp + allCore, "ACTION_AUDIO_BECOMING_NOISY"),
+        )
+        for (word in listOf("MediaMuxer", "MediaPlayer", "MediaSession", "SpeechRecognizer", "TextToSpeech")) {
+            assertEquals("$word must not be used anywhere", emptyList<String>(), users(allApp + allCore, word))
+        }
+        assertEquals(
+            "RECORD_AUDIO is requested in ChatScreen and self-revoked in PermissionsScreen only",
+            listOf("ChatScreen.kt", "PermissionsScreen.kt"),
+            users(allApp + allCore, "RECORD_AUDIO"),
+        )
+        assertEquals(
+            "UsbManager is confined strictly to UsbAdbTransport and UsbPermissionReceiver",
+            listOf("UsbAdbTransport.kt", "UsbPermissionReceiver.kt"),
+            users(allApp + allCore, "UsbManager"),
+        )
+        assertEquals(
+            "UsbDeviceConnection is confined strictly to UsbAdbTransport",
+            listOf("UsbAdbTransport.kt"),
+            users(allApp + allCore, "UsbDeviceConnection"),
+        )
+        val usbReceiver = Regex("""<receiver\b[^>]*UsbPermissionReceiver[^>]*>""").find(manifest)!!.value
+        assertTrue("UsbPermissionReceiver must not be exported", usbReceiver.contains("android:exported=\"false\""))
+        val usbFeature = Regex("""<uses-feature\b[^>]*android\.hardware\.usb\.host[^>]*>""").find(manifest)!!.value
+        assertTrue("USB Host feature must stay optional", usbFeature.contains("android:required=\"false\""))
 
         val build = File(module, "build.gradle.kts").readLines().map { it.trim() }.filterNot { it.startsWith("//") || it.startsWith("*") || it.startsWith("/**") }.joinToString("\n")
         val listed = build.substringAfter("val allowedPermissions = setOf(").substringBefore(")")
@@ -896,13 +1005,30 @@ class SourceRulesTest {
     @Test
     fun theModelStandsAsideForEveryKeyDerivationAndNeverLongerThanIt() {
         val lock = code(File(module, "$main/security/AppLock.kt"))
-        val derivations = lock.filter { line -> listOf("m.checkPassphrase(", "m.changePassphrase(", "m.setUp(").any(line::contains) }
+        val derivations = lock.filter { line ->
+            listOf(
+                "m.checkPassphrase(",
+                "m.changePassphrase(",
+                "m.setUp(",
+                "m.deriveBackupKey(",
+                "m.commitFirstRunRestore(",
+                "m.prepareSettingsRestore(",
+                "m.prepareSettingsRestoreAfterUnlock(",
+            ).any(line::contains)
+        }
         assertEquals(
             listOf(
                 "val result = whileOthersStandAside { m.setUp(first, terms) }",
+                "whileOthersStandAside { m.deriveBackupKey(prompt.header, backupPassphrase, exportKeyRaw) }",
+                "whileOthersStandAside { m.commitFirstRunRestore(newDataKey, backupPassphrase, metadata, terms, cleanupPartialInstall) { backupArchive.installStagedRestore() } }",
                 "when (val result = whileOthersStandAside { m.checkPassphrase(passphrase) }) {",
+                "whileOthersStandAside { m.prepareSettingsRestoreAfterUnlock(passphrase) }",
                 "when (val result = whileOthersStandAside { m.checkPassphrase(passphrase) }) {",
                 "whileOthersStandAside { m.changePassphrase(proof, key, newPassphrase) }",
+                "when (val res = whileOthersStandAside { m.checkPassphrase(currentPassphrase) }) {",
+                "val bundleKey = whileOthersStandAside { m.deriveBackupKey(header, currentPassphrase, generated?.rawBytes) }",
+                "when (val result = whileOthersStandAside { m.prepareSettingsRestore(currentPassphrase) }) {",
+                "whileOthersStandAside { m.deriveBackupKey(header, backupPassphrase, exportKeyRaw) }",
             ),
             derivations,
         )
@@ -968,7 +1094,7 @@ class SourceRulesTest {
                 listOf(
                     "val chosen = contextLimits.chosen(model, current.contextTokens(model.id))",
                     "val enabledTools = if (model.supportsTools) current.tools(model.id) else ModelTools()",
-                    "val executor = if (enabledTools.anyEnabled) SessionToolExecutor(enabledTools, markdownTools, wikipediaTools) else null",
+                    "val executor = if (enabledTools.anyEnabled) SessionToolExecutor(enabledTools, markdownTools, wikipediaTools, braveSearchTools = braveSearchTools, webFetchTools = webFetchTools, timerTools = timerTools, scheduleTools = scheduleTools) else null",
                     "ModelRequestSettings(",
                     "current.systemPrompt(model.id).ifEmpty { null },",
                     "current.sampling(model),",
@@ -1003,10 +1129,10 @@ class SourceRulesTest {
         val navigation = code(File(module, "$main/AppNavigation.kt"))
         assertEquals(
             "and so has every page of the settings",
-            2,
+            6,
             navigation.count { it.contains("SettingsViewModel(session.settings, session.models, contextLimits = session.contextLimits)") },
         )
-        assertEquals(2, navigation.count { it.contains("SettingsViewModel(") })
+        assertEquals(6, navigation.count { Regex("""\bSettingsViewModel\(""").containsMatchIn(it) })
         for (word in listOf("contextBytesPerToken", "readingTimes", "maxShareOfTotal", "floorShareOfTotal", "rereadSeconds =")) {
             assertEquals("$word is the policy's to use", emptyList<String>(), users(all, word))
         }
@@ -1042,10 +1168,26 @@ class SourceRulesTest {
         val heading = code(File(module, "$main/ui/Notices.kt")).joinToString("\n").substringAfter("fun SectionTitle(").substringBefore("\n}")
         assertTrue("a section title must be a heading", heading.contains("semantics { heading() }"))
         val settings = code(File(module, "$main/settings/SettingsScreen.kt"))
+        val wikipedia = code(File(module, "$main/settings/WikipediaSettings.kt"))
+        val brave = code(File(module, "$main/settings/BraveSearchSettings.kt"))
+        val webFetch = code(File(module, "$main/settings/WebFetchSettings.kt"))
+        val permissions = code(File(module, "$main/settings/PermissionsScreen.kt"))
+        val usbShare = code(File(module, "$main/usb/UsbShareScreen.kt"))
         val page = code(File(module, "$main/settings/ModelSettingsScreen.kt"))
         assertTrue(settings.contains("title = { Text(stringResource(R.string.settings), modifier = Modifier.semantics { heading() }) },"))
+        assertTrue(wikipedia.contains("title = { Text(stringResource(R.string.tools_wikipedia), modifier = Modifier.semantics { heading() }) },"))
+        assertTrue(brave.contains("title = { Text(stringResource(R.string.tools_brave_search), modifier = Modifier.semantics { heading() }) },"))
+        assertTrue(webFetch.contains("title = { Text(stringResource(R.string.tools_web_fetch), modifier = Modifier.semantics { heading() }) },"))
+        assertTrue(webFetch.any { it.contains("stringResource(R.string.web_fetch_allowed_domains_title)") })
+        assertEquals(2, webFetch.count { it.contains("modifier = Modifier.semantics { heading() }") })
+        assertTrue(permissions.contains("title = { Text(stringResource(R.string.permissions_title), modifier = Modifier.semantics { heading() }) },"))
+        assertTrue(usbShare.joinToString(" ").contains("Text( stringResource(R.string.usb_share_title), modifier = Modifier.semantics { heading() }, )"))
         assertTrue(page.contains("title = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() }) },"))
         assertTrue(settings.contains(".clickable(onClickLabel = stringResource(R.string.model_settings_open), role = Role.Button, onClick = onOpen)"))
+        assertTrue(settings.contains(".clickable(onClickLabel = stringResource(R.string.wikipedia_settings_open), role = Role.Button, onClick = onOpen)"))
+        assertTrue(settings.contains(".clickable(onClickLabel = stringResource(R.string.brave_settings_open), role = Role.Button, onClick = onOpen)"))
+        assertTrue(settings.contains(".clickable(onClickLabel = stringResource(R.string.web_fetch_settings_open), role = Role.Button, onClick = onOpen)"))
+        assertTrue(settings.contains(".clickable(onClickLabel = stringResource(R.string.permissions_settings_open), role = Role.Button, onClick = onOpen)"))
         assertTrue("the fields of a model are on its page, not in Settings", settings.none { it.contains("TextField(") })
         assertEquals(3, page.count { it.contains("OutlinedTextField(") })
 

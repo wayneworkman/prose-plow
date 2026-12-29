@@ -1,37 +1,31 @@
-Prose Plow runs small language models on the phone via llama.cpp. Models ship inside the APK; nothing is downloaded at runtime. Chats, shared Markdown files and trusted TLS certificates are stored encrypted behind a mandatory lock, and nothing leaves the phone unless Wikipedia is turned on for a model (sending only its lookups to the configured MediaWiki endpoint, en.wikipedia.org by default).
+Prose Plow runs small language models on the phone via llama.cpp. All language and speech models ship inside the APK; nothing is downloaded at runtime. Chats, shared Markdown files, trusted TLS certificates, API keys, timers and schedules are stored encrypted behind a mandatory lock, and nothing leaves the phone unless you enable Wikipedia, Brave Search (with query approval) or Web fetch (with domain allow-listing and URL approval) for a model.
 
-<b>Chats</b>
-* Several chats, listed in a drawer.
-* Switchable model per chat; every answer names the model that wrote it.
-* Stop, regenerate, or continue a reply after a stop or length limit; edit earlier messages.
+<b>Chats, voice and tools</b>
+* Multiple chats in a drawer, with in-memory full-text search, expiry-exempt pinning, switchable model per chat, stop/regenerate/continue, and message editing.
+* Offline English voice input (Whisper base.en + Silero VAD) and assistant reply readout (Kokoro-82M) strictly in RAM, wiping audio buffers immediately.
 * Per-model settings: temperature, longest reply, context size, optional tools, and system prompt where supported.
-* Optional Qwen3.5 0.8B tools (off by default): encrypted Markdown (.md) workspace (explorer, plain-text editor, .md/.tar import and .tar export), Wikipedia search/reading via en.wikipedia.org or a self-hosted HTTP/HTTPS MediaWiki server (with live connection check and encrypted host:port self-signed TLS certificate pinning), and direct Wikipedia-to-.md saving.
-* Markdown answers with copy buttons and full-conversation copy; images are never loaded, and links ask before opening.
-* Messages expire after 7 days by default (adjustable, or never).
+* Optional Qwen3.5 0.8B tools (off by default): encrypted Markdown (.md) workspace (.md/.tar import and .tar export), Wikipedia search/reading/saving (en.wikipedia.org or custom MediaWiki with encrypted host:port TLS pinning), deterministic 34-digit calculator, Brave Search API (zeroed key store and per-query confirmation), Web fetch (conservative HTML extraction, SSRF guard, Allowed domains and URL provenance check), and monotonic stopwatch, countdown wakeup timers and recurring cron/daily/weekly schedules.
+* Markdown answers with copy buttons, full-conversation copy and verified Sources; images are never loaded, and links ask before opening.
+* Chats expire 7 days after first message by default (1h-90d, or never; pinned chats kept until unpinned or 90d).
 
-<b>Lock and encryption</b>
-* Permissions cover fingerprint unlock; a foreground service finishing answers out of sight and keeping the lock on time (notifications never show chat text); processor wake lock; expired-message cleanup across restarts; and network / Android 17 local-network access used solely for the configured Wikipedia endpoint or TLS certificate inspection in Settings.
-* Chats, drafts, shared Markdown files, trusted TLS certificates and settings are stored encrypted (AES-256-GCM).
-* The lock is mandatory. The first start asks for a passphrase of at least 10 characters that is not only digits, so a PIN is refused.
-* Unlocking is by that passphrase or, if you turn it on, by fingerprint, which cannot fall back to the phone's PIN, pattern or password.
-* The app locks at every start and after your chosen background timeout (1 minute default). An answer under way finishes behind the lock (up to 10 minutes) unless turned off.
-* Saved conversation memory is encrypted across locks so the model need not re-read everything (can be turned off).
+<b>Lock, encryption and backups</b>
+* Mandatory passphrase (>=10 characters, never a PIN); optional Class 3 fingerprint unlock (15m-3d window, never after reboot, revocable via "Lock & require passphrase") cannot fall back to device PIN/pattern/password.
+* Locks at start and after background timeout (1m default). Optional active-answer completion (up to 10m), locked timer/schedule wakeup execution into a 16 KiB-padded P-256 drop-box without the master data key, and encrypted conversation memory across locks.
+* Remove-only Permissions panel under Security with encrypted last-used timestamps and immediate/on-lock revocation.
+* Screenshots blocked by default (optional unpersisted 10-minute allowance on Android 13+, never on passphrase dialogs); incognito keyboard hint, sensitive clipboard mark, and obscured-overlay tap filtering.
+* Excluded from automatic OS/cloud backup. Optional user-initiated portable .proseplow encrypted backup export/restore (256 MiB Argon2id + default-on 128-bit 10-word export key) and unlocked phone-to-phone USB-C ADB app sharing.
 * A forgotten passphrase cannot be recovered; "Reset app data" deletes everything.
-* Screenshots and screen recordings are blocked. On Android 13 and later, "Allow screenshots for 10 minutes" lifts that for a while and is never stored.
-* Every text field asks the keyboard not to learn from what is typed, which a keyboard may ignore.
-* The app's data is in no backup. Uninstalling, resetting or losing the phone loses the chats.
 
 <b>Models</b>
-* Qwen3.5 0.8B (Apache-2.0): a general assistant in many languages that can use tools.
-* Peacebell v1 291M (Apache-2.0): answers questions about the Second World War from memory; not a general assistant.
-* Boris-2-Instruct (Apache-2.0): a very small chat model, fluent and often wrong on facts.
-* Shard-2 (MIT): a text-continuation model that writes on from what you write and can retract words as it writes; not a chat model.
+* Qwen3.5 0.8B (Apache-2.0): general multilingual assistant with optional tools.
+* Peacebell v1 291M (Apache-2.0): Second World War Q&A from memory; not a general assistant.
+* Boris-2-Instruct (Apache-2.0): very small chat model, fluent and often wrong on facts.
+* Shard-2 (MIT): text-continuation model with a word-retracting deletion token; not a chat model.
+* Whisper base.en (MIT), Silero VAD (MIT) and Kokoro-82M (Apache-2.0): offline English voice input and speech readout.
 
-Qwen3.5 0.8B ships in full 8-bit quantisation (Q8_0); Peacebell, Boris-2 and Shard-2 ship as 16-bit floats. The APK is about 1.8 GB and needs a 64-bit ARM phone (arm64-v8a) with Android 9 or later. Only the processor is used, not the GPU. The app is text only.
+Qwen3.5 0.8B ships in 8-bit quantisation (Q8_0); the remaining models ship as 16-bit floats. The APK is about 2.15 GB and requires a 64-bit ARM phone (arm64-v8a) running Android 9 or later, using the CPU only.
 
 <b>Limits</b>
-Small models are often wrong. The chat screen says so at all times: "This app uses AI, and AI can make mistakes." Check anything that matters.
+Small models are often wrong ("This app uses AI, and AI can make mistakes."). Beyond the context and device memory budget, oldest messages are omitted with a notice.
 
-Speed depends on the phone. Beyond what the model and the phone's memory can hold, the oldest messages are left out, and the app says so.
-
-The lock does not protect against someone who knows the passphrase, against whoever holds the phone while the app is unlocked, or against a compromised phone. The code has had no independent security review.
+The lock does not protect against someone who knows the passphrase, whoever holds the phone while unlocked, offline guessing of an exported backup without the 10-word export key, or a compromised phone. The code has had no independent security audit.

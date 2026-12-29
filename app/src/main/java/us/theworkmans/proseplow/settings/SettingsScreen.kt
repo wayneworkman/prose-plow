@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -46,10 +47,10 @@ import us.theworkmans.proseplow.ui.SectionTitle
 
 /**
  * Settings, kept short: a row for each model of this build, which says the model's current
- * values and opens the model's own page; then the lock's settings (which end in "Reset app
- * data", the one way to delete every chat and start again); and the way to the About screen.
- * Everything is saved as it is edited; there is no Save button and nothing to lose by going
- * back.
+ * values and opens the model's own page; a Tools group with summary rows opening the dedicated
+ * Wikipedia and Brave Search panels; then the lock's settings (which end in "Reset app data", the
+ * one way to delete every chat and start again); and the way to the About screen. Everything is
+ * saved as it is edited; there is no Save button and nothing to lose by going back.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,17 +58,19 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     security: SecurityViewModel,
     probeStatus: WikipediaProbeStatus = WikipediaProbeStatus.Idle,
-    probeQuery: String = BuildConfig.WIKIPEDIA_PROBE_QUERY,
-    onRetestEndpoint: () -> Unit = {},
-    trustedCertificateCount: Int = 0,
+    hasBraveApiKey: Boolean = false,
+    permissionsSummary: PermissionsSummary = PermissionsSummary(),
     onBack: () -> Unit,
     onOpenModel: (modelId: String) -> Unit,
-    onOpenTrustedCertificates: () -> Unit = {},
+    onOpenWikipedia: () -> Unit = {},
+    onOpenBraveSearch: () -> Unit = {},
+    onOpenWebFetch: () -> Unit = {},
+    onOpenPermissions: () -> Unit = {},
+    onOpenUsbShare: () -> Unit = {},
     onOpenAbout: () -> Unit,
 ) {
     val loadIssue by viewModel.loadIssue.collectAsStateWithLifecycle()
     val stored by viewModel.stored.collectAsStateWithLifecycle()
-    val emailPrompt by viewModel.wikipediaEmailPrompt.collectAsStateWithLifecycle()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -117,19 +120,26 @@ fun SettingsScreen(
                 ModelRow(model, viewModel.summary(model, stored), onOpen = { onOpenModel(model.id) })
             }
 
-            SectionTitle(stringResource(R.string.section_wikipedia))
-            WikipediaSettingsSection(
-                viewModel = viewModel,
-                stored = stored,
-                probeStatus = probeStatus,
-                probeQuery = probeQuery,
-                onRetestEndpoint = onRetestEndpoint,
-                trustedCertificateCount = trustedCertificateCount,
-                onOpenTrustedCertificates = onOpenTrustedCertificates,
+            SectionTitle(stringResource(R.string.section_tools))
+            WikipediaRow(
+                summary = viewModel.wikipediaSummary(stored, probeStatus),
+                onOpen = onOpenWikipedia,
+            )
+            BraveSearchRow(
+                summary = viewModel.braveSearchSummary(stored, hasBraveApiKey),
+                onOpen = onOpenBraveSearch,
+            )
+            WebFetchRow(
+                summary = viewModel.webFetchSummary(stored),
+                onOpen = onOpenWebFetch,
             )
 
             SectionTitle(stringResource(R.string.section_security))
-            SecuritySettingsSection(security)
+            PermissionsRow(
+                summary = permissionsSummary,
+                onOpen = onOpenPermissions,
+            )
+            SecuritySettingsSection(security, onOpenUsbShare = onOpenUsbShare)
 
             SectionTitle(stringResource(R.string.section_about))
             Text(
@@ -138,18 +148,6 @@ fun SettingsScreen(
             )
             OutlinedButton(onClick = onOpenAbout) { Text(stringResource(R.string.about_open)) }
         }
-    }
-    emailPrompt?.let { prompt ->
-        WikipediaEmailDialog(
-            prompt = prompt,
-            currentEmail = stored.wikipediaEmail,
-            history = stored.wikipediaEmailHistory,
-            onSaveAndEnable = { id, email -> viewModel.saveWikipediaEmailAndEnable(id, email) },
-            onEnableWithoutEmail = viewModel::enableWikipediaWithoutEmail,
-            onSaveEdit = { email -> viewModel.saveWikipediaEmail(email) },
-            onClearEmail = viewModel::clearWikipediaEmail,
-            onDismiss = viewModel::dismissWikipediaEmailPrompt,
-        )
     }
 }
 
@@ -180,6 +178,154 @@ private fun ModelRow(model: ModelSpec, summary: SettingsViewModel.ModelSummary, 
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(modelName(model.id), style = MaterialTheme.typography.titleMedium)
+            Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Summary row for Wikipedia under Settings -> Tools: shows the active MediaWiki endpoint,
+ * whether Wikipedia is turned on across tool-capable models, and any custom-endpoint connection
+ * status, opening [WikipediaSettingsScreen] as one accessible button.
+ */
+@Composable
+private fun WikipediaRow(summary: SettingsViewModel.WikipediaSummary, onOpen: () -> Unit) {
+    val enabledText = if (summary.enabledModelCount == 0) {
+        stringResource(R.string.wikipedia_summary_off)
+    } else {
+        pluralStringResource(R.plurals.wikipedia_summary_on, summary.enabledModelCount, summary.enabledModelCount)
+    }
+    val probeText = when (summary.probe) {
+        SettingsViewModel.WikipediaProbeSummary.NONE -> null
+        SettingsViewModel.WikipediaProbeSummary.CHECKING -> stringResource(R.string.wikipedia_summary_probe_checking)
+        SettingsViewModel.WikipediaProbeSummary.CONNECTED -> stringResource(R.string.wikipedia_summary_probe_connected)
+        SettingsViewModel.WikipediaProbeSummary.FAILED -> stringResource(R.string.wikipedia_summary_probe_failed)
+    }
+    val line = if (probeText == null) {
+        stringResource(R.string.wikipedia_summary_line, summary.endpointUrl, enabledText)
+    } else {
+        stringResource(R.string.wikipedia_summary_line_probe, summary.endpointUrl, enabledText, probeText)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClickLabel = stringResource(R.string.wikipedia_settings_open), role = Role.Button, onClick = onOpen)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.tools_wikipedia), style = MaterialTheme.typography.titleMedium)
+            Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Summary row for Brave Search under Settings -> Tools: shows whether an API key is saved and how
+ * many tool-capable models have Brave Search turned on, opening [BraveSearchSettingsScreen] as one
+ * accessible button.
+ */
+@Composable
+private fun BraveSearchRow(summary: SettingsViewModel.BraveSearchSummary, onOpen: () -> Unit) {
+    val keyText = stringResource(
+        if (summary.hasApiKey) R.string.brave_key_status_saved else R.string.brave_key_status_missing,
+    )
+    val enabledText = if (summary.enabledModelCount == 0) {
+        stringResource(R.string.wikipedia_summary_off)
+    } else {
+        pluralStringResource(R.plurals.wikipedia_summary_on, summary.enabledModelCount, summary.enabledModelCount)
+    }
+    val line = stringResource(R.string.wikipedia_summary_line, keyText, enabledText)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClickLabel = stringResource(R.string.brave_settings_open), role = Role.Button, onClick = onOpen)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.tools_brave_search), style = MaterialTheme.typography.titleMedium)
+            Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Summary row for Web fetch under Settings -> Tools: shows the active domain allow-list summary and
+ * how many tool-capable models have Web fetch turned on, opening [WebFetchSettingsScreen] as one
+ * accessible button.
+ */
+@Composable
+private fun WebFetchRow(summary: SettingsViewModel.WebFetchSummary, onOpen: () -> Unit) {
+    val domainsText = when {
+        summary.allowAllDomains -> stringResource(R.string.web_fetch_domains_all)
+        summary.allowedDomainCount == 0 -> stringResource(R.string.web_fetch_domains_none)
+        else -> pluralStringResource(
+            R.plurals.web_fetch_domains_count,
+            summary.allowedDomainCount,
+            summary.allowedDomainCount,
+        )
+    }
+    val enabledText = if (summary.enabledModelCount == 0) {
+        stringResource(R.string.wikipedia_summary_off)
+    } else {
+        pluralStringResource(R.plurals.wikipedia_summary_on, summary.enabledModelCount, summary.enabledModelCount)
+    }
+    val line = stringResource(R.string.wikipedia_summary_line, domainsText, enabledText)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClickLabel = stringResource(R.string.web_fetch_settings_open), role = Role.Button, onClick = onOpen)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.tools_web_fetch), style = MaterialTheme.typography.titleMedium)
+            Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Summary row for Permissions under Settings -> Security: shows how many revocable permissions are
+ * currently granted or awaiting process end at lock, opening [PermissionsScreen] as one accessible
+ * button.
+ */
+@Composable
+private fun PermissionsRow(summary: PermissionsSummary, onOpen: () -> Unit) {
+    val line = when {
+        summary.grantedCount > 0 && summary.removedWhenLockedCount > 0 ->
+            stringResource(R.string.permissions_summary_granted_and_removing, summary.grantedCount, summary.removedWhenLockedCount)
+        summary.grantedCount > 0 ->
+            stringResource(R.string.permissions_summary_granted, summary.grantedCount)
+        summary.removedWhenLockedCount > 0 ->
+            stringResource(R.string.permissions_summary_removing, summary.removedWhenLockedCount)
+        summary.blockedInAppCount > 0 ->
+            stringResource(R.string.permissions_summary_blocked_in_app, summary.blockedInAppCount)
+        else ->
+            stringResource(R.string.permissions_summary_none)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClickLabel = stringResource(R.string.permissions_settings_open), role = Role.Button, onClick = onOpen)
+            .heightIn(min = 56.dp)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.permissions_title), style = MaterialTheme.typography.titleMedium)
             Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)

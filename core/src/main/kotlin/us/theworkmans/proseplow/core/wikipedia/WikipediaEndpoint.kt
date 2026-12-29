@@ -1,6 +1,8 @@
 package us.theworkmans.proseplow.core.wikipedia
 
 import us.theworkmans.proseplow.core.chat.WikiSource
+import us.theworkmans.proseplow.core.web.WebAddressGuard
+import java.net.InetAddress
 import java.net.URI
 import java.net.URISyntaxException
 
@@ -325,26 +327,29 @@ object LocalNetworkHost {
 
     /** True when [host] targets a LAN/private IP or local hostname (excluding device-local loopback). */
     fun isLocalOrPrivateHost(host: String): Boolean {
-        val clean = host.trim().lowercase()
-        if (clean.isEmpty() || clean == "localhost") return false
+        val cleanHost = host.trim().lowercase().let { trimmed ->
+            if (trimmed.endsWith('.') && !trimmed.endsWith("..")) trimmed.dropLast(1) else trimmed
+        }
+        if (cleanHost.isEmpty() || cleanHost == "localhost" || cleanHost.endsWith(".localhost")) return false
 
-        if (clean.startsWith('[') && clean.endsWith(']')) {
-            val ipv6 = clean.substring(1, clean.length - 1)
-            if (ipv6 == "::1" || ipv6 == "0:0:0:0:0:0:0:1") return false
-            // Unique local (fc00::/7) and link-local (fe80::/10).
-            return ipv6.startsWith("fc") ||
-                ipv6.startsWith("fd") ||
-                ipv6.startsWith("fe8") ||
-                ipv6.startsWith("fe9") ||
-                ipv6.startsWith("fea") ||
-                ipv6.startsWith("feb")
+        if (':' in cleanHost) {
+            val ipv6 = cleanHost.removeSurrounding("[", "]")
+            if (ipv6.isEmpty() || !ipv6.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+                return false
+            }
+            val addr = try {
+                InetAddress.getByName("[$ipv6]")
+            } catch (_: Exception) {
+                return false
+            }
+            return isLocalOrPrivateAddress(addr)
         }
 
-        val ipv4 = IPV4_RE.matchEntire(clean)
+        val ipv4 = IPV4_RE.matchEntire(cleanHost)
         if (ipv4 != null) {
             val a = ipv4.groupValues[1].toIntOrNull() ?: return false
             val b = ipv4.groupValues[2].toIntOrNull() ?: return false
-            if (a == 127) return false
+            if (a == 127 || a == 0) return false
             return a == 10 ||
                 (a == 172 && b in 16..31) ||
                 (a == 192 && b == 168) ||
@@ -352,8 +357,45 @@ object LocalNetworkHost {
                 (a == 100 && b in 64..127)
         }
 
-        if ('.' !in clean) return true
-        return LOCAL_SUFFIXES.any { clean.endsWith(it) }
+        if ('.' !in cleanHost) return true
+        return LOCAL_SUFFIXES.any { cleanHost.endsWith(it) }
+    }
+
+    /** True when [address] belongs to a non-loopback local or private network subject to [PERMISSION] on Android 17. */
+    fun isLocalOrPrivateAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress || address.isAnyLocalAddress) return false
+        val raw = address.address ?: return false
+        if (raw.size == 4 && ((raw[0].toInt() and 0xFF) == 127 || (raw[0].toInt() and 0xFF) == 0)) return false
+        if (raw.size == 16 && isEmbeddedIpv4LoopbackOrZero(raw)) return false
+        return WebAddressGuard.isBlockedAddress(address)
+    }
+
+    private fun isEmbeddedIpv4LoopbackOrZero(bytes: ByteArray): Boolean {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val firstIpv4Octet = when {
+            // IPv4-mapped ::ffff:w.x.y.z
+            (0..9).all { bytes[it].toInt() == 0 } &&
+                (bytes[10].toInt() and 0xFF) == 0xFF &&
+                (bytes[11].toInt() and 0xFF) == 0xFF -> bytes[12].toInt() and 0xFF
+            // Deprecated IPv4-compatible ::w.x.y.z
+            (0..11).all { bytes[it].toInt() == 0 } -> bytes[12].toInt() and 0xFF
+            // RFC 2765 IPv4-translated ::ffff:0:w.x.y.z
+            (0..7).all { bytes[it].toInt() == 0 } &&
+                (bytes[8].toInt() and 0xFF) == 0xFF &&
+                (bytes[9].toInt() and 0xFF) == 0xFF &&
+                bytes[10].toInt() == 0 &&
+                bytes[11].toInt() == 0 -> bytes[12].toInt() and 0xFF
+            // NAT64 well-known prefix 64:ff9b::/96
+            b0 == 0x00 && b1 == 0x64 &&
+                (bytes[2].toInt() and 0xFF) == 0xFF &&
+                (bytes[3].toInt() and 0xFF) == 0x9B &&
+                (4..11).all { bytes[it].toInt() == 0 } -> bytes[12].toInt() and 0xFF
+            // 6to4 2002:wwxx:yyzz::/16
+            b0 == 0x20 && b1 == 0x02 -> bytes[2].toInt() and 0xFF
+            else -> return false
+        }
+        return firstIpv4Octet == 127 || firstIpv4Octet == 0
     }
 
     /** True when Android [sdkInt] requires requesting [PERMISSION] before contacting [host]. */

@@ -4,6 +4,8 @@ import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import java.io.IOException
 import java.util.Base64
@@ -56,18 +58,29 @@ data class LockConfig(
     val fingerprintPeriodSeconds: Int = DEFAULT_FINGERPRINT_PERIOD_SECONDS,
     /**
      * When the period of [fingerprintPeriodSeconds] last started: the last successful unlock or
-     * the last lock, whichever was later. Null when none is known, which means the period has run
-     * out; a file written before this field existed does not have it, so after that update the
-     * passphrase is needed once before the fingerprint works again.
+     * the last lock, whichever was later. Null when none is known or when "Lock & require
+     * passphrase" cleared it, which means the period has run out; a file written before this
+     * field existed does not have it, so after that update the passphrase is needed once before
+     * the fingerprint works again.
      */
     val fingerprintPeriodStart: FingerprintPeriodStart? = null,
     /**
-     * A readable copy of how long messages are kept, in days ([MESSAGE_LIFETIME_NEVER] is
-     * Never), for what the app deletes while it is locked. The setting itself is in the
-     * encrypted settings, and every unlock writes this copy from it again. A file written before
-     * this field existed does not have it, which means the default, 7 days.
+     * A readable copy of how long chats are kept after their first message, in hours
+     * ([MESSAGE_LIFETIME_NEVER] is Never), for what the app deletes while it is locked. The
+     * setting itself is in the encrypted settings, and every unlock writes this copy from it
+     * again. A file written before this field existed either holds legacy `messageLifetimeDays`
+     * (migrated on reading by [LockConfigStore.read]) or neither field, which means the default,
+     * 7 days (168 hours).
      */
-    val messageLifetimeDays: Int = DEFAULT_MESSAGE_LIFETIME_DAYS,
+    val messageLifetimeHours: Int = DEFAULT_MESSAGE_LIFETIME_HOURS,
+    /**
+     * A readable copy of how long pinned chats are kept after their first message, in hours
+     * ([PINNED_LIFETIME_UNTIL_UNPINNED] is Until unpinned, the default), for what the app deletes
+     * while it is locked. The setting itself is in the encrypted settings, and every unlock
+     * writes this copy from it again. A file written before this field existed does not have it,
+     * which means [DEFAULT_PINNED_LIFETIME_HOURS] ([PINNED_LIFETIME_UNTIL_UNPINNED]).
+     */
+    val pinnedLifetimeHours: Int = DEFAULT_PINNED_LIFETIME_HOURS,
     /**
      * The latest trusted time ([TrustedTime]), with where the clock since boot and the boot count
      * stood when it was recorded: at every unlock, every lock and every run of the locked
@@ -104,6 +117,13 @@ data class LockConfig(
      * existed means. It is readable by anyone who can read the app's private storage.
      */
     val acceptedTerms: TermsAgreement? = null,
+    /**
+     * Base64-encoded X.509 SPKI public key (NIST P-256 `secp256r1`) for sealing background wakeup
+     * results into `files/pending-inbox/<id>.enc` while the app is locked without the master
+     * [DataKey]. Null on upgraded installs until the first unlock generates `files/inbox-priv.enc`
+     * and records its public counterpart here.
+     */
+    val inboxPublicKey: String? = null,
 ) {
     /**
      * Every field is in range and every wrap well formed, so nothing read from the file can make
@@ -116,11 +136,13 @@ data class LockConfig(
         if (lockTimeoutSeconds !in TIMEOUT_CHOICES_SECONDS) return false
         if (fingerprintPeriodSeconds !in FINGERPRINT_PERIOD_CHOICES_SECONDS) return false
         if (fingerprintPeriodStart != null && !fingerprintPeriodStart.isValid()) return false
-        if (messageLifetimeDays !in MESSAGE_LIFETIME_CHOICES_DAYS) return false
+        if (messageLifetimeHours !in MESSAGE_LIFETIME_CHOICES_HOURS) return false
+        if (pinnedLifetimeHours !in PINNED_LIFETIME_CHOICES_HOURS) return false
         if (trustedTime != null && !trustedTime.isValid()) return false
         if (failedAttempts < 0 || lastFailureWallMillis < 0 || lastFailureElapsedMillis < 0) return false
         if (acceptedTermsVersion < 0 || (acceptedTerms?.version ?: 0) != acceptedTermsVersion) return false
         if (acceptedTerms != null && !acceptedTerms.isValid()) return false
+        if (inboxPublicKey != null && !isValidInboxPublicKey(inboxPublicKey)) return false
         if (!passphrase.isValid(minIterations)) return false
         if (biometric != null && !biometric.isValid()) return false
         // Generations are never reused, so the highest one committed is at least every one in use.
@@ -142,28 +164,79 @@ data class LockConfig(
         const val DEFAULT_FINGERPRINT_PERIOD_SECONDS = 60 * 60
 
         /** There is deliberately no choice without a limit. */
-        val FINGERPRINT_PERIOD_CHOICES_SECONDS = listOf(15 * 60, 60 * 60, 8 * 60 * 60, 24 * 60 * 60)
+        val FINGERPRINT_PERIOD_CHOICES_SECONDS = listOf(
+            15 * 60,
+            60 * 60,
+            8 * 60 * 60,
+            24 * 60 * 60,
+            2 * 24 * 60 * 60,
+            3 * 24 * 60 * 60,
+        )
 
-        /** How long messages are kept when nothing says otherwise, in days. */
-        const val DEFAULT_MESSAGE_LIFETIME_DAYS = 7
+        /** How long chats are kept when nothing says otherwise, in hours (7 days). */
+        const val DEFAULT_MESSAGE_LIFETIME_HOURS = 7 * 24
 
-        /** What [messageLifetimeDays] holds for "Never". */
+        /** What [messageLifetimeHours] holds for "Never". */
         const val MESSAGE_LIFETIME_NEVER = 0
 
         /**
-         * The choices of how long messages are kept, in days, in the order the settings offer
-         * them. They are the chats' own choices (`MessageLifetime` in the core), which this
-         * package does not know; a unit test holds the two to each other.
+         * The choices of how long chats are kept after their first message, in hours, in the
+         * order the settings offer them. They are the chats' own choices (`MessageLifetime` in
+         * the core), which this package does not know; a unit test holds the two to each other.
          */
-        val MESSAGE_LIFETIME_CHOICES_DAYS = listOf(1, 7, 30, 90, MESSAGE_LIFETIME_NEVER)
+        val MESSAGE_LIFETIME_CHOICES_HOURS = listOf(
+            1,
+            12,
+            24,
+            3 * 24,
+            7 * 24,
+            30 * 24,
+            90 * 24,
+            MESSAGE_LIFETIME_NEVER,
+        )
 
         /**
-         * True when changing how long messages are kept from [fromDays] to [toDays] deletes
-         * messages now that [fromDays] would have kept: [toDays] is a limit, and [fromDays] is
-         * Never or a longer one. Such a change asks for confirmation.
+         * Mapping from legacy `messageLifetimeDays` values (written before sub-day intervals
+         * existed) to [messageLifetimeHours].
          */
-        fun messageLifetimeDeletesNow(toDays: Int, fromDays: Int): Boolean =
-            toDays != MESSAGE_LIFETIME_NEVER && (fromDays == MESSAGE_LIFETIME_NEVER || toDays < fromDays)
+        val LEGACY_MESSAGE_LIFETIME_DAYS_TO_HOURS = mapOf(
+            1 to 24,
+            7 to 7 * 24,
+            30 to 30 * 24,
+            90 to 90 * 24,
+            MESSAGE_LIFETIME_NEVER to MESSAGE_LIFETIME_NEVER,
+        )
+
+        /**
+         * True when changing how long chats are kept from [fromHours] to [toHours] deletes chats
+         * now that [fromHours] would have kept: [toHours] is a limit, and [fromHours] is Never or
+         * a longer one. Such a change asks for confirmation.
+         */
+        fun messageLifetimeDeletesNow(toHours: Int, fromHours: Int): Boolean =
+            toHours != MESSAGE_LIFETIME_NEVER && (fromHours == MESSAGE_LIFETIME_NEVER || toHours < fromHours)
+
+        /** What [pinnedLifetimeHours] holds for "Until unpinned". */
+        const val PINNED_LIFETIME_UNTIL_UNPINNED = 0
+
+        /** How long pinned chats are kept when nothing says otherwise: until unpinned. */
+        const val DEFAULT_PINNED_LIFETIME_HOURS = PINNED_LIFETIME_UNTIL_UNPINNED
+
+        /**
+         * The choices of how long pinned chats are kept after their first message, in hours, in
+         * the order the settings offer them (`PinnedChatLifetime` in the core); a unit test holds
+         * the two to each other.
+         */
+        val PINNED_LIFETIME_CHOICES_HOURS = listOf(
+            90 * 24,
+            PINNED_LIFETIME_UNTIL_UNPINNED,
+        )
+
+        /**
+         * True when changing how long pinned chats are kept from [fromHours] to [toHours] deletes
+         * pinned chats now that [fromHours] would have kept.
+         */
+        fun pinnedLifetimeDeletesNow(toHours: Int, fromHours: Int): Boolean =
+            toHours != PINNED_LIFETIME_UNTIL_UNPINNED && (fromHours == PINNED_LIFETIME_UNTIL_UNPINNED || toHours < fromHours)
 
         /** `iv (12) || ciphertext (32) || tag (16)` of the data key from a Keystore AES-GCM key. */
         const val KEY_WRAP_SIZE = 12 + DataKey.SIZE + 16
@@ -176,6 +249,13 @@ data class LockConfig(
             text.unbase64().size
         } catch (_: IllegalArgumentException) {
             -1
+        }
+
+        /** True when [base64] decodes to a valid NIST P-256 (`secp256r1`) X.509 SPKI public key. */
+        internal fun isValidInboxPublicKey(base64: String): Boolean = try {
+            InboxCrypto.isValidPublicKey(base64.unbase64())
+        } catch (_: IllegalArgumentException) {
+            false
         }
     }
 }
@@ -268,7 +348,22 @@ class LockConfigStore(
     fun read(): LockConfig? {
         if (!file.exists()) return null
         return try {
-            json.decodeFromString(LockConfig.serializer(), file.readText())
+            val root = json.parseToJsonElement(file.readText()) as? JsonObject
+                ?: throw LockConfigUnreadableException("The lock configuration cannot be read")
+            val config = json.decodeFromJsonElement(LockConfig.serializer(), root)
+            if ("messageLifetimeHours" !in root && "messageLifetimeDays" in root) {
+                val legacyDays = (root["messageLifetimeDays"] as? JsonPrimitive)
+                    ?.takeUnless { it.isString }
+                    ?.content
+                    ?.toIntOrNull()
+                val migratedHours = legacyDays?.let(LockConfig.LEGACY_MESSAGE_LIFETIME_DAYS_TO_HOURS::get)
+                    ?: throw LockConfigUnreadableException("The lock configuration cannot be read")
+                config.copy(messageLifetimeHours = migratedHours)
+            } else {
+                config
+            }
+        } catch (e: LockConfigUnreadableException) {
+            throw e
         } catch (e: SerializationException) {
             throw LockConfigUnreadableException("The lock configuration cannot be read", e)
         } catch (e: IllegalArgumentException) {
@@ -323,8 +418,8 @@ interface Clock {
  * The time limit of fingerprint unlock. The fingerprint opens the app only while the phone has
  * not been restarted since the period last started, and less than the chosen period has passed
  * since then on the clock that counts since boot. The period starts again at every successful
- * unlock and at every lock; when it has run out, only the passphrase opens the app, and that
- * unlock starts a new period.
+ * unlock and at every lock except "Lock & require passphrase", which clears the start at once;
+ * when it has run out, only the passphrase opens the app, and that unlock starts a new period.
  *
  * Unlike [Backoff], a restart is never measured against the new clock: whatever the time since
  * boot says after a restart, the period has run out, because what matters is that the phone was

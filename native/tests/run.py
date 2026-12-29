@@ -104,6 +104,15 @@ class Runner:
             models.verify_files(directory, entry["files"])
         return directory
 
+    def extra_sources(self, entry: dict) -> dict[str, Path]:
+        """Resolves and verifies every extra_sources directory of entry; skips when any is absent."""
+        found, missing = models.extra_source_dirs(entry, self.src)
+        if missing:
+            skip(self.where(missing[0]))
+        for role, spec in sorted(entry.get("extra_sources", {}).items()):
+            models.verify_files(found[role], spec["files"])
+        return found
+
     def reference_code(self, entry: dict) -> Path:
         """The checkpoint directory as a source of reference code: verified before it is executed."""
         directory = self.source(entry)
@@ -159,6 +168,7 @@ class Runner:
 
     def convert_determinism(self, entry: dict) -> int:
         model_dir = self.source(entry)
+        extra_dirs = self.extra_sources(entry)
         scratch = self.work / "determinism" / entry["id"]
         shutil.rmtree(scratch, ignore_errors=True)
         problems = []
@@ -167,7 +177,7 @@ class Runner:
             hashes = []
             for attempt in ("a", "b"):
                 path = scratch / f"{attempt}-{ftype}.gguf"
-                models.run_converter(entry, model_dir, path, self.llama_src, ftype)
+                models.run_converter(entry, model_dir, path, self.llama_src, ftype, extra_dirs=extra_dirs)
                 hashes.append(models.sha256_file(path))
                 size = path.stat().st_size
                 path.unlink()
@@ -497,6 +507,27 @@ class Runner:
             code = result or code
         return code
 
+    def speech_reference(self, entry: dict, precision: str) -> int:
+        model_dir = self.source(entry)
+        self.extra_sources(entry)
+        gguf_path = self.gguf(entry, precision)
+        conv = entry["converter"]
+        kind = "silero-vad" if conv == "silero_vad" else ("kokoro" if conv == "kokoro" else "whisper")
+        ref_file = self.work / "refdata" / f"{entry['id']}-ref.bin"
+        key_parts = [self.generator_key(), *(f"{k}:{v}" for k, v in sorted(entry["files"].items()))]
+        self.cached(
+            ref_file,
+            key_parts,
+            lambda: self.python(REFGEN / "gen_speech_reference.py", "--kind", kind, "--model-dir", model_dir, "--out", ref_file),
+        )
+        scratch = self.work / "speech" / f"{entry['id']}-{precision}"
+        scratch.mkdir(parents=True, exist_ok=True)
+        if conv == "silero_vad":
+            return self.binary("test_silero_vad", "--gguf", gguf_path, "--ref", ref_file, "--work-dir", scratch, "--precision", precision)
+        threads = os.environ.get("PROSEPLOW_THREADS", "4")
+        binary = "test_kokoro_tts" if conv == "kokoro" else "test_whisper"
+        return self.binary(binary, "--gguf", gguf_path, "--ref", ref_file, "--work-dir", scratch, "--precision", precision, "--threads", threads)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -525,6 +556,8 @@ def main() -> int:
             "chat-f16": lambda entry: runner.chat(entry, "f16"),
             "no-ngram-lookup": runner.no_ngram_lookup,
             "qwen-load-generate": runner.qwen_load_generate,
+            "speech-ref-f32": lambda entry: runner.speech_reference(entry, "f32"),
+            "speech-ref-f16": lambda entry: runner.speech_reference(entry, "f16"),
         }
         if args.test not in tests or args.model is None:
             parser.error("unknown test, or no model id")

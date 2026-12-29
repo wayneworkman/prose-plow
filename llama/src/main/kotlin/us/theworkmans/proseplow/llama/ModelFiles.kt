@@ -6,6 +6,8 @@ import android.os.ParcelFileDescriptor
 import us.theworkmans.proseplow.core.engine.NativeLlamaException
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechModels
 import java.io.File
 import java.io.IOException
 
@@ -40,8 +42,55 @@ internal object ModelFiles {
     /** The directory of the model assets. The build file of this module writes the same name. */
     const val ASSET_DIRECTORY: String = "models"
 
+    /** Manifest ids of the three bundled speech models (`"purpose": "bundled-speech"`). */
+    const val WHISPER_MODEL_ID: String = "whisper-base.en"
+    const val SILERO_VAD_MODEL_ID: String = "silero-vad"
+    const val KOKORO_MODEL_ID: String = "kokoro-82m"
+
+    /** All bundled speech model ids, tied to `models/manifest.json` by `BundledModelNamesTest`. */
+    fun speechModelIds(): List<String> = listOf(WHISPER_MODEL_ID, SILERO_VAD_MODEL_ID, KOKORO_MODEL_ID)
+
+    /** The asset path of a bundled speech model [id], relative to the assets directory. */
+    fun speechAssetPath(id: String): String = "$ASSET_DIRECTORY/$id.gguf.so"
+
     /** The asset of [model], relative to the assets directory. */
     fun assetPath(model: ModelSpec): String = "$ASSET_DIRECTORY/${model.ggufFileName}.so"
+
+    /**
+     * Where the speech model [id] (`whisper-base.en` or `silero-vad`) is in this APK, or null
+     * when this build omitted it (`-Pproseplow.models=none`).
+     */
+    fun locateSpeech(context: Context, id: String): ModelLocation? {
+        val bundled = try {
+            context.assets.list(ASSET_DIRECTORY)
+        } catch (_: IOException) {
+            null
+        }
+        return if (bundled != null && "$id.gguf.so" in bundled) ModelLocation.Asset(speechAssetPath(id)) else null
+    }
+
+    /** True when both bundled voice-input models (Whisper `base.en` and Silero VAD) are present in the APK. */
+    fun isSpeechPresent(context: Context): Boolean {
+        val bundled = try {
+            context.assets.list(ASSET_DIRECTORY)
+        } catch (_: IOException) {
+            null
+        } ?: return false
+        return "$WHISPER_MODEL_ID.gguf.so" in bundled && "$SILERO_VAD_MODEL_ID.gguf.so" in bundled
+    }
+
+    /** True when the bundled Kokoro-82M English TTS model (`kokoro-82m.gguf.so`) is present in the APK. */
+    fun isTtsPresent(context: Context): Boolean = locateSpeech(context, KOKORO_MODEL_ID) != null
+
+    /** The bundled speech models whose GGUF assets are actually carried by this APK, in [SpeechModels.all] order. */
+    fun presentSpeechModels(context: Context): List<SpeechModelSpec> {
+        val bundled = try {
+            context.assets.list(ASSET_DIRECTORY)
+        } catch (_: IOException) {
+            null
+        } ?: return emptyList()
+        return SpeechModels.all.filter { "${it.id}.gguf.so" in bundled }
+    }
 
     /**
      * Where [model] is, or null when this build does not have it: the asset of the APK and

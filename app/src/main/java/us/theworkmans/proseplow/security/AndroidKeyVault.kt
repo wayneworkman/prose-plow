@@ -4,6 +4,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.UnrecoverableKeyException
@@ -96,6 +97,57 @@ class AndroidKeyVault(private val namespace: String = "") : KeyVault {
         return cipher
     }
 
+    override fun createJobKey(jobId: String) {
+        val targetAlias = jobAlias(jobId)
+        deleteAlias(targetAlias)
+        val spec = KeyGenParameterSpec.Builder(targetAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(false)
+            .build()
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+        generator.init(spec)
+        generator.generateKey()
+    }
+
+    override fun sealWithJobKey(jobId: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(AES_GCM)
+        initOrReport(cipher, Cipher.ENCRYPT_MODE, secretKey(jobAlias(jobId)), null)
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
+        val iv = cipher.iv
+        if (iv == null || iv.size != GCM_IV_BYTES) {
+            throw KeyUnavailableException("Unexpected GCM IV length from Keystore")
+        }
+        return iv + cipher.doFinal(plaintext)
+    }
+
+    override fun openWithJobKey(jobId: String, aad: ByteArray, wrapped: ByteArray): ByteArray {
+        if (wrapped.size < GCM_IV_BYTES + TAG_BITS / 8) {
+            throw UndecryptableException("Truncated job key ciphertext")
+        }
+        val iv = wrapped.copyOfRange(0, GCM_IV_BYTES)
+        val cipher = Cipher.getInstance(AES_GCM)
+        initOrReport(cipher, Cipher.DECRYPT_MODE, secretKey(jobAlias(jobId)), GCMParameterSpec(TAG_BITS, iv))
+        return try {
+            if (aad.isNotEmpty()) cipher.updateAAD(aad)
+            cipher.doFinal(wrapped, GCM_IV_BYTES, wrapped.size - GCM_IV_BYTES)
+        } catch (e: GeneralSecurityException) {
+            throw UndecryptableException("Per-job bundle decryption failed", e)
+        }
+    }
+
+    override fun hasJobKey(jobId: String): Boolean =
+        KeyId.isValidJobId(jobId) && keyStore.containsAlias(jobAlias(jobId))
+
+    override fun deleteJobKey(jobId: String) {
+        if (!KeyId.isValidJobId(jobId)) return
+        deleteAlias(jobAlias(jobId))
+    }
+
+    override fun jobKeyIds(): Set<String> =
+        ownAliases().mapNotNullTo(HashSet()) { KeyId.parseJobId(it.removePrefix(namespace)) }
+
     override fun keys(): Set<KeyId> = ownAliases().mapNotNullTo(HashSet()) { KeyId.parse(it.removePrefix(namespace)) }
 
     override fun contains(key: KeyId): Boolean = keyStore.containsAlias(alias(key))
@@ -115,6 +167,8 @@ class AndroidKeyVault(private val namespace: String = "") : KeyVault {
     }
 
     private fun alias(key: KeyId) = namespace + key.alias
+
+    private fun jobAlias(jobId: String) = namespace + KeyId.jobAlias(jobId)
 
     /** Every alias of this vault, in a known form or not. */
     private fun ownAliases(): List<String> = keyStore.aliases().toList().filter { it.startsWith(namespace + KeyId.ALIAS_PREFIX) }
@@ -143,5 +197,6 @@ class AndroidKeyVault(private val namespace: String = "") : KeyVault {
         const val PROVIDER = "AndroidKeyStore"
         const val AES_GCM = "AES/GCM/NoPadding"
         const val TAG_BITS = 128
+        const val GCM_IV_BYTES = 12
     }
 }

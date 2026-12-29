@@ -4,6 +4,7 @@ import us.theworkmans.proseplow.core.engine.EvaluationObserver
 import us.theworkmans.proseplow.core.engine.LoadProgress
 import us.theworkmans.proseplow.core.engine.MemorySink
 import us.theworkmans.proseplow.core.engine.MemorySource
+import us.theworkmans.proseplow.core.speech.SpeechCancelCheck
 import java.nio.ByteBuffer
 
 /**
@@ -192,4 +193,61 @@ internal object LlamaJni {
      */
     @JvmStatic
     external fun pbkdf2HmacSha256(password: ByteArray, salt: ByteArray, iterations: Int, lengthBytes: Int): ByteArray
+
+    /**
+     * `pp_argon2id`: derives [lengthBytes] bytes from [password] and [salt] with Argon2id v1.3
+     * (RFC 9106) over [memoryKiB] KiB, [iterations] passes and [parallelism] lanes in native
+     * code, wiping all working memory blocks before returning.
+     */
+    @JvmStatic
+    external fun argon2id(
+        password: ByteArray,
+        salt: ByteArray,
+        memoryKiB: Int,
+        iterations: Int,
+        parallelism: Int,
+        lengthBytes: Int,
+    ): ByteArray
+
+    @JvmStatic
+    external fun vadOpenFd(fd: Int, offset: Long, length: Long): Long
+
+    @JvmStatic
+    external fun vadReset(handle: Long)
+
+    @JvmStatic
+    external fun vadProcess(handle: Long, pcm512: FloatArray): Float
+
+    @JvmStatic
+    external fun vadClose(handle: Long)
+
+    @JvmStatic
+    external fun whisperOpenFd(fd: Int, offset: Long, length: Long): Long
+
+    @JvmStatic
+    external fun whisperTranscribe(
+        handle: Long,
+        pcm: FloatArray,
+        sampleCount: Int,
+        threads: Int,
+        cancelCheck: SpeechCancelCheck?,
+    ): ByteArray
+
+    @JvmStatic
+    external fun whisperClose(handle: Long)
+
+    @JvmStatic
+    external fun ttsOpenFd(fd: Int, offset: Long, length: Long): Long
+
+    @JvmStatic
+    external fun ttsSynthesize(
+        handle: Long,
+        utf8: ByteArray,
+        speed: Float,
+        threads: Int,
+        cancelCheck: SpeechCancelCheck?,
+    ): ShortArray
+
+    @JvmStatic
+    external fun ttsClose(handle: Long)
 }

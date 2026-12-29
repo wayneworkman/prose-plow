@@ -2,11 +2,15 @@ package us.theworkmans.proseplow.llama
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import us.theworkmans.proseplow.core.engine.GenerationGate
 import us.theworkmans.proseplow.core.engine.LoadProgress
 import us.theworkmans.proseplow.core.engine.NativeLlama
 import us.theworkmans.proseplow.core.engine.NativeLlamaException
 import us.theworkmans.proseplow.core.engine.NativeLlamaFactory
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechEngineFactory
+import us.theworkmans.proseplow.core.speech.SpeechModelSpec
+import us.theworkmans.proseplow.core.speech.TtsEngineFactory
 import java.io.File
 import java.io.IOException
 import java.util.zip.ZipFile
@@ -68,6 +72,41 @@ object NativeEngine {
         if (!NativeRuntime.tryLoadLibrary()) return fallback(password, salt, iterations, lengthBytes)
         return LlamaJni.pbkdf2HmacSha256(password, salt, iterations, lengthBytes)
     }
+
+    /**
+     * Derives [lengthBytes] bytes from [password] and [salt] with Argon2id v1.3 (RFC 9106) in
+     * native code, wiping its working memory blocks before returning, or delegates to [fallback]
+     * when the JNI library is not present (such as in a JVM unit test).
+     */
+    fun argon2id(
+        password: ByteArray,
+        salt: ByteArray,
+        memoryKiB: Int,
+        iterations: Int,
+        parallelism: Int,
+        lengthBytes: Int,
+        fallback: (ByteArray, ByteArray, Int, Int, Int, Int) -> ByteArray,
+    ): ByteArray {
+        if (!NativeRuntime.tryLoadLibrary()) return fallback(password, salt, memoryKiB, iterations, parallelism, lengthBytes)
+        return LlamaJni.argon2id(password, salt, memoryKiB, iterations, parallelism, lengthBytes)
+    }
+
+    /** True when both bundled voice-input GGUF assets (`whisper-base.en` and `silero-vad`) are carried by this APK. */
+    fun isSpeechAvailable(context: Context): Boolean = ModelFiles.isSpeechPresent(context.applicationContext)
+
+    /** True when the bundled Kokoro-82M English TTS GGUF asset (`kokoro-82m`) is carried by this APK. */
+    fun isTtsAvailable(context: Context): Boolean = ModelFiles.isTtsPresent(context.applicationContext)
+
+    /** The bundled speech models whose GGUF assets are present in this APK, in catalogue order. */
+    fun availableSpeechModels(context: Context): List<SpeechModelSpec> = ModelFiles.presentSpeechModels(context.applicationContext)
+
+    /** Factory opening the native `ggml` Silero VAD and Whisper `base.en` handles straight out of the APK. */
+    fun speechFactory(context: Context, gate: GenerationGate): SpeechEngineFactory =
+        NativeSpeechFactory(context.applicationContext, gate)
+
+    /** Factory opening the native `ggml` Kokoro-82M English TTS handle straight out of the APK. */
+    fun ttsFactory(context: Context, gate: GenerationGate): TtsEngineFactory =
+        NativeTtsFactory(context.applicationContext, gate)
 }
 
 /**

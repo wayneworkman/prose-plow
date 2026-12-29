@@ -8,11 +8,16 @@ import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import us.theworkmans.proseplow.core.brave.BraveFreshness
+import us.theworkmans.proseplow.core.brave.BraveSafeSearch
+import us.theworkmans.proseplow.core.brave.BraveSearchPreferences
 import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.model.ReplyLength
+import us.theworkmans.proseplow.core.web.WebDomain
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEmail
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
+import us.theworkmans.proseplow.core.wikipedia.WikipediaProbeStatus
 import us.theworkmans.proseplow.data.AppSettings
 import us.theworkmans.proseplow.data.SettingsStore
 import java.text.DecimalFormatSymbols
@@ -291,6 +296,10 @@ class SettingsViewModel(
         settings.update { it.withContextTokens(modelId, tokens) }
     }
 
+    /** The models offered by this build that support tool calling, in catalogue order. */
+    val toolCapableModels: List<ModelSpec>
+        get() = models.filter { it.supportsTools }
+
     /** True when the Markdown-files tool switch of [model] is on under [stored]. */
     fun markdownFilesEnabled(model: ModelSpec, stored: AppSettings): Boolean =
         model.supportsTools && stored.tools(model.id).markdownFiles
@@ -298,6 +307,26 @@ class SettingsViewModel(
     /** True when the Wikipedia tool switch of [model] is on under [stored]. */
     fun wikipediaEnabled(model: ModelSpec, stored: AppSettings): Boolean =
         model.supportsTools && stored.tools(model.id).wikipedia
+
+    /** True when the Calculator tool switch of [model] is on under [stored]. */
+    fun calculatorEnabled(model: ModelSpec, stored: AppSettings): Boolean =
+        model.supportsTools && stored.tools(model.id).calculator
+
+    /** True when the Brave Search tool switch of [model] is on under [stored]. */
+    fun braveSearchEnabled(model: ModelSpec, stored: AppSettings): Boolean =
+        model.supportsTools && stored.tools(model.id).braveSearch
+
+    /** True when the Web fetch tool switch of [model] is on under [stored]. */
+    fun webFetchEnabled(model: ModelSpec, stored: AppSettings): Boolean =
+        model.supportsTools && stored.tools(model.id).webFetch
+
+    /** True when the Timers tool switch of [model] is on under [stored]. */
+    fun timersEnabled(model: ModelSpec, stored: AppSettings): Boolean =
+        model.supportsTools && stored.tools(model.id).timers
+
+    /** True when the Recurring schedules tool switch of [model] is on under [stored]. */
+    fun schedulesEnabled(model: ModelSpec, stored: AppSettings): Boolean =
+        model.supportsTools && stored.tools(model.id).schedules
 
     /** Turns the Markdown-files tool group on or off for [modelId]; ignored when the model does not support tools. */
     fun onMarkdownFilesChange(modelId: String, enabled: Boolean) {
@@ -309,6 +338,81 @@ class SettingsViewModel(
     fun onWikipediaChange(modelId: String, enabled: Boolean) {
         if (models.none { it.id == modelId && it.supportsTools }) return
         settings.update(urgent = true) { it.withWikipediaTool(modelId, enabled) }
+    }
+
+    /** Turns the Calculator tool on or off for [modelId]; ignored when the model does not support tools. */
+    fun onCalculatorChange(modelId: String, enabled: Boolean) {
+        if (models.none { it.id == modelId && it.supportsTools }) return
+        settings.update(urgent = true) { it.withCalculatorTool(modelId, enabled) }
+    }
+
+    /** Turns the Brave Search tool on or off for [modelId]; ignored when the model does not support tools. */
+    fun onBraveSearchChange(modelId: String, enabled: Boolean) {
+        if (models.none { it.id == modelId && it.supportsTools }) return
+        settings.update(urgent = true) { it.withBraveSearchTool(modelId, enabled) }
+    }
+
+    /** Sets the default Brave Search result count (`3`, `5` or `10`). */
+    fun onBraveResultCountChange(count: Int) {
+        if (count !in BraveSearchPreferences.COUNT_CHOICES) return
+        settings.update(urgent = true) { it.withBraveResultCount(count) }
+    }
+
+    /** Sets the Brave Search SafeSearch filtering level (`off`, `moderate` or `strict`). */
+    fun onBraveSafeSearchChange(safeSearch: BraveSafeSearch) {
+        settings.update(urgent = true) { it.withBraveSafeSearch(safeSearch) }
+    }
+
+    /** Sets the default Brave Search freshness time filter (`any`, `pd`, `pw`, `pm` or `py`). */
+    fun onBraveFreshnessChange(freshness: BraveFreshness) {
+        settings.update(urgent = true) { it.withBraveFreshness(freshness) }
+    }
+
+    /** Turns the Web fetch tool group on or off for [modelId]; ignored when the model does not support tools. */
+    fun onWebFetchChange(modelId: String, enabled: Boolean) {
+        if (models.none { it.id == modelId && it.supportsTools }) return
+        settings.update(urgent = true) { it.withWebFetchTool(modelId, enabled) }
+    }
+
+    /** Turns the Timers tool group on or off for [modelId]; ignored when the model does not support tools. */
+    fun onTimersChange(modelId: String, enabled: Boolean) {
+        if (models.none { it.id == modelId && it.supportsTools }) return
+        settings.update(urgent = true) { it.withTimersTool(modelId, enabled) }
+    }
+
+    /** Turns the Recurring schedules tool group on or off for [modelId]; ignored when the model does not support tools. */
+    fun onSchedulesChange(modelId: String, enabled: Boolean) {
+        if (models.none { it.id == modelId && it.supportsTools }) return
+        settings.update(urgent = true) { it.withSchedulesTool(modelId, enabled) }
+    }
+
+    /** Turns private and local network address blocking on or off for Web fetch. */
+    fun onWebFetchBlockPrivateChange(block: Boolean) {
+        settings.update(urgent = true) { it.withWebFetchBlockPrivateAddresses(block) }
+    }
+
+    /** Turns unprompted "Allow all domains" mode on or off for Web fetch. */
+    fun onWebFetchAllowAllDomainsChange(allowAll: Boolean) {
+        settings.update(urgent = true) { it.withWebFetchAllowAllDomains(allowAll) }
+    }
+
+    /**
+     * Validates and adds [rawDomain] to `Allowed domains` in `settings.enc`.
+     *
+     * @return true when [rawDomain] is a valid domain (newly added or already present) so the input
+     *   field can clear; false when [rawDomain] is blank or invalid, or the allow-list is full.
+     */
+    fun addWebFetchAllowedDomain(rawDomain: String): Boolean {
+        val normalized = WebDomain.normalize(rawDomain) ?: return false
+        val existing = settings.settings.value.webFetch.allowedDomains
+        if (normalized !in existing && existing.size >= WebDomain.MAX_ALLOWED_DOMAINS) return false
+        settings.update(urgent = true) { it.withAddedWebFetchDomain(normalized) }
+        return true
+    }
+
+    /** Removes [domain] from `Allowed domains` in `settings.enc`. */
+    fun removeWebFetchAllowedDomain(domain: String) {
+        settings.update(urgent = true) { it.withRemovedWebFetchDomain(domain) }
     }
 
     /** Mode of the optional contact-email dialog for Wikipedia request headers. */
@@ -419,6 +523,91 @@ class SettingsViewModel(
             else -> SystemPromptState.SET
         },
     )
+
+    /** Concise connection-check state shown in the Wikipedia summary row under Settings -> Tools. */
+    enum class WikipediaProbeSummary { NONE, CHECKING, CONNECTED, FAILED }
+
+    /**
+     * What the Wikipedia row under Settings -> Tools says: the active MediaWiki endpoint URL,
+     * how many offered tool-capable models have Wikipedia turned on, and the live connection-check
+     * summary when a custom endpoint is active.
+     */
+    data class WikipediaSummary(
+        val endpointUrl: String,
+        val enabledModelCount: Int,
+        val probe: WikipediaProbeSummary,
+    )
+
+    /** The summary of the Wikipedia tool configuration under [stored] and [probeStatus]. */
+    fun wikipediaSummary(
+        stored: AppSettings,
+        probeStatus: WikipediaProbeStatus = WikipediaProbeStatus.Idle,
+    ): WikipediaSummary {
+        val activeEndpoint = stored.wikipediaEndpoint
+        val probe = if (activeEndpoint.isDefault || probeStatus.probedEndpoint() != activeEndpoint) {
+            WikipediaProbeSummary.NONE
+        } else {
+            when (probeStatus) {
+                WikipediaProbeStatus.Idle -> WikipediaProbeSummary.NONE
+                is WikipediaProbeStatus.CheckingSearch,
+                is WikipediaProbeStatus.CheckingArticle,
+                -> WikipediaProbeSummary.CHECKING
+                is WikipediaProbeStatus.Passed -> WikipediaProbeSummary.CONNECTED
+                is WikipediaProbeStatus.SearchFailed,
+                is WikipediaProbeStatus.ArticleFailed,
+                -> WikipediaProbeSummary.FAILED
+            }
+        }
+        return WikipediaSummary(
+            endpointUrl = activeEndpoint.baseUrl,
+            enabledModelCount = toolCapableModels.count { stored.tools(it.id).wikipedia },
+            probe = probe,
+        )
+    }
+
+    private fun WikipediaProbeStatus.probedEndpoint(): WikipediaEndpoint? = when (this) {
+        WikipediaProbeStatus.Idle -> null
+        is WikipediaProbeStatus.CheckingSearch -> endpoint
+        is WikipediaProbeStatus.SearchFailed -> endpoint
+        is WikipediaProbeStatus.CheckingArticle -> endpoint
+        is WikipediaProbeStatus.ArticleFailed -> endpoint
+        is WikipediaProbeStatus.Passed -> endpoint
+    }
+
+    /**
+     * What the Brave Search row under Settings -> Tools says: whether an API key is saved in
+     * `brave-key.enc` and how many offered tool-capable models have Brave Search turned on.
+     */
+    data class BraveSearchSummary(
+        val hasApiKey: Boolean,
+        val enabledModelCount: Int,
+    )
+
+    /** The summary of the Brave Search configuration under [stored] and [hasApiKey]. */
+    fun braveSearchSummary(stored: AppSettings, hasApiKey: Boolean): BraveSearchSummary =
+        BraveSearchSummary(
+            hasApiKey = hasApiKey,
+            enabledModelCount = toolCapableModels.count { stored.tools(it.id).braveSearch },
+        )
+
+    /**
+     * What the Web fetch row under Settings -> Tools says: whether all domains are allowed, how
+     * many domains are in `Allowed domains`, and how many offered tool-capable models have Web
+     * fetch turned on.
+     */
+    data class WebFetchSummary(
+        val allowAllDomains: Boolean,
+        val allowedDomainCount: Int,
+        val enabledModelCount: Int,
+    )
+
+    /** The summary of the Web fetch tool configuration under [stored]. */
+    fun webFetchSummary(stored: AppSettings): WebFetchSummary =
+        WebFetchSummary(
+            allowAllDomains = stored.webFetch.allowAllDomains,
+            allowedDomainCount = stored.webFetch.allowedDomains.size,
+            enabledModelCount = toolCapableModels.count { stored.tools(it.id).webFetch },
+        )
 
     fun loadIssueShown() = settings.loadIssueShown()
 

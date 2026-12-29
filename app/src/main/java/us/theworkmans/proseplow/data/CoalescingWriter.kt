@@ -1,5 +1,6 @@
 package us.theworkmans.proseplow.data
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -41,6 +42,7 @@ class CoalescingWriter(
     // Everything down to the timer is guarded by lock.
     private val queued = LinkedHashMap<String, () -> Unit>()
     private val lazy = LinkedHashMap<String, () -> Unit>()
+    private val idleWaiters = ArrayList<CompletableDeferred<Unit>>()
     private var closed = false
     private var writing = false
 
@@ -50,9 +52,13 @@ class CoalescingWriter(
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
     private val worker: Job = scope.launch {
-        while (wake.receiveCatching().isSuccess) drain()
-        // Whatever was queued between the last signal and the close.
-        drain()
+        try {
+            while (wake.receiveCatching().isSuccess) drain()
+            // Whatever was queued between the last signal and the close.
+            drain()
+        } finally {
+            completeAllIdleWaiters()
+        }
     }
 
     /**
@@ -98,6 +104,21 @@ class CoalescingWriter(
     val isIdle: Boolean get() = synchronized(lock) { queued.isEmpty() && lazy.isEmpty() && !writing }
 
     /**
+     * Promotes every lazy write and suspends until all currently queued and in-flight writes have
+     * finished without closing the writer.
+     */
+    suspend fun awaitIdle() {
+        val waiter = CompletableDeferred<Unit>()
+        synchronized(lock) {
+            promoteLazy()
+            if (queued.isEmpty() && !writing) return
+            idleWaiters += waiter
+        }
+        wake.trySend(Unit)
+        waiter.await()
+    }
+
+    /**
      * Accepts nothing more, and returns when every write asked for so far has run. Cancelling
      * the caller (a timeout) stops the waiting, not the writes. Cancelling the writer's scope
      * abandons the writes that have not started; the one that is running cannot be interrupted
@@ -125,7 +146,10 @@ class CoalescingWriter(
         while (true) {
             // Nothing is started once the scope is cancelled: the write that was running when
             // that happened was the last one, and what is still queued is abandoned.
-            if (!scope.isActive) return
+            if (!scope.isActive) {
+                completeAllIdleWaiters()
+                return
+            }
             val next = synchronized(lock) {
                 val first = queued.entries.firstOrNull()?.toPair()
                 if (first != null) {
@@ -133,7 +157,10 @@ class CoalescingWriter(
                     writing = true
                 }
                 first
-            } ?: return
+            } ?: run {
+                completeIdleWaitersIfIdle()
+                return
+            }
             try {
                 next.second()
             } catch (e: Exception) {
@@ -142,5 +169,23 @@ class CoalescingWriter(
                 synchronized(lock) { writing = false }
             }
         }
+    }
+
+    private fun completeIdleWaitersIfIdle() {
+        val waiters = synchronized(lock) {
+            if (queued.isEmpty() && lazy.isEmpty() && !writing && idleWaiters.isNotEmpty()) {
+                idleWaiters.toList().also { idleWaiters.clear() }
+            } else {
+                emptyList()
+            }
+        }
+        for (waiter in waiters) waiter.complete(Unit)
+    }
+
+    private fun completeAllIdleWaiters() {
+        val waiters = synchronized(lock) {
+            if (idleWaiters.isEmpty()) emptyList() else idleWaiters.toList().also { idleWaiters.clear() }
+        }
+        for (waiter in waiters) waiter.complete(Unit)
     }
 }

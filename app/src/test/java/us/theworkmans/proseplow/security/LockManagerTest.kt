@@ -684,9 +684,9 @@ class LockManagerTest {
         assertEquals(before, configFile.readText())
     }
 
-    /** Catches a choice that is not stored, a value outside the four accepted, and a choice that does not apply. */
+    /** Catches a choice that is not stored, a value outside the six accepted, and a choice that does not apply. */
     @Test
-    fun theFingerprintPeriodIsOneOfFourChoicesAndPersisted() {
+    fun theFingerprintPeriodIsOneOfSixChoicesAndPersisted() {
         enrolled()
         val m = manager()
         m.start()
@@ -697,10 +697,20 @@ class LockManagerTest {
             restarted.start()
             assertEquals(seconds, restarted.config!!.fingerprintPeriodSeconds)
         }
-        for (bad in listOf(0, -1, 60, 42, Int.MAX_VALUE)) {
+        for (bad in listOf(0, -1, 60, 42, 172_799, 200_000, 259_201, 4 * 86_400, Int.MAX_VALUE)) {
             assertThrows("$bad", IllegalArgumentException::class.java) { m.setFingerprintPeriod(bad) }
         }
-        assertEquals(86_400, LockConfigStore(configFile).read()!!.fingerprintPeriodSeconds)
+        assertEquals(259_200, LockConfigStore(configFile).read()!!.fingerprintPeriodSeconds)
+
+        // Two-day (48 h) and three-day (72 h) windows work up to their last millisecond and end on reboot.
+        for (seconds in listOf(172_800, 259_200)) {
+            m.setFingerprintPeriod(seconds)
+            m.unlock(passphrase).key.destroy()
+            clock.advance(seconds * 1000L - 1)
+            assertTrue("$seconds s, last millisecond", m.fingerprintPeriodRunning())
+            clock.advance(1)
+            assertEquals("$seconds s, at the end", BiometricCipherResult.PeriodOver, m.biometricUnlockCipher())
+        }
 
         m.setFingerprintPeriod(15 * 60)
         m.unlock(passphrase).key.destroy()
@@ -708,6 +718,46 @@ class LockManagerTest {
         assertTrue(m.fingerprintPeriodRunning())
         clock.advance(1)
         assertEquals(BiometricCipherResult.PeriodOver, m.biometricUnlockCipher())
+    }
+
+    /**
+     * "Lock & require passphrase" clears the recorded start of the fingerprint period without
+     * removing or invalidating fingerprint unlock; the next valid passphrase check starts a fresh
+     * period.
+     */
+    @Test
+    fun expiringTheFingerprintPeriodRequiresThePassphraseWhileKeepingFingerprintUnlockSetUp() {
+        val key = enrolled()
+        val m = manager()
+        m.start()
+        m.setFingerprintPeriod(259_200)
+        m.unlock(passphrase).key.destroy()
+        assertTrue(m.fingerprintPeriodRunning())
+        val prepared = (m.biometricUnlockCipher() as BiometricCipherResult.Ready).cipher
+
+        m.expireFingerprintPeriod()
+        assertFalse(m.fingerprintPeriodRunning())
+        assertNull(LockConfigStore(configFile).read()!!.fingerprintPeriodStart)
+        assertEquals(BiometricCipherResult.PeriodOver, m.biometricUnlockCipher())
+        assertEquals(BiometricUnlockResult.PeriodOver, m.unlockWithBiometric(prepared))
+        assertStillSetUp(m)
+        assertEquals("a new process says the same", BiometricCipherResult.PeriodOver, manager().also { it.start() }.biometricUnlockCipher())
+
+        // The right passphrase restores fingerprint unlock for a fresh 3-day period.
+        m.unlock(passphrase).key.destroy()
+        assertEquals(FingerprintPeriodStart(clock.elapsed, 1), LockConfigStore(configFile).read()!!.fingerprintPeriodStart)
+        clock.advance(259_200_000L - 1)
+        assertArrayEquals(key.bytes, m.fingerprint()!!.keyOrNull()!!.bytes)
+
+        // Even when the disk refuses the write, this run refuses the fingerprint at once.
+        configFile.parentFile!!.setWritable(false)
+        try {
+            m.expireFingerprintPeriod()
+            assertFalse(m.fingerprintPeriodRunning())
+            assertEquals(BiometricCipherResult.PeriodOver, m.biometricUnlockCipher())
+        } finally {
+            configFile.parentFile!!.setWritable(true)
+        }
     }
 
     // --- Settings and reset -----------------------------------------------------------------------
@@ -728,6 +778,26 @@ class LockManagerTest {
         assertThrows(IllegalArgumentException::class.java) { m.setLockTimeout(42) }
         assertThrows("nothing to configure before a passphrase exists", IllegalStateException::class.java) {
             LockManager(LockConfigStore(temp.root.resolve("other/lock.json")), vault, clock, encryptedDataExists = { false }).setLockTimeout(0)
+        }
+    }
+
+    @Test
+    fun thePinnedChatLifetimeIsOneOfTwoChoicesAndPersisted() {
+        setUp()
+        val m = manager()
+        m.start()
+        assertEquals("Until unpinned (0) by default", 0, m.config!!.pinnedLifetimeHours)
+        assertEquals(0, m.pinnedLifetimeHours)
+        assertEquals(listOf(2160, 0), LockConfig.PINNED_LIFETIME_CHOICES_HOURS)
+        for (hours in LockConfig.PINNED_LIFETIME_CHOICES_HOURS) {
+            m.setPinnedLifetimeHours(hours)
+            val restarted = manager()
+            restarted.start()
+            assertEquals(hours, restarted.config!!.pinnedLifetimeHours)
+            assertEquals(hours, restarted.pinnedLifetimeHours)
+        }
+        for (bad in listOf(1, 12, 24, 168, 720, -1)) {
+            assertThrows("$bad", IllegalArgumentException::class.java) { m.setPinnedLifetimeHours(bad) }
         }
     }
 

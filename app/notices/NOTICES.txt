@@ -121,6 +121,16 @@ The following components are used under the Apache License, Version 2.0 (part 2,
   - The reference implementation of Boris-2 (modeling_boris2.py in the model's repository), against which this app's own implementation of that architecture for llama.cpp was written
     Copyright 2026 OpenCerebral
 
+  - The model Kokoro-82M (revision f3ff3571791e39611d31c381e3a41a3af07b4987 of https://huggingface.co/hexgrad/Kokoro-82M)
+    Published by hexgrad under the Apache License 2.0, as its model card states (license: apache-2.0) at revision f3ff3571791e39611d31c381e3a41a3af07b4987; the repository gives no copyright line.
+    The file in the app is a conversion made by the Prose Plow project: the weights of kokoro-v1_0.pth and the default English voice style matrix voices/af_heart.pt were loaded in PyTorch weights-only mode, the 89 weight-normalised convolutions and projections were folded into plain tensors, the unused ALBERT pooler was left out, the ALBERT layer prefix was shortened to bert.layer.*, the two transposed convolutions were reordered for direct matrix multiplication, eligible matrices of at least 1,024 elements were cast from 32-bit to 16-bit floats while biases, norms, harmonic heads and voice style vectors were kept as 32-bit floats, and the phoneme vocabulary together with the Misaki US-English pronunciation lexicon (revision 7a6093fd11124188077f2dc16397cc465466d59a of https://huggingface.co/datasets/hexgrad/misaki) were embedded in the file. SHA-256 of the result: 34d0f0cb0183d8944b9bcc9ba4956351b25b22236de5b33fdeda613f9fef19b3.
+
+  - Misaki US-English G2P pronunciation lexicon (us_gold.json and us_silver.json, revision 7a6093fd11124188077f2dc16397cc465466d59a of https://huggingface.co/datasets/hexgrad/misaki)
+    Published by hexgrad under the Apache License 2.0, as its dataset card states (license: apache-2.0) at revision 7a6093fd11124188077f2dc16397cc465466d59a; the repository gives no copyright line.
+    Packed from us_gold.json and us_silver.json into sorted offset and UTF-8 entry tables inside kokoro-82m.gguf.so, and a fixed sorted 8,192-word [a-z]{4,7} subset of us_gold.json is compiled into the app (ExportKeyWords) for 10-word .proseplow backup export keys.
+
+  - The reference implementation of Kokoro-82M and Misaki English G2P (https://github.com/hexgrad/kokoro and https://github.com/hexgrad/misaki, released by hexgrad under the Apache License 2.0, with architecture modules adapted from StyleTTS 2, MIT License, Copyright (c) 2023 Aaron (Yinghao) Li), against which this app's C++ Kokoro synthesiser in native/speech/ was written
+
   - One function of ggml (see 1.3) is, by a comment in its source, borrowed from OpenVINO
     Copyright (C) 2018-2026 Intel Corporation
 
@@ -164,12 +174,21 @@ The following components are used under the MIT License. Each has its own copyri
   - Parts of the Multiplatform Markdown Renderer, based on Erik Hellman's MarkdownComposer, https://github.com/ErikHellman/MarkdownComposer
     Copyright (c) 2021 Erik Hellman
 
-  - The model Shard-2 (revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79 of https://huggingface.co/Glint-Research/Shard-2)
-    Published by Glint-Research under the MIT License, as the metadata of its model card declares (license: mit) at revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79; the repository has no licence file and gives no copyright line.
+  - The model Shard-2 (revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f of https://huggingface.co/CompactAI/Shard2)
+    Originally published by Glint-Research (Glint-Research/Shard-2 at revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79) and preserved at CompactAI/Shard2 under the MIT License, as the metadata of its model card declares (license: mit) at revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f; the repository has no licence file and gives no copyright line.
     The file in the app is a conversion made by the Prose Plow project: the weights were written as a GGUF file with the 81 matrices cast from 32-bit to 16-bit floats and the norm weights kept as 32-bit floats, no tensor was otherwise transformed, one tensor that the model never reads (indexer.gate) was left out, which layers are local and which global was stored as metadata, and the tokenizer was embedded in the file with the model's deletion token added at id 4096. SHA-256 of the result: c4b8e0fa3a9ef78a24708d5876fe56f6e4cafb44fd89049933bba562b140b67f.
 
   - The reference implementation of Shard-2 (the architecture in infer.py in the model's repository), against which this app's own implementation of that architecture for llama.cpp was written
-    Published by Glint-Research with the model, under the MIT License that its model card declares; no copyright line is given.
+    Originally published by Glint-Research with the model and preserved at CompactAI/Shard2, under the MIT License that its model card declares; no copyright line is given.
+
+  - The model Whisper base.en (revision 911407f4214e0e1d82085af863093ec0b66f9cd6 of https://huggingface.co/openai/whisper-base.en)
+    Copyright (c) 2022 OpenAI
+    Released by OpenAI under the MIT License (https://github.com/openai/whisper); the Hugging Face model card metadata also declares license: apache-2.0 (part 2, text A).
+    The file in the app is a conversion made by the Prose Plow project: the weights were written as a GGUF file with the 101 weight matrices and convolutions cast from 32-bit to 16-bit floats (matching OpenAI's original FP16 release), the 144 bias and LayerNorm vectors and the 80x201 Mel filterbank kept as 32-bit floats, and the GPT-2 byte-level BPE token byte slices and suppression lists stored as metadata. SHA-256 of the result: c0481f1706931f962fd808100a1bc16005ba2ae1d5181ae52e36909269a283e3.
+
+  - The model Silero VAD (revision e71cae966052b992a7eca6b17738916ce0eca4ec of https://huggingface.co/onnx-community/silero-vad)
+    Copyright (c) 2020-present Silero Team
+    The file in the app is a conversion made by the Prose Plow project: the 16 kHz branch weights were extracted from onnx/model.onnx without an ONNX runtime and written as a GGUF file with the 4 multi-channel encoder convolutions and 2 LSTM weight matrices cast from 32-bit to 16-bit floats and the STFT basis, 1x1 decoder head and 1D biases kept as 32-bit floats. SHA-256 of the result: efa47820df7d74b0c6724f986d84f54869348158866886a32602af877a09d0a3.
 
 
 1.4  BSD 3-CLAUSE LICENSES

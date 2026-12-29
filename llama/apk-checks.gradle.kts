@@ -106,7 +106,7 @@ class NativePackaging {
             @Suppress("UNCHECKED_CAST") // The manifest's shape is fixed by models/README.md.
             val models = (JsonSlurper().parse(manifest) as Map<String, Any?>)["models"] as List<Map<String, Any?>>
             return models
-                .filter { it["status"] == "ready" && it["purpose"] == "bundled" && it["output_sha256"] is String }
+                .filter { it["status"] == "ready" && it["purpose"] in setOf("bundled", "bundled-speech") && it["output_sha256"] is String }
                 .associate { (it["id"] as String) to (it["output_sha256"] as String) }
         }
 
@@ -130,7 +130,7 @@ class NativePackaging {
             if (problems.isNotEmpty()) {
                 throw GradleException(
                     "What was packaged is not what the native code needs, or not what the notices describe:\n" + problems.joinToString("\n") { "- $it" } +
-                        "\nSee native/README.md, \"Models in the APK\", and README.md, \"Licence and third-party notices\".",
+                        "\nSee native/README.md, \"Models in the APK\", and docs/development.md, \"Licence and third-party notices\".",
                 )
             }
         }

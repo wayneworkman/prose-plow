@@ -29,6 +29,7 @@
     <string name="setup_message">%1$s encrypts everything it stores on this phone, with a key that your passphrase unlocks each time you open the app.</string>
     <string name="setup_no_recovery">A forgotten passphrase cannot be recovered. There is no reset link and no recovery key: the only way back in is to reset the app, which deletes all of its data.</string>
     <string name="setup_create">Create passphrase</string>
+    <string name="setup_restore_backup">Restore from backup</string>
 
     <!-- First run and changed terms: the statements to agree to, before set-up or the lock screen.
          The statements and the two lines above the confirmation field are the terms themselves:
@@ -44,7 +45,7 @@
     <string name="terms_statement_3" translatable="false">This app runs AI models on my phone. Their output can be wrong, misleading or offensive, and nobody reviews it.</string>
     <string name="terms_statement_4" translatable="false">This app is not a doctor, lawyer, therapist or other professional. I will not rely on it for medical, legal, financial or safety decisions.</string>
     <string name="terms_statement_5" translatable="false">This app is not for emergencies or crisis support. In the US, I can call or text 988.</string>
-    <string name="terms_statement_6" translatable="false">By default, my messages are deleted after 7 days. I can change this in Settings.</string>
+    <string name="terms_statement_6" translatable="false">By default, my chats are deleted 7 days after their first message. I can change this in Settings.</string>
     <string name="terms_statement_7" translatable="false">My passphrase cannot be recovered. If I forget it, everything in the app is lost for good.</string>
     <string name="terms_statement_8" translatable="false">This app is provided as is, with no warranty. To the extent the law allows, its authors are not liable for any harm or loss from my use of it.</string>
     <string name="terms_statement_9" translatable="false">I am responsible for how I use this app and what I do with its output.</string>
@@ -125,23 +126,33 @@
     <string name="fingerprint_period_1_hour">1 hour</string>
     <string name="fingerprint_period_8_hours">8 hours</string>
     <string name="fingerprint_period_24_hours">24 hours</string>
+    <string name="fingerprint_period_2_days">2 days</string>
+    <string name="fingerprint_period_3_days">3 days</string>
     <string name="security_lock_after">Lock after</string>
     <string name="security_lock_after_support">Time in the background before the app locks. The time starts when the phone reports that the app has left the screen, a fraction of a second after you leave it: if you come straight back within that moment, the app is still open, also with Immediately. It is always locked after a restart.</string>
     <string name="timeout_immediately">Immediately</string>
     <string name="timeout_1_minute">1 minute</string>
     <string name="timeout_5_minutes">5 minutes</string>
     <string name="timeout_15_minutes">15 minutes</string>
-    <string name="security_message_lifetime">Delete messages after</string>
-    <string name="security_message_lifetime_support">Messages older than this are deleted from this phone whenever the app runs, also while it is locked. A question and its answers go together, up to a day early (3 hours with 1 day).</string>
-    <string name="message_lifetime_1_day">1 day</string>
+    <string name="security_message_lifetime">Delete chats after</string>
+    <string name="security_message_lifetime_support">A chat is deleted from this phone once this much time has passed since its first message, whenever the app runs and also while it is locked.</string>
+    <string name="message_lifetime_1_hour">1 hour</string>
+    <string name="message_lifetime_12_hours">12 hours</string>
+    <string name="message_lifetime_24_hours">24 hours</string>
+    <string name="message_lifetime_3_days">3 days</string>
     <string name="message_lifetime_7_days">7 days</string>
     <string name="message_lifetime_30_days">30 days</string>
     <string name="message_lifetime_90_days">90 days</string>
     <string name="message_lifetime_never">Never</string>
-    <string name="message_lifetime_confirm_title">Delete older messages now?</string>
-    <string name="message_lifetime_confirm_text">Messages older than %1$s will be deleted now, and from then on every message when it reaches that age. A chat left without messages is deleted. This cannot be undone.</string>
+    <string name="message_lifetime_confirm_title">Delete older chats now?</string>
+    <string name="message_lifetime_confirm_text">Chats whose first message is older than %1$s will be deleted now, and from then on every chat when its first message reaches that age. This cannot be undone.</string>
+    <string name="security_pinned_lifetime">Keep pinned chats</string>
+    <string name="security_pinned_lifetime_support">Pinned chats stay at the top of the list and ignore Delete chats after, until unpinned or until this limit is reached since their first message.</string>
+    <string name="pinned_lifetime_until_unpinned">Until unpinned</string>
+    <string name="pinned_lifetime_confirm_title">Delete older pinned chats now?</string>
+    <string name="pinned_lifetime_confirm_text">Pinned chats whose first message is older than %1$s will be deleted now, and from then on every pinned chat when its first message reaches that age. This cannot be undone.</string>
     <string name="security_background_maintenance">Background maintenance</string>
-    <string name="security_background_maintenance_support">Lets the app wake for a moment every few hours, also after the phone restarts, to delete what has expired. It never unlocks anything and never loads a model. Off: messages are only deleted when you open the app.</string>
+    <string name="security_background_maintenance_support">Lets the app wake in the background, also after the phone restarts, to delete expired chats (every 15 minutes for 1 hour, every hour for 12 hours, every 6 hours for longer limits, and not at all for Never with Until unpinned). It never unlocks anything and never loads a model. Off: expired chats are only deleted when you open the app.</string>
     <string name="security_finish_answer">Finish the answer after locking</string>
     <plurals name="security_finish_answer_on">
         <item quantity="one">On: if the app locks by itself while an answer is being written, the screen locks as always and the answer is finished behind it. Until it is finished, for at most %1$d minute, the encryption key stays in memory; then it is erased. Lock now always stops the answer and erases the key at once.</item>
@@ -159,6 +170,42 @@
     <string name="security_keep_memory_off">Off: nothing of the model\'s memory is kept, and after a lock the whole conversation is read again before the next answer. Turning this off deletes what was saved.</string>
     <string name="security_keep_memory_unavailable">Needs Android 12 or later: older versions leave copies of the model\'s memory in the phone\'s memory that cannot be erased.</string>
     <string name="security_lock_now">Lock now</string>
+    <string name="security_lock_require_passphrase">Lock &amp; require passphrase</string>
+
+    <!-- Settings: permissions audit and revocation -->
+    <string name="permissions_title">Permissions</string>
+    <string name="permissions_settings_open">open Permissions settings</string>
+    <string name="permissions_summary_none">None granted</string>
+    <string name="permissions_summary_granted">%1$d granted</string>
+    <string name="permissions_summary_removing">%1$d removed when locked</string>
+    <string name="permissions_summary_granted_and_removing">%1$d granted · %2$d removed when locked</string>
+    <string name="permissions_summary_blocked_in_app">%1$d blocked in app</string>
+    <string name="permissions_intro">Permissions can only be removed here, never added. A permission is asked for only when you use a feature that needs it.</string>
+    <string name="permission_notifications_title">Notifications</string>
+    <string name="permission_notifications_support">Shows fixed-sentence status notices while an answer is written in the background or ready. Never contains chat text or model names.</string>
+    <string name="permission_local_network_title">Local network</string>
+    <string name="permission_local_network_support">Reaches a Wikipedia server, certificate or web page on your Wi-Fi or LAN on Android 17 and later.</string>
+    <string name="permission_microphone_title">Microphone</string>
+    <string name="permission_microphone_support">Transcribes spoken English into the message box on this phone. Audio stays in memory only and is never saved or sent anywhere.</string>
+    <string name="permission_exact_alarms_title">Exact alarms</string>
+    <string name="permission_exact_alarms_support">Wakes countdown timers at their scheduled second on Android 12 and later. Without it, timers fall back to Android\'s battery-batched alarms and may fire a few minutes late while asleep.</string>
+    <string name="permissions_status_granted">Granted</string>
+    <string name="permissions_status_not_granted">Not granted</string>
+    <string name="permissions_status_removed_when_locked">Removed when locked</string>
+    <string name="permissions_status_blocked_in_app">Blocked in app</string>
+    <string name="permissions_status_not_separate">Not a separate permission on this Android version</string>
+    <string name="permissions_last_used">Last used: %1$s</string>
+    <string name="permissions_never_used">Never used</string>
+    <string name="permissions_remove">Remove</string>
+    <string name="permissions_remove_named">Remove %1$s permission</string>
+    <string name="permissions_removed_when_locked_note">Blocked in Prose Plow now. Android finishes removing the system permission once the app is locked and off screen.</string>
+    <string name="permissions_lock_to_finish">Lock now to finish removing</string>
+    <string name="permissions_blocked_in_app_note">Blocked in Prose Plow now. On Android 9 to 12, open system App info to turn off notifications in Android as well.</string>
+    <string name="permission_microphone_blocked_in_app_note">Blocked in Prose Plow now. On Android 9 to 12, open system App info to remove Microphone permission in Android as well.</string>
+    <string name="permission_exact_alarms_blocked_in_app_note">Blocked in Prose Plow now (using inexact fallback alarms). Open system Alarms &amp; reminders to turn off exact alarm access in Android as well.</string>
+    <string name="permissions_open_app_info">Open system App info</string>
+    <string name="permissions_open_exact_alarms">Open Alarms &amp; reminders</string>
+    <string name="permissions_app_info_unavailable">Could not open system App info.</string>
 
     <!-- Notifications. Each is one fixed sentence: nothing of an answer, a chat or a model is ever put into one. -->
     <string name="channel_answer_writing">Running in the background</string>
@@ -188,6 +235,38 @@
     <string name="passphrase_save">Save</string>
     <string name="passphrase_expired">Too much time has passed. Enter your passphrase again.</string>
 
+    <!-- Portable encrypted .proseplow backup export and restore -->
+    <string name="security_export_backup">Export encrypted backup</string>
+    <string name="security_restore_backup">Restore backup</string>
+    <string name="security_backup_exported">Encrypted backup exported.</string>
+    <string name="security_backup_restored">Backup restored.</string>
+    <string name="backup_export_title">Export encrypted backup</string>
+    <string name="backup_export_message">Saves your chats, drafts, Markdown files, settings, trusted certificates, saved API key, schedules and unexpired timers into one encrypted .proseplow file. Because a backup can be restored on another phone, it cannot bind to this phone\'s hardware key store; instead it is protected with memory-hard Argon2id encryption.</string>
+    <string name="backup_export_require_key">Require a 10-word export key</string>
+    <string name="backup_export_require_key_support">Adds a random 128-bit 10-word key alongside your passphrase so the file cannot be opened by guessing your passphrase alone. You will need both to restore.</string>
+    <string name="confirm_export_backup">Enter your current passphrase to encrypt the backup.</string>
+    <string name="backup_export_working">Encrypting backup…</string>
+    <string name="backup_export_key_title">Save your 10-word export key</string>
+    <string name="backup_export_key_message">Write down or store these 10 words safely. Prose Plow does not save this key: restoring this backup requires both your passphrase and all 10 words.</string>
+    <string name="backup_export_key_copy">Copy export key</string>
+    <string name="backup_export_key_copied">Export key copied</string>
+    <string name="backup_export_choose_file">Choose where to save</string>
+    <string name="confirm_restore_backup">Warning: restoring a backup permanently replaces every chat, Markdown file, setting, trusted certificate, saved API key, timer and schedule currently on this phone. Enter your current passphrase to choose a backup file.</string>
+    <string name="backup_restore_title">Restore encrypted backup</string>
+    <string name="backup_restore_message_passphrase_only">Enter the passphrase that was active when this backup was exported.</string>
+    <string name="backup_restore_message_with_key">Enter the passphrase that was active when this backup was exported, together with its 10-word export key.</string>
+    <string name="backup_restore_passphrase_label">Backup passphrase</string>
+    <string name="backup_restore_export_key_label">10-word export key</string>
+    <string name="backup_restore_action">Restore</string>
+    <string name="backup_restore_working">Verifying and restoring backup…</string>
+    <string name="backup_error_invalid_file">That file is not a valid Prose Plow backup.</string>
+    <string name="backup_error_wrong_credentials">Wrong passphrase or export key, or the backup file is damaged.</string>
+    <string name="backup_error_export_key_empty">Enter the 10-word export key.</string>
+    <string name="backup_error_export_key_count">Enter all 10 words of the export key.</string>
+    <string name="backup_error_export_key_unknown">One or more words are not in the export-key word list.</string>
+    <string name="backup_error_export_key_checksum">Those 10 words do not match the export-key check. Check for a mistyped word.</string>
+    <string name="backup_error_io">Could not read or write the backup file.</string>
+
     <!-- Shared by the unlocked screens -->
     <string name="back">Back</string>
     <string name="settings">Settings</string>
@@ -210,6 +289,8 @@
     <string name="new_chat">New chat</string>
     <string name="more_options">More options</string>
     <string name="copy_conversation">Copy conversation</string>
+    <string name="pin_chat">Pin chat</string>
+    <string name="unpin_chat">Unpin chat</string>
     <string name="delete_chat">Delete chat</string>
     <string name="switch_model">Switch model</string>
     <string name="switch_model_busy">Unavailable while an answer is being written</string>
@@ -217,15 +298,33 @@
 
     <!-- Chat: the list of chats -->
     <string name="chats">Chats</string>
+    <plurals name="chats_pinned_count">
+        <item quantity="one">%1$d pinned chat</item>
+        <item quantity="other">%1$d pinned chats</item>
+    </plurals>
+    <string name="search_chats">Search chats</string>
+    <string name="clear_search">Clear search</string>
+    <string name="search_chats_scanning">Searching chats…</string>
+    <plurals name="search_chats_results">
+        <item quantity="one">%1$d matching chat</item>
+        <item quantity="other">%1$d matching chats</item>
+    </plurals>
+    <string name="search_chats_empty">No matching chats.</string>
     <string name="chats_empty">No chats yet. A chat appears here with its first message.</string>
     <string name="chat_untitled">Untitled chat</string>
     <string name="chat_answering">An answer is being written</string>
     <string name="chat_row_support">%1$s · %2$s</string>
     <string name="chat_just_now">just now</string>
+    <string name="pin_chat_named">Pin %1$s</string>
+    <string name="unpin_chat_named">Unpin %1$s</string>
     <string name="delete_chat_named">Delete %1$s</string>
     <string name="delete_chat_title">Delete this chat?</string>
     <string name="delete_chat_message">“%1$s” will be deleted from this phone. This cannot be undone.</string>
     <string name="delete_chat_message_untitled">This chat will be deleted from this phone. This cannot be undone.</string>
+    <string name="unpin_expired_chat_title">Unpin and delete this chat?</string>
+    <string name="unpin_expired_chat_message">“%1$s” is older than %2$s, so unpinning it deletes it from this phone at once. This cannot be undone.</string>
+    <string name="unpin_expired_chat_message_untitled">This chat is older than %1$s, so unpinning it deletes it from this phone at once. This cannot be undone.</string>
+    <string name="unpin_and_delete">Unpin and delete</string>
 
     <!-- Chat: what the model is doing -->
     <string name="model_loading">Loading %1$s…</string>
@@ -241,12 +340,26 @@
     <string name="status_writing">Writing…</string>
     <string name="status_using_files">Using Markdown files…</string>
     <string name="status_using_wikipedia">Reading Wikipedia…</string>
+    <string name="status_calculating">Calculating…</string>
+    <string name="status_searching_web">Searching the web…</string>
+    <string name="status_fetching_web">Fetching web page…</string>
+    <string name="status_using_timers">Using timers…</string>
+    <string name="status_using_schedules">Using schedules…</string>
 
     <!-- Chat: the conversation -->
     <string name="empty_title">Start a conversation</string>
     <string name="empty_hint">%1$s answers on this phone. Nothing you write leaves it.</string>
     <string name="empty_hint_wikipedia">%1$s answers on this phone. Wikipedia is on for this model: lookups it makes are sent to en.wikipedia.org.</string>
     <string name="empty_hint_wikipedia_custom">%1$s answers on this phone. Wikipedia is on for this model: lookups it makes are sent to %2$s.</string>
+    <string name="empty_hint_brave">%1$s answers on this phone. Brave Search is on for this model: search queries you approve are sent to api.search.brave.com.</string>
+    <string name="empty_hint_wikipedia_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to en.wikipedia.org, and search queries you approve go to api.search.brave.com.</string>
+    <string name="empty_hint_wikipedia_custom_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to %2$s, and search queries you approve go to api.search.brave.com.</string>
+    <string name="empty_hint_web_fetch">%1$s answers on this phone. Web fetch is on for this model: web pages it fetches go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_and_web_fetch">%1$s answers on this phone. Wikipedia and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_custom_and_web_fetch">%1$s answers on this phone. Wikipedia and Web fetch are on for this model: Wikipedia lookups go to %2$s, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_brave_and_web_fetch">%1$s answers on this phone. Brave Search and Web fetch are on for this model: search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_custom_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to %2$s, search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
     <string name="message_hint">Message</string>
     <!-- The same three lines for a model that continues text instead of answering -->
     <string name="empty_title_completion">Start a text</string>
@@ -255,6 +368,22 @@
     <string name="send">Send</string>
     <string name="send_edit">Send the edited message</string>
     <string name="stop">Stop</string>
+    <string name="voice_input_start">Start voice input</string>
+    <string name="voice_input_stop">Stop voice input</string>
+    <string name="voice_status_listening">Listening…</string>
+    <string name="voice_status_transcribing">Transcribing…</string>
+    <string name="voice_confirm_chat_title">Use microphone in this chat?</string>
+    <string name="voice_confirm_chat_message">Voice input records from the microphone in memory on this phone and transcribes speech into this chat\'s message box. Audio is never saved to storage or sent anywhere.</string>
+    <string name="voice_confirm_allow">Allow</string>
+    <string name="voice_notice_permission_needed">Microphone permission is needed for voice input.</string>
+    <string name="voice_notice_removed_when_locked">Microphone permission was removed in Settings and finishes removing when locked.</string>
+    <string name="voice_notice_blocked_in_app">Microphone permission is blocked in Settings. Open system App info in Permissions to change it.</string>
+    <string name="voice_notice_mic_failed">Could not start the microphone.</string>
+    <string name="voice_notice_model_failed">Voice input could not transcribe that audio.</string>
+    <string name="voice_output_read">Read message aloud</string>
+    <string name="voice_output_stop">Stop reading</string>
+    <string name="voice_output_status_reading">Reading aloud…</string>
+    <string name="voice_output_notice_failed">Could not read that message aloud.</string>
     <string name="ai_notice">This app uses AI, and AI can make mistakes.</string>
     <string name="copy_message">Copy message</string>
     <string name="edit_message">Edit message</string>
@@ -285,6 +414,18 @@
     <string name="wiki_sources_count">Sources (%1$d)</string>
     <string name="wiki_sources_show">Show sources</string>
     <string name="wiki_sources_hide">Hide sources</string>
+    <string name="brave_confirm_title">Allow web search?</string>
+    <string name="brave_confirm_message">The model wants to send this search query to api.search.brave.com with your Brave Search API key:</string>
+    <string name="brave_confirm_allow_once">Allow once</string>
+    <string name="brave_confirm_allow_session">Allow all this session</string>
+    <string name="brave_confirm_deny">Deny</string>
+    <string name="web_fetch_confirm_title">Allow web fetch?</string>
+    <string name="web_fetch_confirm_unlisted">The model wants to fetch this address on %1$s, which is not in your allowed domains:</string>
+    <string name="web_fetch_confirm_model_url">The model wrote or modified this address rather than following a link verbatim from your message, a search result or an earlier page. Check the full URL carefully before allowing:</string>
+    <string name="web_fetch_confirm_redirect">The page redirected to a different host (%1$s) that is not in your allowed domains:</string>
+    <string name="web_fetch_confirm_allow_once">Allow once</string>
+    <string name="web_fetch_confirm_always_allow">Always allow %1$s</string>
+    <string name="web_fetch_confirm_deny">Deny</string>
 
     <!-- Chat: answers as Markdown -->
     <string name="copy_code">Copy code</string>
@@ -412,6 +553,176 @@
     <string name="tools_wikipedia">Wikipedia</string>
     <string name="tools_wikipedia_support">Lets this model search English Wikipedia and read articles converted to Markdown. Off by default. While on, searches and article titles this model looks up are sent over HTTPS to en.wikipedia.org.</string>
     <string name="tools_wikipedia_support_custom">Lets this model search Wikipedia and read articles converted to Markdown. Off by default. While on, searches and article titles this model looks up are sent to %1$s.</string>
+    <string name="tools_calculator">Calculator</string>
+    <string name="tools_calculator_support">Lets this model evaluate arithmetic, powers, roots, logarithms, trigonometry and multi-step variable expressions with 34-digit decimal accuracy. Off by default. Everything stays on this phone.</string>
+    <string name="tools_brave_search">Brave Search</string>
+    <string name="tools_brave_search_support">Lets this model search the web through Brave Search (api.search.brave.com). Off by default. Needs an API key in Settings -&gt; Tools -&gt; Brave Search, and asks before sending each search query.</string>
+    <string name="brave_settings_open">open Brave Search settings</string>
+    <string name="brave_section_support">Used by every model that has Brave Search turned on. Search queries are single-line, at most 120 characters, and sent over HTTPS to api.search.brave.com only after you approve them.</string>
+    <string name="brave_key_issue_title">Brave Search API key could not be read</string>
+    <string name="brave_key_issue_unreadable">The stored API key could not be read, so no key is active. The old file has been kept.</string>
+    <string name="brave_key_status_saved">API key saved</string>
+    <string name="brave_key_status_missing">No API key saved</string>
+    <string name="brave_key_field_label">Brave Search API key</string>
+    <string name="brave_key_field_hint">Paste subscription token</string>
+    <string name="brave_key_field_support">Stored encrypted in its own file and cleared from this field as soon as you save.</string>
+    <string name="brave_key_field_invalid">Enter a single-line ASCII API token without spaces.</string>
+    <string name="brave_key_save">Save key</string>
+    <string name="brave_key_clear">Clear key</string>
+    <string name="brave_key_test">Test API key</string>
+    <string name="brave_key_test_checking">API key check: testing…</string>
+    <plurals name="brave_key_test_ok">
+        <item quantity="one">API key check: connected (%1$d result returned).</item>
+        <item quantity="other">API key check: connected (%1$d results returned).</item>
+    </plurals>
+    <string name="brave_key_test_failed">API key check failed: %1$s</string>
+    <string name="brave_count_label">Default result count</string>
+    <string name="brave_count_support">Number of results requested when a model does not specify count.</string>
+    <string name="brave_count_option">%1$d results</string>
+    <string name="brave_safesearch_label">SafeSearch</string>
+    <string name="brave_safesearch_support">Filtering level sent to Brave Search with every query.</string>
+    <string name="brave_safesearch_off">Off</string>
+    <string name="brave_safesearch_moderate">Moderate</string>
+    <string name="brave_safesearch_strict">Strict</string>
+    <string name="brave_freshness_label">Default freshness</string>
+    <string name="brave_freshness_support">Time range used when a model does not specify freshness.</string>
+    <string name="brave_freshness_any">Any time</string>
+    <string name="brave_freshness_day">Past 24 hours</string>
+    <string name="brave_freshness_week">Past week</string>
+    <string name="brave_freshness_month">Past month</string>
+    <string name="brave_freshness_year">Past year</string>
+    <string name="tools_web_fetch">Web fetch</string>
+    <string name="tools_web_fetch_support">Lets this model fetch web pages and read extracted text, numbered links and page search results. Off by default. Unlisted domains and model-written URLs ask for your approval unless Allow all domains is turned on.</string>
+    <string name="tools_timers">Timers</string>
+    <string name="tools_timers_support">Lets this model measure elapsed time with a stopwatch and set, list or cancel countdown wakeup timers in its own chat or a new chat. Off by default.</string>
+    <string name="tools_schedules">Recurring schedules</string>
+    <string name="tools_schedules_support">Lets this model create, list and delete recurring background prompt schedules in its own chat or a new chat during a user turn. Off by default.</string>
+    <string name="tools_timers_manage">Manage schedules and timers</string>
+    <string name="tools_timers_manage_support">Create or cancel countdown timers and recurring schedules and inspect exact-alarm access</string>
+    <string name="tools_timers_open">open Schedules &amp; Timers</string>
+    <string name="schedules_timers_title">Schedules &amp; Timers</string>
+    <string name="schedules_tab_timers">Timers</string>
+    <string name="schedules_tab_schedules">Schedules</string>
+    <string name="schedules_timers_intro">Countdown timers wake a model in the background when their time is up and post a fixed generic notification when the answer is ready. While locked, network tools and Markdown files stay off.</string>
+    <string name="schedules_tab_intro">Recurring schedules wake a model in the background on a repeating schedule and post a fixed generic notification when the answer is ready. While locked, Markdown files, Brave Search and Web fetch stay off, and Wikipedia stays off unless allowed for a schedule.</string>
+    <string name="timers_exact_alarm_banner_title">Exact alarm access is off</string>
+    <string name="timers_exact_alarm_banner_body">Timers still run using Android\'s battery-batched alarms, which may fire a few minutes late while the phone sleeps. Allow exact alarms for punctual wakeups.</string>
+    <string name="timers_exact_alarm_allow">Allow exact alarms</string>
+    <string name="timers_exact_alarm_unavailable">Could not open system Alarms &amp; reminders settings.</string>
+    <string name="timers_new_heading">New timer</string>
+    <string name="timers_label_field">Label (optional)</string>
+    <string name="timers_label_hint">Tea timer</string>
+    <string name="timers_hours_label">Hours</string>
+    <string name="timers_minutes_label">Minutes</string>
+    <string name="timers_seconds_label">Seconds</string>
+    <string name="timers_duration_support">Between 30 seconds and 30 days (up to 32 active timers).</string>
+    <string name="timers_duration_invalid">Enter a duration between 30 seconds and 30 days.</string>
+    <string name="timers_prompt_label">Wakeup prompt</string>
+    <string name="timers_prompt_hint">Write what the model should answer when the timer expires</string>
+    <string name="timers_model_label">Model</string>
+    <string name="timers_target_label">Conversation</string>
+    <string name="timers_target_new_chat">New chat</string>
+    <string name="timers_context_heading">Locked context</string>
+    <string name="timers_context_recent">Include recent chat context</string>
+    <string name="timers_context_recent_support">Stages recent turns of the chosen chat under a per-timer hardware key so a locked run can continue the conversation</string>
+    <string name="timers_context_standalone">Standalone prompt only</string>
+    <string name="timers_context_standalone_support">Stages only the wakeup prompt while locked and appends the finished turn to the chat when you unlock</string>
+    <string name="timers_start_button">Start timer</string>
+    <string name="timers_started_notice">Timer started.</string>
+    <string name="timers_cancelled_notice">Timer cancelled.</string>
+    <string name="timers_active_heading">Active timers</string>
+    <string name="timers_active_empty">No active timers.</string>
+    <string name="timers_remaining_line">Fires in %1$s</string>
+    <string name="timers_target_line_new">%1$s · New chat</string>
+    <string name="timers_target_line_chat">%1$s · %2$s</string>
+    <string name="timers_cancel_button">Cancel timer</string>
+    <string name="timers_cancel_named">Cancel timer %1$s</string>
+    <string name="timers_models_heading">Model tool access</string>
+    <string name="timers_models_support">Models switched on here can use stopwatch and countdown timer tools during a conversation.</string>
+    <string name="schedules_new_heading">New schedule</string>
+    <string name="schedules_edit_heading">Edit schedule</string>
+    <string name="schedules_label_hint">Morning briefing</string>
+    <string name="schedules_cadence_label">Repeat</string>
+    <string name="schedules_cadence_daily">Daily</string>
+    <string name="schedules_cadence_weekly">Weekly</string>
+    <string name="schedules_cadence_every_n_hours">Every N hours</string>
+    <string name="schedules_cadence_cron">Custom cron</string>
+    <string name="schedules_hour_label">Hour (0-23)</string>
+    <string name="schedules_minute_label">Minute (0-59)</string>
+    <string name="schedules_time_invalid">Enter a 24-hour time from 00:00 to 23:59.</string>
+    <string name="schedules_days_label">Days of week</string>
+    <string name="schedules_day_mon">Mon</string>
+    <string name="schedules_day_tue">Tue</string>
+    <string name="schedules_day_wed">Wed</string>
+    <string name="schedules_day_thu">Thu</string>
+    <string name="schedules_day_fri">Fri</string>
+    <string name="schedules_day_sat">Sat</string>
+    <string name="schedules_day_sun">Sun</string>
+    <string name="schedules_days_invalid">Choose at least one day of the week.</string>
+    <string name="schedules_interval_hours_label">Every (hours)</string>
+    <string name="schedules_anchor_minute_label">At minute (0-59)</string>
+    <string name="schedules_interval_invalid">Enter an interval from 1 to 168 hours and a minute from 0 to 59.</string>
+    <string name="schedules_cron_label">Cron expression (5 fields)</string>
+    <string name="schedules_cron_hint" translatable="false">0 9 * * 1-5</string>
+    <string name="schedules_cron_support">Format: minute hour day-of-month month day-of-week (at least 15 minutes apart).</string>
+    <string name="schedules_cron_invalid">Enter a valid 5-field cron expression (minute hour day-of-month month day-of-week).</string>
+    <string name="schedules_cron_invalid_15m">Cron schedules must be at least 15 minutes apart.</string>
+    <string name="schedules_cron_invalid_never">That cron expression never matches any calendar date.</string>
+    <string name="schedules_next_preview">Next run: %1$s (up to 32 active schedules)</string>
+    <string name="schedules_prompt_label">Scheduled prompt</string>
+    <string name="schedules_prompt_hint">Write what the model should answer on each scheduled run</string>
+    <string name="schedules_allow_locked_wikipedia">Allow Wikipedia while locked</string>
+    <string name="schedules_allow_locked_wikipedia_support">Lets locked runs of this schedule search and read the configured Wikipedia endpoint. Off by default; Markdown files, Brave Search and Web fetch stay off while locked.</string>
+    <string name="schedules_save_button">Save schedule</string>
+    <string name="schedules_cancel_edit_button">Cancel edit</string>
+    <string name="schedules_saved_notice">Schedule saved.</string>
+    <string name="schedules_enabled_notice">Schedule enabled.</string>
+    <string name="schedules_paused_notice">Schedule paused.</string>
+    <string name="schedules_deleted_notice">Schedule deleted.</string>
+    <string name="schedules_saved_heading">Saved schedules</string>
+    <string name="schedules_saved_empty">No recurring schedules yet.</string>
+    <string name="schedules_summary_daily">Daily at %1$s</string>
+    <string name="schedules_summary_weekly">Weekly on %1$s at %2$s</string>
+    <plurals name="schedules_summary_every_hours">
+        <item quantity="one">Every %1$d hour (at :%2$s)</item>
+        <item quantity="other">Every %1$d hours (at :%2$s)</item>
+    </plurals>
+    <string name="schedules_summary_cron">Cron: %1$s</string>
+    <string name="schedules_next_run_line">Next run: %1$s</string>
+    <string name="schedules_status_paused">Paused</string>
+    <string name="schedules_locked_wikipedia_badge">Wikipedia allowed while locked</string>
+    <string name="schedules_pause_named">Pause schedule %1$s</string>
+    <string name="schedules_enable_named">Enable schedule %1$s</string>
+    <string name="schedules_edit_button">Edit</string>
+    <string name="schedules_edit_named">Edit schedule %1$s</string>
+    <string name="schedules_delete_named">Delete schedule %1$s</string>
+    <string name="schedules_delete_title">Delete this schedule?</string>
+    <string name="schedules_delete_message">“%1$s” will be deleted and will no longer run.</string>
+    <string name="schedules_models_support">Models switched on here can create, list and delete recurring schedules in their own chat or a new chat during a user turn.</string>
+    <string name="web_fetch_settings_open">open Web fetch settings</string>
+    <string name="web_fetch_section_support">Used by every model that has Web fetch turned on. Pages are fetched directly without cookies or JavaScript (15-second connect timeout, 30-second read timeout, 1 MiB response limit).</string>
+    <string name="web_fetch_block_private_title">Block private and local network addresses</string>
+    <string name="web_fetch_block_private_support">Prevents web fetches and redirects from reaching loopback, Wi-Fi or LAN devices, and link-local addresses (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, IPv6 local and ULA). On by default.</string>
+    <string name="web_fetch_allowed_domains_title">Allowed domains</string>
+    <string name="web_fetch_allowed_domains_open">open allowed domains</string>
+    <string name="web_fetch_domains_all">All domains allowed</string>
+    <string name="web_fetch_domains_none">No allowed domains</string>
+    <plurals name="web_fetch_domains_count">
+        <item quantity="one">%1$d allowed domain</item>
+        <item quantity="other">%1$d allowed domains</item>
+    </plurals>
+    <string name="web_fetch_allowed_domains_support">Exact URLs from your messages, Brave Search results or numbered page links on allowed domains (and their subdomains) can be fetched without asking. If a model writes or modifies a URL itself, you are still asked first.</string>
+    <string name="web_fetch_allow_all_title">Allow all domains</string>
+    <string name="web_fetch_allow_all_support">Warning: allows models with Web fetch enabled to fetch any public address without asking, including URLs constructed by the model. Untrusted text in a web page or file could instruct the model to send conversation text inside a URL to an external server. Leave off unless you accept this risk.</string>
+    <string name="web_fetch_domain_field_label">Domain</string>
+    <string name="web_fetch_domain_field_hint">example.com</string>
+    <string name="web_fetch_domain_field_support">Matches the domain and its subdomains (for example, example.com also allows docs.example.com).</string>
+    <string name="web_fetch_domain_field_invalid">Enter a domain name such as example.com (without https://, a port or a path).</string>
+    <string name="web_fetch_domain_add">Add domain</string>
+    <string name="web_fetch_domains_list_heading">Saved domains</string>
+    <string name="web_fetch_domains_empty">No domains added yet. Models will ask before fetching any domain.</string>
+    <string name="web_fetch_domain_remove">Remove</string>
+    <string name="web_fetch_domain_remove_named">Remove %1$s</string>
     <string name="wikipedia_email_row_title">Contact email for Wikipedia headers</string>
     <string name="wikipedia_email_row_set">%1$s · sent in User-Agent to en.wikipedia.org</string>
     <string name="wikipedia_email_row_unset">None set · tap to add (encouraged by Wikipedia)</string>
@@ -427,7 +738,19 @@
     <string name="wikipedia_email_save_and_enable">Save and enable</string>
     <string name="wikipedia_email_enable_without">Enable without email</string>
     <string name="wikipedia_email_clear">Clear email</string>
-    <string name="section_wikipedia">Wikipedia</string>
+    <string name="section_tools">Tools</string>
+    <string name="wikipedia_settings_open">open Wikipedia settings</string>
+    <string name="wikipedia_summary_off">off</string>
+    <plurals name="wikipedia_summary_on">
+        <item quantity="one">on for %1$d model</item>
+        <item quantity="other">on for %1$d models</item>
+    </plurals>
+    <string name="wikipedia_summary_probe_checking">checking…</string>
+    <string name="wikipedia_summary_probe_connected">connected</string>
+    <string name="wikipedia_summary_probe_failed">check failed</string>
+    <string name="wikipedia_summary_line">%1$s · %2$s</string>
+    <string name="wikipedia_summary_line_probe">%1$s · %2$s · %3$s</string>
+    <string name="wikipedia_no_tool_models">No model in this build uses tools.</string>
     <string name="wikipedia_section_support">Used by every model that has Wikipedia turned on. Defaults to English Wikipedia (https://en.wikipedia.org); accepts http:// or https:// MediaWiki addresses.</string>
     <string name="wikipedia_endpoint_label">Wikipedia endpoint</string>
     <string name="wikipedia_endpoint_hint">https://en.wikipedia.org</string>
@@ -532,9 +855,16 @@
     <string name="section_about">About</string>
     <string name="about_version">%1$s %2$s</string>
     <string name="about_open">About and licences</string>
-    <string name="about_summary">Runs language models on this phone. Chats, Markdown files and trusted certificates are stored encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model, which sends only its lookups to the configured Wikipedia endpoint (en.wikipedia.org by default).</string>
+    <string name="about_summary">Runs language models on this phone. Chats, Markdown files, trusted certificates, allowed web domains and any saved Brave Search API key are stored encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model (sending lookups to the configured Wikipedia endpoint, en.wikipedia.org by default), Brave Search is turned on for a model (sending only search queries you approve to api.search.brave.com), or Web fetch is turned on for a model (fetching web pages from allowed domains or addresses you approve).</string>
     <string name="about_models">Models in this build</string>
     <string name="about_no_models">This build contains no model.</string>
+    <string name="about_speech_models">Speech models in this build</string>
+    <string name="speech_model_name_whisper_base_en" translatable="false">Whisper base.en</string>
+    <string name="speech_model_description_whisper_base_en">Transcribes spoken English into text on this phone.</string>
+    <string name="speech_model_name_silero_vad" translatable="false">Silero VAD</string>
+    <string name="speech_model_description_silero_vad">Detects pauses between spoken sentences on this phone.</string>
+    <string name="speech_model_name_kokoro_82m" translatable="false">Kokoro-82M</string>
+    <string name="speech_model_description_kokoro_82m">Reads assistant replies aloud in English on this phone.</string>
     <string name="about_model_licence">Licence: %1$s</string>
     <string name="about_licence_not_stated">not stated yet</string>
     <string name="about_third_party">Open-source software and models</string>
@@ -544,4 +874,51 @@
     <!-- Settings: third-party notices. The notices themselves are the raw resource third_party_notices, which the build writes. -->
     <string name="third_party_notices_title">Third-party notices</string>
     <string name="third_party_notices_unavailable">The notices could not be read.</string>
+
+    <!-- Share app over USB (ADB host protocol) -->
+    <string name="usb_share_title">Share app over USB</string>
+    <string name="usb_share_intro">Installs a copy of Prose Plow directly onto another Android phone over a USB-C cable, with no computer and no internet connection.</string>
+    <string name="usb_share_prepare_heading">Prepare the other phone</string>
+    <string name="usb_share_step_1">1. On the other phone, open Settings -&gt; About phone and tap Build number 7 times to turn on Developer options.</string>
+    <string name="usb_share_step_2">2. Open Settings -&gt; System -&gt; Developer options and turn on USB debugging.</string>
+    <string name="usb_share_step_3">3. Unlock both phones and connect them with a USB-C cable.</string>
+    <string name="usb_share_step_4">4. When the other phone asks Allow USB debugging?, tap Allow.</string>
+    <string name="usb_share_what_heading">What to send</string>
+    <string name="usb_share_mode_app_only">App only (no personal data)</string>
+    <string name="usb_share_mode_app_only_support">Sends only this phone\'s installed Prose Plow app and bundled models (%1$s). None of your chats, files or keys are sent.</string>
+    <string name="usb_share_mode_app_only_unknown_size">Sends only this phone\'s installed Prose Plow app and bundled models. None of your chats, files or keys are sent.</string>
+    <string name="usb_share_attach_backup">Attach encrypted .proseplow backup</string>
+    <string name="usb_share_attach_backup_support">Optional: also copy an exported .proseplow backup file to the other phone\'s Downloads folder so it can be restored there.</string>
+    <string name="usb_share_mode_with_backup">App and encrypted backup</string>
+    <string name="usb_share_mode_with_backup_support">Sends Prose Plow (%1$s) and copies %2$s (%3$s) to Downloads on the other phone.</string>
+    <string name="usb_share_remove_backup">Remove</string>
+    <string name="usb_share_backup_invalid">Only a valid encrypted .proseplow backup file can be attached.</string>
+    <string name="usb_share_backup_io_error">Could not read that backup file.</string>
+    <string name="usb_share_device_heading">Connected phone</string>
+    <string name="usb_share_default_device_name">Connected Android phone</string>
+    <string name="usb_share_no_device">No phone with USB debugging detected. Connect the other phone with a USB-C cable, make sure USB debugging is on, and tap Refresh.</string>
+    <string name="usb_share_device_ready">Ready to install on %1$s</string>
+    <string name="usb_share_refresh">Refresh</string>
+    <string name="usb_share_install_action">Install on connected phone</string>
+    <string name="usb_share_stage_usb_permission">Allow USB access on this phone…</string>
+    <string name="usb_share_stage_adb_auth">Allow USB debugging on the other phone…</string>
+    <string name="usb_share_stage_adb_auth_hint">Check the other phone\'s screen and tap Allow on the Allow USB debugging? prompt.</string>
+    <string name="usb_share_stage_installing_apk">Installing Prose Plow on the other phone…</string>
+    <string name="usb_share_stage_committing">Finishing installation on the other phone. Confirm the install prompt on the other phone if asked…</string>
+    <string name="usb_share_stage_pushing_backup">Copying encrypted backup to Downloads…</string>
+    <string name="usb_share_progress_bytes">%1$s of %2$s (%3$d%%)</string>
+    <string name="usb_share_done_title">Installed on the other phone</string>
+    <string name="usb_share_done_app_only">Prose Plow is installed on the other phone. You can disconnect the USB cable and turn off USB debugging in Developer options on the other phone.</string>
+    <string name="usb_share_done_with_backup">Prose Plow is installed on the other phone, and %1$s was copied to its Downloads folder. Open Prose Plow on the other phone and choose Restore from backup to import it. You can disconnect the USB cable and turn off USB debugging in Developer options on the other phone.</string>
+    <string name="usb_share_done_action">Done</string>
+    <string name="usb_share_error_title">Could not finish USB transfer</string>
+    <string name="usb_share_error_usb_permission">USB access was not allowed on this phone.</string>
+    <string name="usb_share_error_unauthorized">USB debugging was not authorised on the other phone. Unlock the other phone, reconnect the cable, and tap Allow when asked.</string>
+    <string name="usb_share_error_signature">The other phone already has Prose Plow installed with a different signing key. Uninstall Prose Plow on the other phone first if you want to replace it with this build.</string>
+    <string name="usb_share_error_storage">The other phone does not have enough free storage space to install Prose Plow.</string>
+    <string name="usb_share_error_incompatible">The other phone is not compatible with this build (requires 64-bit ARM and Android 9 or later).</string>
+    <string name="usb_share_error_rejected">The other phone blocked or cancelled the USB installation. Check that Install via USB is allowed on the other phone and try again.</string>
+    <string name="usb_share_error_disconnected">The USB connection was interrupted. Check the USB-C cable and try again.</string>
+    <string name="usb_share_error_backup_push">Prose Plow was installed on the other phone, but the encrypted backup file could not be copied to Downloads.</string>
+    <string name="usb_share_error_generic">The USB transfer failed before installation finished. Check that USB debugging is on and try again.</string>
 </resources>

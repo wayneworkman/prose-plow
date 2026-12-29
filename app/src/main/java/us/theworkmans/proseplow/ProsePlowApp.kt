@@ -14,38 +14,57 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import us.theworkmans.proseplow.background.AndroidKeepAliveProbe
+import us.theworkmans.proseplow.background.AndroidMaintenanceSlot
 import us.theworkmans.proseplow.background.AndroidReadyNotice
+import us.theworkmans.proseplow.background.AndroidWakeupAlarmScheduler
+import us.theworkmans.proseplow.background.AnswerNotifications
 import us.theworkmans.proseplow.background.AnswerService
 import us.theworkmans.proseplow.background.AnswerWork
-import us.theworkmans.proseplow.background.AndroidMaintenanceSlot
 import us.theworkmans.proseplow.background.KeepAliveNotice
 import us.theworkmans.proseplow.background.KeepAliveSource
 import us.theworkmans.proseplow.background.MaintenanceHost
 import us.theworkmans.proseplow.background.MaintenanceSchedule
 import us.theworkmans.proseplow.background.MemoryPressure
+import us.theworkmans.proseplow.background.WakeupHost
+import us.theworkmans.proseplow.chat.AndroidAudioCaptureSource
+import us.theworkmans.proseplow.chat.AndroidAudioPlaybackSink
 import us.theworkmans.proseplow.chat.ChatController
+import us.theworkmans.proseplow.chat.VoicePermissionGate
 import us.theworkmans.proseplow.core.chat.Clock as MessageClock
 import us.theworkmans.proseplow.core.engine.ContextPolicy
 import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.engine.GenerationGate
 import us.theworkmans.proseplow.core.engine.InferenceEngine
 import us.theworkmans.proseplow.core.engine.LlamaEngine
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
+import us.theworkmans.proseplow.core.speech.SpeechEngineFactory
+import us.theworkmans.proseplow.core.speech.TtsEngineFactory
 import us.theworkmans.proseplow.core.terms.Terms
 import us.theworkmans.proseplow.core.terms.TermsFlow
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
+import us.theworkmans.proseplow.data.AppSettings
+import us.theworkmans.proseplow.data.ArmedJobStagingStore
+import us.theworkmans.proseplow.data.ArmedScheduleStore
+import us.theworkmans.proseplow.data.BackupBundle
 import us.theworkmans.proseplow.data.BuildIdentity
 import us.theworkmans.proseplow.data.ExpiredFiles
 import us.theworkmans.proseplow.data.FreeSpace
 import us.theworkmans.proseplow.data.ModelMemoryFiles
 import us.theworkmans.proseplow.data.ModelMemoryPlatform
 import us.theworkmans.proseplow.data.ModelMemorySupport
+import us.theworkmans.proseplow.data.PendingInboxStore
+import us.theworkmans.proseplow.data.TimerAlarmRegistrar
 import us.theworkmans.proseplow.llama.NativeEngine
+import us.theworkmans.proseplow.network.BraveSearchHttpClient
+import us.theworkmans.proseplow.network.WebFetchHttpClient
 import us.theworkmans.proseplow.network.WikipediaHttpClient
 import us.theworkmans.proseplow.security.AndroidKeyVault
 import us.theworkmans.proseplow.security.AppFiles
 import us.theworkmans.proseplow.security.AppLock
+import us.theworkmans.proseplow.security.Argon2id
 import us.theworkmans.proseplow.security.BiometricStatus
 import us.theworkmans.proseplow.security.Clock
 import us.theworkmans.proseplow.security.LockConfigStore
@@ -56,7 +75,13 @@ import us.theworkmans.proseplow.security.MakesWay
 import us.theworkmans.proseplow.security.Pbkdf2
 import us.theworkmans.proseplow.security.ScreenshotAllowance
 import us.theworkmans.proseplow.security.TrustedClock
+import us.theworkmans.proseplow.settings.AndroidRuntimePermissionPlatform
+import us.theworkmans.proseplow.settings.ManagedPermissionId
+import us.theworkmans.proseplow.settings.PermissionsViewModel
 import us.theworkmans.proseplow.terms.TermsText
+import us.theworkmans.proseplow.ui.LocalNetworkPermission
+import us.theworkmans.proseplow.usb.AndroidUsbHostPlatform
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -68,7 +93,7 @@ import java.util.concurrent.atomic.AtomicReference
  * one other thing that creates it ([startMaintenance]): a process the platform started for that
  * job has the lock start as any start does, and ends when the job is done.
  */
-class ProsePlowApp : Application(), KeepAliveSource, MaintenanceHost {
+class ProsePlowApp : Application(), KeepAliveSource, MaintenanceHost, WakeupHost {
     /** What Android has said about memory being short; see [MemoryPressure]. It exists without the container. */
     val memoryPressure = MemoryPressure { SystemClock.elapsedRealtime() }
 
@@ -82,7 +107,12 @@ class ProsePlowApp : Application(), KeepAliveSource, MaintenanceHost {
         get() = if (lazyContainer.isInitialized()) container.answerWork.notice else null
 
     override fun onKeepAlive(running: Boolean) {
-        if (lazyContainer.isInitialized()) container.answerWork.onKeepAlive(running)
+        if (lazyContainer.isInitialized()) {
+            if (running && AnswerNotifications.canPost(this)) {
+                container.recordNotificationPosted()
+            }
+            container.answerWork.onKeepAlive(running)
+        }
     }
 
     override fun onKeepAliveRefused() {
@@ -97,6 +127,26 @@ class ProsePlowApp : Application(), KeepAliveSource, MaintenanceHost {
     override fun startMaintenance(onFinished: (release: () -> Unit) -> Unit): Job {
         val startedForIt = !lazyContainer.isInitialized()
         return container.appLock.startMaintenance(startedForIt, onFinished)
+    }
+
+    override fun onWakeupAlarm(jobId: String, onHandedOff: () -> Unit) {
+        container.wakeupRunner.enqueueAlarm(jobId, onHandedOff)
+    }
+
+    override fun onWakeupBootCompleted(onFinished: () -> Unit) {
+        if (!lazyContainer.isInitialized() && !File(filesDir, "armed-jobs/${ArmedScheduleStore.FILE_NAME}").isFile) {
+            onFinished()
+            return
+        }
+        container.wakeupRunner.rescheduleOnBoot(onFinished)
+    }
+
+    override fun onWakeupTimeChanged(onFinished: () -> Unit) {
+        if (!lazyContainer.isInitialized() && !File(filesDir, "armed-jobs/${ArmedScheduleStore.FILE_NAME}").isFile) {
+            onFinished()
+            return
+        }
+        container.wakeupRunner.rescheduleOnTimeChange(onFinished)
     }
 
     override fun onCreate() {
@@ -154,7 +204,9 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
      * The files of the model's saved memory, one object for the process: its deletions, by
      * whichever session or by the lock's clean-up, stop every save that began before them.
      */
-    private val modelMemory = ModelMemoryFiles(layout.modelMemory, layout.sessions)
+    private val modelMemory = ModelMemoryFiles(layout.modelMemory, layout.sessions, layout.pinnedSessions)
+
+    private val maintenanceSchedule = MaintenanceSchedule(AndroidMaintenanceSlot(app))
 
     /**
      * What the store of the model's saved memory needs of Android, made afresh at every unlock;
@@ -224,23 +276,68 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
     /** Everything Android has to do for the window policy; see [ScreenSecurity]. */
     val screenSecurity = ScreenSecurity(app)
 
+    /** On-device Silero VAD + Whisper `base.en` speech factory sharing the process generation gate. */
+    private val speechFactory: SpeechEngineFactory by lazy {
+        NativeEngine.speechFactory(app, gate = generationGate)
+    }
+
+    /** On-device Kokoro-82M English TTS factory sharing the process generation gate. */
+    private val ttsFactory: TtsEngineFactory by lazy {
+        NativeEngine.ttsFactory(app, gate = generationGate)
+    }
+
+    private val liveSession = AtomicReference<AppSession?>(null)
+
+    /** Process-scoped runtime permission probe and immediate on-kill self-revocation gate. */
+    val permissionPlatform = AndroidRuntimePermissionPlatform(
+        context = app,
+        clearReadyNotification = { AnswerNotifications.clearReady(app) },
+        stopActiveVoiceInput = { liveSession.get()?.stopVoiceInputImmediately() },
+        rescheduleActiveTimers = {
+            val active = liveSession.get()
+            active?.timerStore?.rescheduleAllAlarms()
+            active?.scheduleStore?.rescheduleAllAlarms()
+        },
+    )
+
+    private val keyVault = AndroidKeyVault()
+    private val armedScheduleStore = ArmedScheduleStore(layout.armedJobs)
+    private val armedJobStagingStore = ArmedJobStagingStore(layout.armedJobs, keyVault, armedScheduleStore)
+    private val pendingInboxStore = PendingInboxStore(layout.pendingInbox, DataLayout::pendingInboxPurpose)
+    private val androidAlarmScheduler = AndroidWakeupAlarmScheduler(app, allowsExactInApp = permissionPlatform::allowsExactAlarms)
+    private val timerAlarmRegistrar = object : TimerAlarmRegistrar {
+        override fun canScheduleExactAlarms(): Boolean = androidAlarmScheduler.canScheduleExactAlarms()
+        override fun schedule(jobId: String, fireAtWallMillis: Long) = androidAlarmScheduler.schedule(jobId, fireAtWallMillis)
+        override fun cancel(jobId: String) = androidAlarmScheduler.cancel(jobId)
+    }
+
+    /** Records a last-used timestamp for `"notifications"` while an unlocked session is open. */
+    fun recordNotificationPosted() {
+        liveSession.get()?.recordPermissionUsed(AppSettings.PERMISSION_NOTIFICATIONS)
+    }
+
     /**
      * What keeps the process alive while an answer is written out of sight, and says when one is
      * ready; see [AnswerWork]. It holds nothing of any answer.
      */
     val answerWork = AnswerWork(keepAlive = { AnswerService.start(app) }, readyNotice = AndroidReadyNotice(app), probe = AndroidKeepAliveProbe(app))
 
+    private val wakeupRunnerRef = AtomicReference<WakeupRunner?>(null)
+
     val appLock: AppLock<AppSession> = AppLock(
         manager = LockManager(
             store = LockConfigStore(files.lockConfig),
             // Loads the Android Keystore lazily, on the lock's I/O thread: a key store that fails
             // to load shows the lock's error screen (Try again / Reset) instead of crashing.
-            vault = AndroidKeyVault(),
+            vault = keyVault,
             clock = clock,
             encryptedDataExists = files::encryptedDataExists,
             trustedClock = trustedClock,
             stretchKey = { password, salt, iterations, length ->
                 NativeEngine.pbkdf2HmacSha256(password, salt, iterations, length, Pbkdf2::hmacSha256)
+            },
+            stretchBackupKey = { password, salt, memoryKiB, iterations, parallelism, length ->
+                NativeEngine.argon2id(password, salt, memoryKiB, iterations, parallelism, length, Argon2id::derive)
             },
         ),
         files = files,
@@ -248,11 +345,28 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
         // The models offered are the ones whose files this build really carries, asked at every unlock.
         openSession = { cipher, copies ->
             val openedSession = AtomicReference<AppSession?>(null)
+            val recordLocalNetworkUsed: () -> Unit = {
+                if (Build.VERSION.SDK_INT >= LocalNetworkPermission.ANDROID_17_API && LocalNetworkPermission.isGranted(app)) {
+                    openedSession.get()?.recordPermissionUsed(AppSettings.PERMISSION_LOCAL_NETWORK)
+                }
+            }
             val wikipediaClient = WikipediaHttpClient(
                 ioDispatcher = Dispatchers.IO,
                 endpoint = { openedSession.get()?.wikipediaEndpoint() ?: WikipediaEndpoint.DEFAULT },
                 contactEmail = { openedSession.get()?.wikipediaContactEmail() },
                 trustedCertificates = { openedSession.get()?.trustedCertificates().orEmpty() },
+                localNetworkAllowed = { LocalNetworkPermission.isGranted(app) },
+                onLocalNetworkUsed = recordLocalNetworkUsed,
+            )
+            val braveSearchClient = BraveSearchHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                apiKey = { openedSession.get()?.braveApiKeyStore ?: BraveApiKeyProvider.None },
+            )
+            val webFetchClient = WebFetchHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                trustedCertificates = { openedSession.get()?.trustedCertificates().orEmpty() },
+                localNetworkAllowed = { LocalNetworkPermission.isGranted(app) },
+                onLocalNetworkUsed = recordLocalNetworkUsed,
             )
             AppSession(
                 cipher, layout, engine, NativeEngine.availableModels(app),
@@ -260,14 +374,54 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
                 answerEvents = answerWork,
                 contextLimits = contextLimits,
                 expiryIntervalMillis = ChatController.EXPIRY_INTERVAL_MILLIS,
-                lockedMessageLifetimeDays = copies.messageLifetimeDays,
+                lockedMessageLifetimeHours = copies.messageLifetimeHours,
                 lockedKeepModelMemory = copies.keepModelMemory,
                 memoryFiles = modelMemory,
                 memoryPlatform = modelMemoryPlatform(),
                 wikipediaTransport = wikipediaClient,
                 wikipediaTransportFactory = wikipediaClient,
                 certificateFetcher = wikipediaClient,
-            ).also { openedSession.set(it) }
+                braveSearchTransport = braveSearchClient,
+                webFetchTransport = webFetchClient,
+                lockedPinnedLifetimeHours = copies.pinnedLifetimeHours,
+                speechFactory = speechFactory,
+                audioCaptureSource = AndroidAudioCaptureSource(),
+                voicePermissionGate = object : VoicePermissionGate {
+                    override val isOsPermissionGranted: Boolean
+                        get() = permissionPlatform.isOsPermissionGranted(ManagedPermissionId.MICROPHONE)
+                    override val isRemovedWhenLocked: Boolean
+                        get() = permissionPlatform.isPendingKillRevocation(ManagedPermissionId.MICROPHONE)
+                    override val isBlockedInApp: Boolean
+                        get() = !permissionPlatform.allowsMicrophone() && !permissionPlatform.isPendingKillRevocation(ManagedPermissionId.MICROPHONE)
+                    override fun ensureRevokeOnKillRegistered() = permissionPlatform.ensureMicrophoneRevokeOnKill()
+                },
+                onWatchVoiceScreenOff = screenSecurity::setVoiceScreenOffListener,
+                ttsFactory = ttsFactory,
+                audioPlaybackSink = AndroidAudioPlaybackSink(app),
+                onWatchVoiceOutputScreenOff = screenSecurity::setVoiceOutputScreenOffListener,
+                speechModels = NativeEngine.availableSpeechModels(app),
+                onClosing = { liveSession.compareAndSet(openedSession.get(), null) },
+                keyVault = keyVault,
+                armedScheduleStore = armedScheduleStore,
+                armedJobStagingStore = armedJobStagingStore,
+                alarmRegistrar = timerAlarmRegistrar,
+                monotonicMillis = clock::elapsedMillis,
+                isExternalEngineActive = { wakeupRunnerRef.get()?.isLockedRunActive?.value == true },
+                awaitExternalEngineIdle = { wakeupRunnerRef.get()?.awaitLockedRunIdle() },
+                wallClockMillis = clock::wallMillis,
+                usbHostPlatform = AndroidUsbHostPlatform(app),
+                cacheDir = files.cacheDir,
+                onSettingsOpened = { loadedSettings ->
+                    PermissionsViewModel.syncPlatformOnSettingsOpened(permissionPlatform, loadedSettings)
+                },
+            ).also { session ->
+                openedSession.set(session)
+                liveSession.set(session)
+                if (session.hasPendingInboxItems()) {
+                    session.ingestPendingInboxAsync()
+                }
+                PermissionsViewModel.migrateSessionPermissionsOnOpen(permissionPlatform, session.settings)
+            }
         },
         biometricStatus = {
             // Only "none enrolled" removes fingerprint unlock; NO_HARDWARE, HW_UNAVAILABLE,
@@ -290,11 +444,79 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
             override fun carryOn() = generationGate.open()
         },
         // What has expired is deleted at every start of the lock, before anything can be unlocked.
-        expiredData = ExpiredFiles(layout.sessions, layout.kept, layout.sessionIndex, modelMemory),
-        maintenanceScheduling = MaintenanceScheduling(MaintenanceSchedule(AndroidMaintenanceSlot(app))::apply),
+        expiredData = ExpiredFiles(
+            layout.sessions,
+            layout.kept,
+            layout.sessionIndex,
+            modelMemory,
+            layout.pinnedSessions,
+            layout.pendingInbox,
+            layout.armedJobs,
+        ),
+        maintenanceScheduling = object : MaintenanceScheduling {
+            override fun apply(enabled: Boolean, lifetimeHours: Int) =
+                maintenanceSchedule.apply(enabled, lifetimeHours)
+
+            override fun apply(enabled: Boolean, lifetimeHours: Int, pinnedLifetimeHours: Int) =
+                maintenanceSchedule.apply(enabled, lifetimeHours, pinnedLifetimeHours)
+        },
         // The terms this build asks for, before the set-up and before the lock screen.
         termsVersion = Terms.TERMS_VERSION,
+        onBeforeReset = {
+            wakeupRunnerRef.get()?.pauseAndAwaitIdle()
+            for (entry in armedScheduleStore.read().entries) {
+                timerAlarmRegistrar.cancel(entry.jobId)
+            }
+        },
+        onAfterReset = {
+            wakeupRunnerRef.get()?.resumeAfterReset()
+        },
+        backupArchive = BackupBundle(files),
+        appVersionCode = BuildConfig.VERSION_CODE.toLong(),
     )
+
+    /** Background countdown wakeup executor shared across unlocked and locked states. */
+    val wakeupRunner: WakeupRunner = WakeupRunner(
+        lockConfigStore = LockConfigStore(files.lockConfig),
+        scheduleStore = armedScheduleStore,
+        stagingStore = armedJobStagingStore,
+        pendingInboxStore = pendingInboxStore,
+        alarmRegistrar = timerAlarmRegistrar,
+        engine = engine,
+        availableModels = { NativeEngine.availableModels(app) },
+        clock = clock,
+        trustedNowMillis = trustedClock::nowMillis,
+        liveSession = liveSession::get,
+        awaitForegroundIdle = {
+            while (true) {
+                if (appLock.sessionEnding.value) {
+                    appLock.sessionEnding.first { !it }
+                    continue
+                }
+                val current = liveSession.get()
+                if (current != null && current.hasUnfinishedWork()) {
+                    current.awaitWorkFinished()
+                    continue
+                }
+                break
+            }
+        },
+        acquireProcessHold = appLock::acquireBackgroundHold,
+        onKeepAliveActive = answerWork::onWakeupRunning,
+        onNotifyReady = answerWork::notifyBackgroundReplyReady,
+        awaitKeepAliveHandoff = answerWork::awaitKeepAliveHandoff,
+        mainDispatcher = Dispatchers.Main.immediate,
+        ioDispatcher = Dispatchers.IO,
+        lockedWikipediaTransport = { targetEndpoint, pinnedCerts ->
+            WikipediaHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                endpoint = { targetEndpoint },
+                contactEmail = { null },
+                trustedCertificates = { pinnedCerts },
+                localNetworkAllowed = { LocalNetworkPermission.isGranted(app) },
+            )
+        },
+    ).also { wakeupRunnerRef.set(it) }
 
     /**
      * Where the person stands in the terms flow, for the life of the process: it survives a
@@ -320,6 +542,21 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
         // answer a close that waits to hear whether it runs.
         answerWork.whenKeepAliveEnds(appLock::onKeepAliveEnded)
         answerWork.whenKeepAliveStarts(appLock::onKeepAliveStarted)
+        AnswerNotifications.configureHooks(
+            allowsPosting = permissionPlatform::allowsAppNotifications,
+            onPosted = ::recordNotificationPosted,
+        )
+        CoroutineScope(Dispatchers.Main.immediate).launch {
+            var seenResets = appLock.resets.value
+            appLock.resets.collect { count ->
+                if (count != seenResets) {
+                    permissionPlatform.onPre33NotificationsBlockedInApp(false)
+                    permissionPlatform.onPre33MicrophoneBlockedInApp(false)
+                    permissionPlatform.onExactAlarmsBlockedInApp(false)
+                }
+                seenResets = count
+            }
+        }
         // The place in the terms flow is not kept past the flow: once it is agreed to (or the
         // app is anywhere else), the next time it is shown it starts at the first statement.
         CoroutineScope(Dispatchers.Main.immediate).launch {

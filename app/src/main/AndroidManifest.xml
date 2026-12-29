@@ -2,15 +2,22 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- The seven permissions below are everything the app asks for: four let an answer be finished
-         while the app is not on screen, one keeps the background maintenance job scheduled across
-         restarts of the phone, INTERNET is used solely by network/WikipediaHttpClient.kt when a
-         model's Wikipedia tool is switched on (off by default; confined to the configured MediaWiki
-         endpoint, defaulting to https://en.wikipedia.org) or when inspecting a TLS certificate in
-         Settings, and ACCESS_LOCAL_NETWORK lets Android 17 reach a user-configured local-network
-         MediaWiki server when granted. Together with the few that libraries merge in they are held
-         to an allow-list by the verify*Manifest tasks in app/build.gradle.kts, which fail the build
-         on anything else. -->
+    <!-- The nine permissions below are everything the app asks for: four let an answer or
+         countdown/scheduled wakeup be finished while the app is not on screen, one keeps the
+         background maintenance job scheduled and lets armed countdown timer and recurring schedule
+         wakeup alarms be re-registered across restarts of the phone, SCHEDULE_EXACT_ALARM lets
+         countdown wakeup timers and recurring schedules fire punctually (falling back
+         gracefully to inexact idle-safe alarms when unavailable or revoked), INTERNET is used
+         solely by network/WikipediaHttpClient.kt (when a model's Wikipedia tool is switched on or
+         when inspecting a TLS certificate in Settings), network/BraveSearchHttpClient.kt (pinned to
+         https://api.search.brave.com when a model's Brave Search tool is switched on and the user
+         approves the query, or when testing the API key in Settings) and
+         network/WebFetchHttpClient.kt, ACCESS_LOCAL_NETWORK lets Android 17 reach a
+         user-configured local-network endpoint when granted, and RECORD_AUDIO is requested only
+         when the user taps the voice-input microphone button and queued for OS self-revocation on
+         process exit on Android 13 and later. Together with the three that libraries merge in
+         (twelve entries in all) they are held to an allow-list by the verify*Manifest tasks in
+         app/build.gradle.kts, which fail the build on anything else. -->
 
     <!-- The answer service: a foreground service, of the "special use" type on Android 14 and
          later (see the service below). -->
@@ -21,18 +28,36 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The processor stays awake while an answer is written with the screen off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- The background maintenance job is kept across restarts of the phone (JobInfo's
-         setPersisted), which Android allows only with this. No receiver of the app listens for the
-         boot: the platform's job scheduler does. Used only while "Background maintenance" is on;
-         with it off the job is cancelled. -->
+    <!-- Keeps the background maintenance job across restarts of the phone (JobInfo.setPersisted)
+         and lets the non-exported WakeupBootReceiver re-register armed countdown timer and
+         recurring schedule alarms when files/armed-jobs/schedule.json exists (doing nothing on
+         boot otherwise). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <!-- Used solely by network/WikipediaHttpClient.kt for MediaWiki API GET requests to the
-         configured Wikipedia endpoint while a model's Wikipedia tool is turned on (off by default),
-         and for user-initiated TLS certificate inspection in Trusted certificates. -->
+    <!-- Used solely by network/WikipediaHttpClient.kt (configured MediaWiki endpoint and
+         user-initiated TLS certificate inspection), network/BraveSearchHttpClient.kt
+         (https://api.search.brave.com/res/v1/web/search when Brave Search is enabled and approved
+         by the user, or when testing the API key in Settings) and network/WebFetchHttpClient.kt
+         (when Web fetch is enabled and the target URL satisfies Allowed domains and URL provenance,
+         or is explicitly approved by the user). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Android 17 runtime permission requested only when the user configures or inspects a
          local-network (Wi-Fi / LAN) MediaWiki endpoint or TLS certificate. -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- Requested only when the user taps the voice-input microphone button; audio stays in RAM
+         only, is wiped after each speech segment, and on Android 13+ is queued for automatic OS
+         self-revocation whenever the locked app ends its process. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Punctual background countdown timer and recurring schedule wakeups via
+         AlarmManager.setExactAndAllowWhileIdle; when denied or revoked on Android 12+, alarms fall
+         back gracefully to AlarmManager.setAndAllowWhileIdle. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <!-- Optional USB Host capability for unlocked phone-to-phone APK sharing over a USB-C cable
+         via UsbManager bulk endpoints; adds zero manifest permissions and does not restrict
+         devices without USB OTG support. -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
 
     <application
         android:name=".ProsePlowApp"
@@ -83,6 +108,31 @@
             android:name=".background.MaintenanceJobService"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Non-exported alarm receiver triggered only by the app's own immutable PendingIntent
+             when an armed countdown timer or recurring schedule wakeup fires. -->
+        <receiver
+            android:name=".background.WakeupAlarmReceiver"
+            android:exported="false" />
+
+        <!-- Non-exported USB permission receiver triggered only by the app's own explicit
+             PendingIntent when UsbManager.requestPermission finishes during unlocked USB sharing. -->
+        <receiver
+            android:name=".usb.UsbPermissionReceiver"
+            android:exported="false" />
+
+        <!-- Non-exported boot and time-change receiver that re-registers remaining armed wakeup
+             alarms from the minimal unencrypted schedule index across phone restarts and clock or
+             time-zone changes. -->
+        <receiver
+            android:name=".background.WakeupBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Privacy: androidx.emoji2 (pulled in by Compose) registers EmojiCompatInitializer, which
              asks the Google Play Services downloadable-fonts provider for an emoji font and can

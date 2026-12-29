@@ -87,7 +87,7 @@ fun TrustedCertificatesScreen(
     val localNetworkLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        val hasPermission = granted || LocalNetworkPermission.isGranted(context)
+        val hasPermission = (granted && !LocalNetworkPermission.isRemovedUntilKill()) || LocalNetworkPermission.isGranted(context)
         localNetworkGranted = hasPermission
         val target = (CertificateTarget.parse(viewModel.addressInput) as? CertificateTarget.Parsed.Valid)?.target
         if (hasPermission || target?.usesLocalNetwork != true) {
@@ -101,7 +101,13 @@ fun TrustedCertificatesScreen(
         val needsPrompt = !LocalNetworkPermission.isGranted(context) &&
             parsed is CertificateTarget.Parsed.Valid &&
             !parsed.target.host.equals("en.wikipedia.org", ignoreCase = true)
-        if (needsPrompt) {
+        if (needsPrompt && LocalNetworkPermission.isRemovedUntilKill()) {
+            if (parsed.target.usesLocalNetwork) {
+                viewModel.onLocalNetworkDenied()
+            } else {
+                viewModel.fetchCertificate()
+            }
+        } else if (needsPrompt) {
             localNetworkLauncher.launch(LocalNetworkPermission.PERMISSION)
         } else {
             viewModel.fetchCertificate()

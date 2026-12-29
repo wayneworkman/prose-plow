@@ -133,17 +133,21 @@ class MandatoryLockTest {
                 "highestKeyGeneration",
                 "fingerprintPeriodSeconds",
                 "fingerprintPeriodStart",
-                "messageLifetimeDays",
+                "messageLifetimeHours",
+                "pinnedLifetimeHours",
                 "trustedTime",
                 "backgroundMaintenance",
                 "keepModelMemory",
                 "acceptedTermsVersion",
                 "acceptedTerms",
+                "inboxPublicKey",
             ),
             stored.keys,
         )
+        assertEquals("0", stored.getValue("pinnedLifetimeHours").toString())
         assertEquals("a set-up without terms records none", "0", stored.getValue("acceptedTermsVersion").toString())
         assertEquals(JsonNull, stored.getValue("acceptedTerms"))
+        assertEquals(JsonNull, stored.getValue("inboxPublicKey"))
         assertEquals("the copy of the memory switch is on until a session says otherwise", "true", stored.getValue("keepModelMemory").toString())
         assertEquals("1", stored.getValue("version").toString())
         assertEquals(setOf("kdf", "salt", "iterations", "wrappedKey", "bindingGeneration"), stored.getValue("passphrase").jsonObject.keys)

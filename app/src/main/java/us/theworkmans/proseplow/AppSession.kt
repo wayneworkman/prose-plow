@@ -17,23 +17,49 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import us.theworkmans.proseplow.background.AnswerEvents
+import us.theworkmans.proseplow.chat.AudioCaptureSource
+import us.theworkmans.proseplow.chat.AudioPlaybackSink
 import us.theworkmans.proseplow.chat.ChatController
 import us.theworkmans.proseplow.chat.ModelRequestSettings
+import us.theworkmans.proseplow.chat.OpenChat
+import us.theworkmans.proseplow.chat.VoiceInputController
+import us.theworkmans.proseplow.chat.VoiceOutputController
+import us.theworkmans.proseplow.chat.VoicePermissionGate
+import us.theworkmans.proseplow.core.brave.BraveSearchDecision
+import us.theworkmans.proseplow.core.brave.BraveSearchService
+import us.theworkmans.proseplow.core.brave.BraveSearchTools
+import us.theworkmans.proseplow.core.brave.BraveSearchTransport
 import us.theworkmans.proseplow.core.chat.Clock
 import us.theworkmans.proseplow.core.chat.IdSource
 import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.chat.RandomIds
 import us.theworkmans.proseplow.core.chat.SystemClock
 import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.engine.EngineState
 import us.theworkmans.proseplow.core.engine.InferenceEngine
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechEngineFactory
+import us.theworkmans.proseplow.core.speech.SpeechModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechModels
+import us.theworkmans.proseplow.core.speech.TtsEngineFactory
+import us.theworkmans.proseplow.core.speech.VoiceDraftAppender
 import us.theworkmans.proseplow.core.tools.MarkdownTools
 import us.theworkmans.proseplow.core.tools.ModelTools
+import us.theworkmans.proseplow.core.tools.ScheduleTools
 import us.theworkmans.proseplow.core.tools.SessionToolExecutor
+import us.theworkmans.proseplow.core.tools.StopwatchBook
+import us.theworkmans.proseplow.core.tools.TimerTools
+import us.theworkmans.proseplow.core.usb.PpbBackupValidator
+import us.theworkmans.proseplow.core.web.WebFetchDecision
+import us.theworkmans.proseplow.core.web.WebFetchService
+import us.theworkmans.proseplow.core.web.WebFetchTools
+import us.theworkmans.proseplow.core.web.WebFetchTransport
 import us.theworkmans.proseplow.core.wikipedia.CertificateFetcher
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
@@ -41,26 +67,48 @@ import us.theworkmans.proseplow.core.wikipedia.WikipediaService
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTools
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransport
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransportFactory
+import us.theworkmans.proseplow.data.AppSettings
+import us.theworkmans.proseplow.data.ArmedJobStagingStore
+import us.theworkmans.proseplow.data.ArmedScheduleStore
+import us.theworkmans.proseplow.data.BraveApiKeyStore
 import us.theworkmans.proseplow.data.CoalescingWriter
+import us.theworkmans.proseplow.data.InboxKeyStore
 import us.theworkmans.proseplow.data.MarkdownFileStore
 import us.theworkmans.proseplow.data.MemoryStore
 import us.theworkmans.proseplow.data.ModelMemoryFiles
 import us.theworkmans.proseplow.data.ModelMemoryPlatform
+import us.theworkmans.proseplow.data.PendingInboxStore
 import us.theworkmans.proseplow.data.SealedDirectory
 import us.theworkmans.proseplow.data.SealedFile
 import us.theworkmans.proseplow.data.SealedStreamFile
+import us.theworkmans.proseplow.data.ScheduleStore
 import us.theworkmans.proseplow.data.SessionStore
 import us.theworkmans.proseplow.data.SettingsStore
+import us.theworkmans.proseplow.data.TimerAlarmRegistrar
+import us.theworkmans.proseplow.data.TimerStore
 import us.theworkmans.proseplow.data.TrustedCertificateStore
 import us.theworkmans.proseplow.lock.MessageLifetimeSetting
 import us.theworkmans.proseplow.lock.ModelMemorySetting
 import us.theworkmans.proseplow.security.AppFiles
 import us.theworkmans.proseplow.security.DataCipher
+import us.theworkmans.proseplow.security.KeyId
+import us.theworkmans.proseplow.security.KeyUnavailableException
+import us.theworkmans.proseplow.security.KeyVault
 import us.theworkmans.proseplow.security.Purposes
 import us.theworkmans.proseplow.security.SessionClose
+import us.theworkmans.proseplow.security.UndecryptableException
 import us.theworkmans.proseplow.security.UnlockedSession
+import us.theworkmans.proseplow.usb.UsbHostPlatform
+import us.theworkmans.proseplow.usb.UsbShareController
 import java.io.File
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Where the stores of an unlocked session keep their files, and the purposes they seal them
@@ -71,8 +119,15 @@ class DataLayout(files: AppFiles) {
     /** The settings, one blob sealed with [SETTINGS_PURPOSE]. */
     val settings = File(files.filesDir, "settings.enc")
 
-    /** The chat sessions, one `<id>.enc` file each, sealed with [sessionPurpose]. */
+    /** The unpinned chat sessions, one `<id>.enc` file each, sealed with [sessionPurpose]. */
     val sessions = File(files.filesDir, "sessions")
+
+    /**
+     * The pinned chat sessions, one `<id>.enc` file each, sealed with [sessionPurpose] so they
+     * share the same authenticated purpose as [sessions] while locked expiry ([us.theworkmans.proseplow.data.ExpiredFiles])
+     * can distinguish them without the data key.
+     */
+    val pinnedSessions = File(files.filesDir, "pinned-sessions")
 
     /** The list of chat sessions, one blob sealed with [SESSION_INDEX_PURPOSE]. */
     val sessionIndex = File(files.filesDir, "session-index.enc")
@@ -99,15 +154,39 @@ class DataLayout(files: AppFiles) {
     /** User-trusted TLS leaf certificates pinned by `host:port`, one blob sealed with [TRUSTED_CERTIFICATES_PURPOSE]. */
     val trustedCertificates = File(files.filesDir, "trusted-certs.enc")
 
+    /** User's Brave Search API subscription token, one zeroable blob sealed with [BRAVE_KEY_PURPOSE]. */
+    val braveKey = File(files.filesDir, "brave-key.enc")
+
+    /** NIST P-256 private keypair record for locked drop-box ingestion, sealed with [INBOX_PRIV_PURPOSE]. */
+    val inboxPrivateKey = File(files.filesDir, "inbox-priv.enc")
+
+    /** Active countdown wakeup timers, one blob sealed with [TIMERS_PURPOSE]. */
+    val timers = File(files.filesDir, "timers.enc")
+
+    /** Saved recurring background prompt schedules, one blob sealed with [SCHEDULES_PURPOSE]. */
+    val schedules = File(files.filesDir, "schedules.enc")
+
+    /** Per-job Keystore-sealed wakeup bundles (`<jobId>.enc`) and unencrypted minimal `schedule.json`. */
+    val armedJobs = File(files.filesDir, "armed-jobs")
+
+    /** Public-key sealed 16 KiB-padded wakeup outputs (`<id>.enc`) awaiting ingestion on unlock. */
+    val pendingInbox = File(files.filesDir, "pending-inbox")
+
     companion object {
         val SETTINGS_PURPOSE = Purposes.of("settings")
         val SESSION_INDEX_PURPOSE = Purposes.of("session-index")
         val NOTE_INDEX_PURPOSE = Purposes.of("note-index")
         val TRUSTED_CERTIFICATES_PURPOSE = Purposes.of("trusted-certs")
+        val BRAVE_KEY_PURPOSE = Purposes.of("brave-key")
+        val INBOX_PRIV_PURPOSE = Purposes.of("inbox-priv")
+        val TIMERS_PURPOSE = Purposes.of("timers")
+        val SCHEDULES_PURPOSE = Purposes.of("schedules")
 
         fun sessionPurpose(id: String) = Purposes.of("session", id)
 
         fun notePurpose(id: String) = Purposes.of("note", id)
+
+        fun pendingInboxPurpose(id: String) = Purposes.of("pending-inbox", id)
     }
 }
 
@@ -139,9 +218,9 @@ class DataLayout(files: AppFiles) {
  *   with plenty of memory.
  * @param clock the time messages are dated and aged by: the trusted time of the lock, so that a
  *   date set back on the phone neither stamps nor keeps a message.
- * @param expiryIntervalMillis how often expired messages are looked for while the session lives:
+ * @param expiryIntervalMillis how often expired chats are looked for while the session lives:
  *   [ChatController.EXPIRY_INTERVAL_MILLIS] in the app, none unless a unit test asks for it.
- * @param lockedMessageLifetimeDays the readable copy of how long messages are kept, as the lock
+ * @param lockedMessageLifetimeHours the readable copy of how long chats are kept, as the lock
  *   holds it when it opens the session. It is the limit whenever the settings do not say one
  *   that could be read ([SettingsStore.open]), so that a settings file that cannot be read never
  *   makes the default delete what the user chose to keep.
@@ -177,14 +256,47 @@ class AppSession(
     private val answerEvents: AnswerEvents = AnswerEvents.None,
     val contextLimits: DeviceContextLimits = DeviceContextLimits(),
     expiryIntervalMillis: Long? = null,
-    lockedMessageLifetimeDays: Int? = null,
+    lockedMessageLifetimeHours: Int? = null,
     lockedKeepModelMemory: Boolean? = null,
-    val memoryFiles: ModelMemoryFiles = ModelMemoryFiles(layout.modelMemory, layout.sessions),
+    val memoryFiles: ModelMemoryFiles = ModelMemoryFiles(layout.modelMemory, layout.sessions, layout.pinnedSessions),
     memoryPlatform: ModelMemoryPlatform? = null,
     memorySaveBoundMillis: Long = MEMORY_SAVE_BOUND_MILLIS,
     wikipediaTransport: WikipediaTransport = WikipediaTransport { throw IOException("Wikipedia transport unavailable") },
     val wikipediaTransportFactory: WikipediaTransportFactory = WikipediaTransportFactory { wikipediaTransport },
     val certificateFetcher: CertificateFetcher = CertificateFetcher { throw IOException("Certificate fetcher unavailable") },
+    val braveSearchTransport: BraveSearchTransport = BraveSearchTransport { throw IOException("Brave Search transport unavailable") },
+    val webFetchTransport: WebFetchTransport = WebFetchTransport { throw IOException("Web fetch transport unavailable") },
+    lockedPinnedLifetimeHours: Int? = null,
+    speechFactory: SpeechEngineFactory = SpeechEngineFactory.Unavailable,
+    audioCaptureSource: AudioCaptureSource = AudioCaptureSource.Unavailable,
+    voicePermissionGate: VoicePermissionGate = NoVoicePermissionGate,
+    onWatchVoiceScreenOff: ((() -> Unit)?) -> Unit = {},
+    ttsFactory: TtsEngineFactory = TtsEngineFactory.Unavailable,
+    audioPlaybackSink: AudioPlaybackSink = AudioPlaybackSink.Unavailable,
+    onWatchVoiceOutputScreenOff: ((() -> Unit)?) -> Unit = {},
+    val speechModels: List<SpeechModelSpec> = buildList {
+        if (speechFactory.isAvailable) {
+            add(SpeechModels.WHISPER_BASE_EN)
+            add(SpeechModels.SILERO_VAD)
+        }
+        if (ttsFactory.isAvailable) {
+            add(SpeechModels.KOKORO_82M)
+        }
+    },
+    private val onClosing: () -> Unit = {},
+    keyVault: KeyVault? = null,
+    armedScheduleStore: ArmedScheduleStore = ArmedScheduleStore(layout.armedJobs),
+    armedJobStagingStore: ArmedJobStagingStore? = null,
+    val alarmRegistrar: TimerAlarmRegistrar = TimerAlarmRegistrar.None,
+    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val isExternalEngineActive: () -> Boolean = { false },
+    private val awaitExternalEngineIdle: suspend () -> Unit = {},
+    private val wallClockMillis: () -> Long = clock::nowMillis,
+    private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
+    usbHostPlatform: UsbHostPlatform = UsbHostPlatform.Unavailable,
+    cacheDir: File = File(layout.settings.parentFile ?: File("."), "usb-cache"),
+    minBackupMemoryKiB: Int = PpbBackupValidator.DEFAULT_MIN_MEMORY_KIB,
+    onSettingsOpened: (AppSettings) -> Unit = {},
 ) : UnlockedSession, MessageLifetimeSetting, ModelMemorySetting {
 
     private val _writeFailure = MutableStateFlow<String?>(null)
@@ -216,10 +328,39 @@ class AppSession(
     /** The encrypted store of user-trusted TLS leaf certificates pinned to `host:port`. */
     val trustedCertificateStore: TrustedCertificateStore
 
+    /** The zeroable encrypted store holding the user's Brave Search API token (`brave-key.enc`). */
+    val braveApiKeyStore: BraveApiKeyStore
+
+    /** The encrypted store of armed countdown wakeup timers (`timers.enc`). */
+    val timerStore: TimerStore
+
+    /** The encrypted store of recurring background prompt schedules (`schedules.enc`). */
+    val scheduleStore: ScheduleStore
+
+    private val sessionStoreRef: SessionStore
+    private val inboxKeyStore: InboxKeyStore
+    private val pendingInboxStore: PendingInboxStore
+    private val sessionIds: IdSource = ids
+    private val stopwatches = ConcurrentHashMap<String, StopwatchBook>()
+    private val inboxIngestMutex = Mutex()
+
+    override val inboxPublicKeyBase64: String
+
     /** Clock used to timestamp newly trusted certificates and inspect their validity windows. */
     val sessionClock: Clock = clock
 
     private val wikipediaService = WikipediaService(wikipediaTransport)
+    private val braveSearchService = BraveSearchService(braveSearchTransport)
+    private val webFetchService = WebFetchService(webFetchTransport)
+
+    /** Session-scoped on-device English voice-to-text coordinator. */
+    val voiceInput: VoiceInputController
+
+    /** Session-scoped on-device English text-to-voice readout coordinator. */
+    val voiceOutput: VoiceOutputController
+
+    /** Session-scoped phone-to-phone USB Host ADB APK sharing coordinator. */
+    val usbShare: UsbShareController
 
     /** The saves of the model's memory; null where the platform cannot keep one ([memoryPlatform]). */
     private val memoryKeeper: ModelMemoryKeeper?
@@ -230,18 +371,29 @@ class AppSession(
     /** Set while the session only finishes its answer behind the lock, and once it is ending. Main thread only. */
     private var finishingOnly = false
 
+    /** True once [finishOnly] or [close] has begun on this session. */
+    val isClosingOrFinishingOnly: Boolean
+        get() = finishingOnly
+
+    /** Returns the session-scoped monotonic [StopwatchBook] for [chatId]. */
+    fun stopwatchForChat(chatId: String): StopwatchBook =
+        stopwatches.computeIfAbsent(chatId) { StopwatchBook(monotonicMillis) }
+
     init {
         try {
             val settingsStore = SettingsStore.open(
                 SealedFile(layout.settings, DataLayout.SETTINGS_PURPOSE, cipher, layout.kept, "settings"),
                 writer,
-                knownMessageLifetime = lockedMessageLifetimeDays?.let(MessageLifetime::fromStoredDays),
+                knownMessageLifetime = lockedMessageLifetimeHours?.let(MessageLifetime::fromStoredHours),
                 knownKeepModelMemory = lockedKeepModelMemory,
+                knownPinnedLifetime = lockedPinnedLifetimeHours?.let(PinnedChatLifetime::fromStoredHours),
             )
+            onSettingsOpened(settingsStore.settings.value)
             val sessionStore = SessionStore(
                 sessions = SealedDirectory(layout.sessions, DataLayout::sessionPurpose, cipher, layout.kept, "session"),
                 indexFile = SealedFile(layout.sessionIndex, DataLayout.SESSION_INDEX_PURPOSE, cipher, layout.kept, "session-index"),
                 memory = memoryFiles,
+                pinnedSessions = SealedDirectory(layout.pinnedSessions, DataLayout::sessionPurpose, cipher, layout.kept, "session"),
             )
             val noteStore = MarkdownFileStore.open(
                 notes = SealedDirectory(layout.notes, DataLayout::notePurpose, cipher, layout.kept, "note"),
@@ -253,18 +405,127 @@ class AppSession(
                 file = SealedFile(layout.trustedCertificates, DataLayout.TRUSTED_CERTIFICATES_PURPOSE, cipher, layout.kept, "trusted-certs"),
                 writer = writer,
             )
+            val keyStore = BraveApiKeyStore.open(
+                file = SealedFile(layout.braveKey, DataLayout.BRAVE_KEY_PURPOSE, cipher, layout.kept, "brave-key"),
+            )
+            val openedInboxKeys = InboxKeyStore(
+                file = SealedFile(layout.inboxPrivateKey, DataLayout.INBOX_PRIV_PURPOSE, cipher, layout.kept, "inbox-priv"),
+            )
+            val ensuredPublicKeyBase64 = openedInboxKeys.ensurePublicKeyBase64()
+            val inboxDropBox = PendingInboxStore(
+                directory = layout.pendingInbox,
+                purposeOf = DataLayout::pendingInboxPurpose,
+            )
+            val effectiveVault = keyVault ?: TransientSessionJobKeyVault()
+            val stagingStore = armedJobStagingStore ?: ArmedJobStagingStore(
+                directory = layout.armedJobs,
+                vault = effectiveVault,
+                scheduleStore = armedScheduleStore,
+            )
+            sessionStoreRef = sessionStore
+            inboxKeyStore = openedInboxKeys
+            pendingInboxStore = inboxDropBox
+            inboxPublicKeyBase64 = ensuredPublicKeyBase64
             markdownVault = noteStore
             trustedCertificateStore = certStore
+            braveApiKeyStore = keyStore
             val markdownTools = MarkdownTools(noteStore)
             val wikipediaTools = WikipediaTools(wikipediaService) { settingsStore.settings.value.wikipediaEndpoint }
+            var controller: ChatController? = null
+            val braveSearchTools = BraveSearchTools(
+                service = braveSearchService,
+                apiKey = keyStore,
+                preferences = { settingsStore.settings.value.braveSearch },
+                confirmation = { query -> controller?.requestBraveSearchConfirmation(query) ?: BraveSearchDecision.DENY },
+            )
+            val webFetchTools = WebFetchTools(
+                service = webFetchService,
+                preferences = { settingsStore.settings.value.webFetch },
+                trustedProvenanceUrls = { (controller?.activeTurnProvenanceUrls().orEmpty()) + braveSearchService.verifiedUrls() },
+                confirmation = { req -> controller?.requestWebFetchConfirmation(req) ?: WebFetchDecision.DENY },
+                onAlwaysAllowDomain = { domain -> settingsStore.update(urgent = true) { it.withAddedWebFetchDomain(domain) } },
+            )
             settings = settingsStore
             settingsStore.whenWikipediaEndpointChanges(wikipediaService::clearCache)
             // Nothing else uses the files yet: what has expired goes before anything is shown or
             // restored, the model's memory first; and all of it where none may be kept now.
             val now = clock.nowMillis()
-            memoryFiles.sweep(settingsStore.settings.value.messageLifetime, now)
-            if (memoryPlatform == null || !settingsStore.settings.value.keepModelMemory) deleteMemoryFiles()
-            val opened = sessionStore.expireAll(sessionStore.open(), settingsStore.settings.value.messageLifetime, now)
+            val currentSettings = settingsStore.settings.value
+            memoryFiles.sweep(currentSettings.messageLifetime, now, currentSettings.pinnedChatLifetime)
+            if (memoryPlatform == null || !currentSettings.keepModelMemory) deleteMemoryFiles()
+            val defaultModelId = models.firstOrNull()?.id ?: us.theworkmans.proseplow.core.model.ModelCatalog.default.id
+            if (inboxDropBox.hasPendingItems()) {
+                inboxDropBox.ingestAll(
+                    keyStore = openedInboxKeys,
+                    sessionStore = sessionStore,
+                    defaultModelId = defaultModelId,
+                    messageLifetime = currentSettings.messageLifetime,
+                    pinnedLifetime = currentSettings.pinnedChatLifetime,
+                    nowMillis = now,
+                    ids = ids,
+                )
+            }
+            val opened = sessionStore.expireAll(
+                sessionStore.open(),
+                currentSettings.messageLifetime,
+                now,
+                currentSettings.pinnedChatLifetime,
+            )
+            val survivingChatIds = opened.index.sessions.mapTo(HashSet()) { it.id }
+            val loadChatForStaging: (String) -> us.theworkmans.proseplow.core.chat.ChatSession? = { chatId ->
+                val activeController = controller
+                if (activeController != null) {
+                    activeController.snapshotForStaging(chatId)
+                } else {
+                    (sessionStore.load(chatId) as? SessionStore.Loaded.Readable)?.session
+                }
+            }
+            val openedSchedules = ScheduleStore.open(
+                file = SealedFile(layout.schedules, DataLayout.SCHEDULES_PURPOSE, cipher, layout.kept, "schedules"),
+                writer = writer,
+                stagingStore = stagingStore,
+                alarmRegistrar = alarmRegistrar,
+                settingsProvider = { settingsStore.settings.value },
+                trustedCertificatesProvider = { certStore.certificates.value },
+                models = models,
+                contextLimits = contextLimits,
+                loadChatSession = loadChatForStaging,
+                wallClockMillis = wallClockMillis,
+                zoneProvider = zoneProvider,
+                ids = ids,
+                onExactAlarmUsed = { recordPermissionUsed(AppSettings.PERMISSION_EXACT_ALARMS) },
+                survivingChatIds = survivingChatIds,
+            )
+            scheduleStore = openedSchedules
+            val openedTimers = TimerStore.open(
+                file = SealedFile(layout.timers, DataLayout.TIMERS_PURPOSE, cipher, layout.kept, "timers"),
+                writer = writer,
+                stagingStore = stagingStore,
+                alarmRegistrar = alarmRegistrar,
+                settingsProvider = { settingsStore.settings.value },
+                models = models,
+                contextLimits = contextLimits,
+                loadChatSession = loadChatForStaging,
+                clock = clock,
+                ids = ids,
+                onExactAlarmUsed = { recordPermissionUsed(AppSettings.PERMISSION_EXACT_ALARMS) },
+                survivingChatIds = survivingChatIds,
+            )
+            timerStore = openedTimers
+            val timerTools = TimerTools(
+                stopwatchForChat = ::stopwatchForChat,
+                backend = openedTimers,
+                currentChatId = { controller?.activeTurnSessionId() },
+                currentModelId = { controller?.activeTurnModelId() ?: defaultModelId },
+                parentUnattendedDepth = { controller?.activeTurnUnattendedDepth() },
+            )
+            val scheduleTools = ScheduleTools(
+                backend = openedSchedules,
+                currentChatId = { controller?.activeTurnSessionId() },
+                currentModelId = { controller?.activeTurnModelId() ?: defaultModelId },
+                unattendedDepth = { controller?.activeTurnUnattendedDepth()?.let { it + 1 } ?: 0 },
+                zoneProvider = zoneProvider,
+            )
             var keeper: ModelMemoryKeeper? = null
             val chats = ChatController(
                 store = sessionStore,
@@ -276,7 +537,7 @@ class AppSession(
                     val current = settingsStore.settings.value
                     val chosen = contextLimits.chosen(model, current.contextTokens(model.id))
                     val enabledTools = if (model.supportsTools) current.tools(model.id) else ModelTools()
-                    val executor = if (enabledTools.anyEnabled) SessionToolExecutor(enabledTools, markdownTools, wikipediaTools) else null
+                    val executor = if (enabledTools.anyEnabled) SessionToolExecutor(enabledTools, markdownTools, wikipediaTools, braveSearchTools = braveSearchTools, webFetchTools = webFetchTools, timerTools = timerTools, scheduleTools = scheduleTools) else null
                     ModelRequestSettings(
                         current.systemPrompt(model.id).ifEmpty { null },
                         current.sampling(model),
@@ -299,7 +560,16 @@ class AppSession(
                 deleteSavedMemory = memoryFiles::deleteAll,
                 // Never out of sight, and never behind the lock.
                 mayReadAhead = { inSight && !finishingOnly },
+                pinnedLifetime = { settingsStore.settings.value.pinnedChatLifetime },
+                onChatRemoved = { removedId ->
+                    stopwatches.remove(removedId)
+                    openedTimers.onChatRemoved(removedId)
+                    openedSchedules.onChatRemoved(removedId)
+                },
+                isExternalEngineActive = isExternalEngineActive,
+                awaitExternalEngineIdle = awaitExternalEngineIdle,
             )
+            controller = chats
             // A system prompt that is replaced or cleared stays neither in the saved memory nor
             // in what the store may save next.
             settingsStore.whenSystemPromptChanges(chats::systemPromptChanged)
@@ -315,6 +585,7 @@ class AppSession(
                     freeSpace = platform.freeSpace,
                     setFileDate = { file, millis -> file.setLastModified(millis) },
                     beforeAppend = platform.beforeAppend,
+                    pinnedLifetime = { settingsStore.settings.value.pinnedChatLifetime },
                 )
                 ModelMemoryKeeper(
                     engine = engine,
@@ -335,6 +606,37 @@ class AppSession(
             throw e
         }
         val chats = chat
+        voiceInput = VoiceInputController(
+            speechFactory = speechFactory,
+            audioSource = audioCaptureSource,
+            permissionGate = voicePermissionGate,
+            onRecordPermissionUsed = { recordPermissionUsed(AppSettings.PERMISSION_MICROPHONE) },
+            onWatchScreenOff = onWatchVoiceScreenOff,
+            onDeliverFallbackDraft = { chatId, segment ->
+                val existing = (chats.state.value.open.takeIf { it.id == chatId } as? OpenChat.Ready)?.session?.draft.orEmpty()
+                chats.setDraft(chatId, VoiceDraftAppender.appendSegment(existing, segment))
+            },
+            mainDispatcher = mainDispatcher,
+            captureDispatcher = ioDispatcher,
+            transcribeDispatcher = ioDispatcher,
+        )
+        voiceOutput = VoiceOutputController(
+            ttsFactory = ttsFactory,
+            audioSink = audioPlaybackSink,
+            onBeforeSpeak = voiceInput::abortImmediately,
+            onWatchScreenOff = onWatchVoiceOutputScreenOff,
+            mainDispatcher = mainDispatcher,
+            synthDispatcher = ioDispatcher,
+            playbackDispatcher = ioDispatcher,
+        )
+        usbShare = UsbShareController(
+            platform = usbHostPlatform,
+            cacheDir = cacheDir,
+            minBackupMemoryKiB = minBackupMemoryKiB,
+            wallClockMillis = wallClockMillis,
+            mainDispatcher = mainDispatcher,
+            ioDispatcher = ioDispatcher,
+        )
         val savingOutOfSight = memoryKeeper?.savingOutOfSight ?: MutableStateFlow(false)
         watchScope.launch {
             // A save that an answer ending out of sight asked for counts as part of that answer:
@@ -356,14 +658,14 @@ class AppSession(
 
     val viewModelStore = ViewModelStore()
 
-    /** How long messages are kept, by the encrypted setting. */
+    /** How long chats are kept, by the encrypted setting. */
     val messageLifetime: MessageLifetime get() = settings.settings.value.messageLifetime
 
-    /** [messageLifetime] as the lock counts it, in days; the lock copies it at every unlock. */
-    override val messageLifetimeDays: Int get() = messageLifetime.storedDays
+    /** [messageLifetime] as the lock counts it, in hours; the lock copies it at every unlock. */
+    override val messageLifetimeHours: Int get() = messageLifetime.storedHours
 
-    override fun changeMessageLifetimeDays(days: Int) {
-        MessageLifetime.fromStoredDays(days)?.let(::changeMessageLifetime)
+    override fun changeMessageLifetimeHours(hours: Int) {
+        MessageLifetime.fromStoredHours(hours)?.let(::changeMessageLifetime)
     }
 
     /**
@@ -373,7 +675,27 @@ class AppSession(
      */
     fun changeMessageLifetime(lifetime: MessageLifetime) {
         settings.update(urgent = true) { it.copy(messageLifetime = lifetime) }
-        chat.expireMessages()
+        chat.expireMessages(urgent = true)
+    }
+
+    /** How long pinned chats are kept, by the encrypted setting. */
+    val pinnedChatLifetime: PinnedChatLifetime get() = settings.settings.value.pinnedChatLifetime
+
+    /** [pinnedChatLifetime] as the lock counts it, in hours; the lock copies it at every unlock. */
+    override val pinnedLifetimeHours: Int get() = pinnedChatLifetime.storedHours
+
+    override fun changePinnedLifetimeHours(hours: Int) {
+        PinnedChatLifetime.fromStoredHours(hours)?.let(::changePinnedChatLifetime)
+    }
+
+    /**
+     * Makes [lifetime] how long pinned chats are kept, and removes at once what has expired under
+     * it. Main thread. The screen asks for confirmation before a limit that deletes pinned chats
+     * now; the readable copy of the lock is the caller's to write.
+     */
+    fun changePinnedChatLifetime(lifetime: PinnedChatLifetime) {
+        settings.update(urgent = true) { it.copy(pinnedChatLifetime = lifetime) }
+        chat.expireMessages(urgent = true)
     }
 
     fun writeFailureShown() {
@@ -394,6 +716,74 @@ class AppSession(
 
     /** Snapshot of user-trusted TLS leaf certificates currently pinned in the encrypted store. */
     fun trustedCertificates(): List<TrustedCertificate> = trustedCertificateStore.certificates.value
+
+    /** Exact web result URLs returned by non-failed Brave Search calls during this unlocked session. */
+    fun verifiedBraveSearchUrls(): Set<String> = braveSearchService.verifiedUrls()
+
+    /** True when optional notifications have been blocked inside the app on Android 9 to 12 (`settings.enc`). */
+    fun notificationsSuppressed(): Boolean = settings.settings.value.notificationsSuppressed
+
+    /** True when microphone voice input has been blocked inside the app on Android 9 to 12 (`settings.enc`). */
+    fun microphoneSuppressed(): Boolean = settings.settings.value.microphoneSuppressed
+
+    /** True when exact alarms have been blocked inside the app on Android 12+ (`settings.enc`). */
+    fun exactAlarmsSuppressed(): Boolean = settings.settings.value.exactAlarmsSuppressed
+
+    /** True when one or more sealed wakeup items currently wait in `files/pending-inbox/`. */
+    fun hasPendingInboxItems(): Boolean = pendingInboxStore.hasPendingItems()
+
+    /**
+     * Asynchronously ingests any newly written `files/pending-inbox/<id>.enc` items into this live
+     * unlocked session (for example when a locked wakeup finishes right after the user unlocks).
+     */
+    fun ingestPendingInboxAsync() {
+        writerScope.launch {
+            inboxIngestMutex.withLock {
+                if (finishingOnly || !pendingInboxStore.hasPendingItems()) return@withLock
+                val defaultModelId = models.firstOrNull()?.id ?: us.theworkmans.proseplow.core.model.ModelCatalog.default.id
+                val ingested = ArrayList<us.theworkmans.proseplow.core.chat.ChatSession>()
+                try {
+                    pendingInboxStore.ingestAll(
+                        keyStore = inboxKeyStore,
+                        sessionStore = sessionStoreRef,
+                        defaultModelId = defaultModelId,
+                        messageLifetime = settings.settings.value.messageLifetime,
+                        pinnedLifetime = settings.settings.value.pinnedChatLifetime,
+                        nowMillis = sessionClock.nowMillis(),
+                        ids = sessionIds,
+                        resolveLiveSession = chat::sessionSnapshot,
+                        onIngestedSession = { session -> ingested += session },
+                    )
+                } catch (_: IOException) {
+                    return@withLock
+                }
+                if (ingested.isNotEmpty()) {
+                    withContext(mainDispatcher) {
+                        for (updated in ingested) {
+                            chat.acceptIngestedSession(updated)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Stops any active microphone capture and zeroes PCM buffers immediately. */
+    fun stopVoiceInputImmediately() = voiceInput.abortImmediately()
+
+    /** Stops any active voice input or voice readout and zeroes all PCM buffers immediately. */
+    fun stopSpeechImmediately() {
+        voiceInput.abortImmediately()
+        voiceOutput.stopImmediately()
+    }
+
+    /** Records [sessionClock]'s monotonic timestamp for [permissionId] in `files/settings.enc`. */
+    fun recordPermissionUsed(permissionId: String) {
+        if (!AppSettings.isValidPermissionId(permissionId)) return
+        val now = sessionClock.nowMillis()
+        if (now <= 0L) return
+        settings.update(urgent = true) { it.withPermissionLastUsed(permissionId, now) }
+    }
 
     override val modelMemorySupported: Boolean get() = memoryKeeper != null
 
@@ -419,6 +809,40 @@ class AppSession(
      */
     fun flushWrites() = writer.flush()
 
+    override suspend fun prepareForBackupExport() {
+        withContext(ioDispatcher) {
+            inboxIngestMutex.withLock {
+                if (!finishingOnly && pendingInboxStore.hasPendingItems()) {
+                    val defaultModelId = models.firstOrNull()?.id ?: us.theworkmans.proseplow.core.model.ModelCatalog.default.id
+                    val ingested = ArrayList<us.theworkmans.proseplow.core.chat.ChatSession>()
+                    try {
+                        pendingInboxStore.ingestAll(
+                            keyStore = inboxKeyStore,
+                            sessionStore = sessionStoreRef,
+                            defaultModelId = defaultModelId,
+                            messageLifetime = settings.settings.value.messageLifetime,
+                            pinnedLifetime = settings.settings.value.pinnedChatLifetime,
+                            nowMillis = sessionClock.nowMillis(),
+                            ids = sessionIds,
+                            resolveLiveSession = chat::sessionSnapshot,
+                            onIngestedSession = { session -> ingested += session },
+                        )
+                    } catch (_: IOException) {
+                        // Best-effort ingestion before export.
+                    }
+                    if (ingested.isNotEmpty()) {
+                        withContext(mainDispatcher) {
+                            for (updated in ingested) {
+                                chat.acceptIngestedSession(updated)
+                            }
+                        }
+                    }
+                }
+            }
+            withTimeoutOrNull(writeTimeoutMillis) { writer.awaitIdle() }
+        }
+    }
+
     /**
      * The app's screen has left the front for real (not for a rotation). Main thread. What is
      * waiting is written now ([flushWrites]), and, while the app is unlocked and no answer is
@@ -427,6 +851,8 @@ class AppSession(
      * or ended before the lock comes.
      */
     fun leftScreen() {
+        voiceInput.abortImmediately()
+        voiceOutput.stopImmediately()
         flushWrites()
         inSight = false
         // Nothing is read ahead out of sight; the save below would stop it in any case.
@@ -487,15 +913,25 @@ class AppSession(
         chat.state.first { it.turn == null }
     }
 
+    override fun adoptStagedUsbShareBackup(displayName: String?, stagedFile: File) =
+        usbShare.adoptValidatedBackupFile(displayName, stagedFile)
+
+    override fun onUsbShareBackupPickFailed(invalidFile: Boolean) =
+        usbShare.onExternalBackupPickFailed(invalidFile)
+
     /** Behind the lock: the answer that is being written is finished and saved; nothing else begins. */
     override fun finishOnly() {
         finishingOnly = true
+        voiceInput.abortImmediately()
+        voiceOutput.stopImmediately()
+        usbShare.pauseForLease()
         chat.finishOnly()
     }
 
     override fun resume() {
         finishingOnly = false
         inSight = true
+        usbShare.resumeFromLease()
         chat.resume()
     }
 
@@ -532,7 +968,12 @@ class AppSession(
      * ciphertext, and [awaitStopped] waits for it as well.
      */
     override suspend fun close(how: SessionClose) {
-        withContext(NonCancellable + mainDispatcher) { finishingOnly = true }
+        withContext(NonCancellable + mainDispatcher) {
+            finishingOnly = true
+            voiceInput.close()
+            voiceOutput.close()
+            usbShare.closeImmediately()
+        }
         // "Lock now" and a reset keep nothing: a save under way is stopped before anything else,
         // so that the chats' shutdown below never waits behind it (a forgetting that is queued
         // for the engine waits for the engine, which a save stuck on the disk would hold).
@@ -549,7 +990,21 @@ class AppSession(
                 try {
                     forgetConversation()
                 } finally {
+                    try {
+                        withTimeoutOrNull(writeTimeoutMillis) {
+                            withContext(ioDispatcher) {
+                                timerStore.refreshAllStagedBundles()
+                                scheduleStore.refreshAllStagedBundles()
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Best-effort refresh of RECENT_CONTEXT staged chat snapshots before key destruction.
+                    }
+                    stopwatches.clear()
                     wikipediaService.clearCache()
+                    braveSearchService.clearVerifiedUrls()
+                    webFetchService.clearCache()
+                    onClosing()
                     withTimeoutOrNull(writeTimeoutMillis) { writer.closeAndJoin() }
                     // Not joined: a blocking write cannot be cancelled, and waiting for it here is
                     // what would keep the key alive.
@@ -579,6 +1034,9 @@ class AppSession(
      * if this session's close is given up on.
      */
     private suspend fun forgetConversation() {
+        // When a locked wakeup is still finishing on the shared engine, this session never ran on
+        // the engine and the locked wakeup's own finally block will call engine.forget().
+        if (isExternalEngineActive()) return
         val forgetting = CoroutineScope(ioDispatcher).launch {
             try {
                 engine.forgetKeepingSavedMemory()
@@ -606,5 +1064,68 @@ class AppSession(
 
         /** How far the files may lag behind a reply that is streaming or a text that is being typed. */
         const val LAZY_WRITE_MILLIS = 1_000L
+
+        val NoVoicePermissionGate = object : VoicePermissionGate {
+            override val isOsPermissionGranted: Boolean = false
+            override val isRemovedWhenLocked: Boolean = false
+            override val isBlockedInApp: Boolean = false
+            override fun ensureRevokeOnKillRegistered() = Unit
+        }
+    }
+}
+
+/**
+ * Fallback in-memory per-job [KeyVault] used only when an isolated unit test constructs
+ * [AppSession] directly without passing a platform or test [KeyVault].
+ */
+private class TransientSessionJobKeyVault : KeyVault {
+    private val keys = ConcurrentHashMap<String, SecretKey>()
+
+    override fun createBindingKey(generation: Int) = throw UnsupportedOperationException()
+    override fun bind(generation: Int, input: ByteArray): ByteArray = throw UnsupportedOperationException()
+    override fun createBiometricKey(generation: Int) = throw UnsupportedOperationException()
+    override fun biometricEncryptCipher(generation: Int): Cipher = throw UnsupportedOperationException()
+    override fun biometricDecryptCipher(generation: Int, iv: ByteArray): Cipher = throw UnsupportedOperationException()
+    override fun keys(): Set<KeyId> = emptySet()
+    override fun delete(key: KeyId) = Unit
+
+    override fun createJobKey(jobId: String) {
+        require(KeyId.isValidJobId(jobId)) { "Invalid job id" }
+        val secret = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        keys[jobId] = secret
+    }
+
+    override fun sealWithJobKey(jobId: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
+        val secret = keys[jobId] ?: throw KeyUnavailableException("Missing transient job key $jobId")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secret)
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
+        return cipher.iv + cipher.doFinal(plaintext)
+    }
+
+    override fun openWithJobKey(jobId: String, aad: ByteArray, wrapped: ByteArray): ByteArray {
+        val secret = keys[jobId] ?: throw KeyUnavailableException("Missing transient job key $jobId")
+        if (wrapped.size < 12 + 16) throw UndecryptableException("Truncated transient job bundle")
+        val iv = wrapped.copyOfRange(0, 12)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
+            if (aad.isNotEmpty()) cipher.updateAAD(aad)
+            cipher.doFinal(wrapped, 12, wrapped.size - 12)
+        } catch (e: GeneralSecurityException) {
+            throw UndecryptableException("Transient job bundle decryption failed", e)
+        }
+    }
+
+    override fun hasJobKey(jobId: String): Boolean = keys.containsKey(jobId)
+
+    override fun deleteJobKey(jobId: String) {
+        keys.remove(jobId)
+    }
+
+    override fun jobKeyIds(): Set<String> = keys.keys.toSet()
+
+    override fun deleteAll() {
+        keys.clear()
     }
 }

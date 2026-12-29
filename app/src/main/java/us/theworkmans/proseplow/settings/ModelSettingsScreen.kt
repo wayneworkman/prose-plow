@@ -72,6 +72,7 @@ fun ModelSettingsScreen(
     model: ModelSpec,
     onBack: () -> Unit,
     onOpenMarkdownFiles: () -> Unit = {},
+    onOpenSchedulesTimers: () -> Unit = {},
 ) {
     val name = modelName(model.id)
     val stored by viewModel.stored.collectAsStateWithLifecycle()
@@ -106,7 +107,7 @@ fun ModelSettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             SystemPrompt(viewModel, model, name)
-            ToolsSection(viewModel, model, stored, name, onOpenMarkdownFiles)
+            ToolsSection(viewModel, model, stored, name, onOpenMarkdownFiles, onOpenSchedulesTimers)
             Temperature(viewModel, model)
             ReplyLength(viewModel, model)
             ContextSize(viewModel, model)
@@ -165,6 +166,7 @@ private fun ToolsSection(
     stored: AppSettings,
     name: String,
     onOpenMarkdownFiles: () -> Unit,
+    onOpenSchedulesTimers: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
@@ -205,7 +207,62 @@ private fun ToolsSection(
                     onClick = viewModel::openWikipediaEmailEditor,
                 )
             }
+            ToolSwitchRow(
+                title = stringResource(R.string.tools_calculator),
+                support = stringResource(R.string.tools_calculator_support),
+                checked = viewModel.calculatorEnabled(model, stored),
+                onCheckedChange = { viewModel.onCalculatorChange(model.id, it) },
+            )
+            ToolSwitchRow(
+                title = stringResource(R.string.tools_brave_search),
+                support = stringResource(R.string.tools_brave_search_support),
+                checked = viewModel.braveSearchEnabled(model, stored),
+                onCheckedChange = { viewModel.onBraveSearchChange(model.id, it) },
+            )
+            ToolSwitchRow(
+                title = stringResource(R.string.tools_web_fetch),
+                support = stringResource(R.string.tools_web_fetch_support),
+                checked = viewModel.webFetchEnabled(model, stored),
+                onCheckedChange = { viewModel.onWebFetchChange(model.id, it) },
+            )
+            ToolSwitchRow(
+                title = stringResource(R.string.tools_timers),
+                support = stringResource(R.string.tools_timers_support),
+                checked = viewModel.timersEnabled(model, stored),
+                onCheckedChange = { viewModel.onTimersChange(model.id, it) },
+            )
+            ToolSwitchRow(
+                title = stringResource(R.string.tools_schedules),
+                support = stringResource(R.string.tools_schedules_support),
+                checked = viewModel.schedulesEnabled(model, stored),
+                onCheckedChange = { viewModel.onSchedulesChange(model.id, it) },
+            )
+            ManageSchedulesTimersRow(onClick = onOpenSchedulesTimers)
         }
+    }
+}
+
+@Composable
+private fun ManageSchedulesTimersRow(onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .clickable(onClickLabel = stringResource(R.string.tools_timers_open), role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            stringResource(R.string.tools_timers_manage),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Text(
+            stringResource(R.string.tools_timers_manage_support),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -234,7 +291,7 @@ private fun ManageMarkdownFilesRow(onClick: () -> Unit) {
 }
 
 @Composable
-private fun ToolSwitchRow(title: String, support: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+internal fun ToolSwitchRow(title: String, support: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

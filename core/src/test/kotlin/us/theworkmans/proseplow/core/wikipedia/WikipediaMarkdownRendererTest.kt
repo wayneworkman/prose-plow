@@ -67,7 +67,7 @@ class WikipediaMarkdownRendererTest {
                 </tr>
               </table>
               <blockquote><p>We shall never surrender.</p></blockquote>
-              <div class="templatequotecite">— Winston Churchill</div>
+              <div class="templatequotecite">${"\u2014"} Winston Churchill</div>
             </div>
         """.trimIndent()
 

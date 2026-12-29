@@ -14,11 +14,17 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import us.theworkmans.proseplow.core.brave.BraveFreshness
+import us.theworkmans.proseplow.core.brave.BraveSafeSearch
+import us.theworkmans.proseplow.core.brave.BraveSearchPreferences
 import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.model.ReplyLength
 import us.theworkmans.proseplow.core.model.SamplingParams
 import us.theworkmans.proseplow.core.tools.ModelTools
+import us.theworkmans.proseplow.core.web.WebDomain
+import us.theworkmans.proseplow.core.web.WebFetchPreferences
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEmail
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.security.KeyDestroyedException
@@ -105,13 +111,47 @@ data class AppSettings(
     val wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
     val wikipediaEmail: String = "",
     val wikipediaEmailHistory: List<String> = emptyList(),
+    val braveSearch: BraveSearchPreferences = BraveSearchPreferences(),
+    val webFetch: WebFetchPreferences = WebFetchPreferences(),
     val notificationsAsked: Boolean = false,
+    val notificationsSuppressed: Boolean = false,
+    val microphoneSuppressed: Boolean = false,
+    val exactAlarmsSuppressed: Boolean = false,
+    val permissionLastUsedMillis: Map<String, Long> = emptyMap(),
     val messageLifetime: MessageLifetime = MessageLifetime.DEFAULT,
+    val pinnedChatLifetime: PinnedChatLifetime = PinnedChatLifetime.DEFAULT,
     val keepModelMemory: Boolean = true,
 ) {
 
     /** These settings once the user has been asked whether the app may post notifications. */
     fun withNotificationsAsked(): AppSettings = if (notificationsAsked) this else copy(notificationsAsked = true)
+
+    /** These settings with [suppressed] recording whether optional notifications are blocked in-app on Android 9 to 12. */
+    fun withNotificationsSuppressed(suppressed: Boolean): AppSettings =
+        if (notificationsSuppressed == suppressed) this else copy(notificationsSuppressed = suppressed)
+
+    /** These settings with [suppressed] recording whether voice input is blocked in-app on Android 9 to 12. */
+    fun withMicrophoneSuppressed(suppressed: Boolean): AppSettings =
+        if (microphoneSuppressed == suppressed) this else copy(microphoneSuppressed = suppressed)
+
+    /** These settings with [suppressed] recording whether exact alarms are blocked in-app on Android 12 and later. */
+    fun withExactAlarmsSuppressed(suppressed: Boolean): AppSettings =
+        if (exactAlarmsSuppressed == suppressed) this else copy(exactAlarmsSuppressed = suppressed)
+
+    /** The last trusted epoch-millisecond timestamp recorded for [permissionId], or null when never used. */
+    fun permissionLastUsed(permissionId: String): Long? = permissionLastUsedMillis[permissionId]
+
+    /**
+     * These settings with [epochMillis] recorded as the last-used timestamp of [permissionId] when
+     * [permissionId] is a valid identifier and [epochMillis] is positive.
+     */
+    fun withPermissionLastUsed(permissionId: String, epochMillis: Long): AppSettings {
+        if (!isValidPermissionId(permissionId) || epochMillis <= 0L) return this
+        val existing = permissionLastUsedMillis[permissionId]
+        if (existing != null && epochMillis <= existing) return this
+        if (existing == null && permissionLastUsedMillis.size >= MAX_TRACKED_PERMISSIONS) return this
+        return copy(permissionLastUsedMillis = permissionLastUsedMillis + (permissionId to epochMillis))
+    }
 
     /** The system prompt set for [modelId], or an empty string. */
     fun systemPrompt(modelId: String): String = systemPrompts[modelId].orEmpty()
@@ -185,6 +225,79 @@ data class AppSettings(
         return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
     }
 
+    /** These settings with the Calculator tool switch of [modelId] set to [enabled]. */
+    fun withCalculatorTool(modelId: String, enabled: Boolean): AppSettings {
+        val updated = tools(modelId).copy(calculator = enabled)
+        return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
+    }
+
+    /** These settings with the Brave Search tool switch of [modelId] set to [enabled]. */
+    fun withBraveSearchTool(modelId: String, enabled: Boolean): AppSettings {
+        val updated = tools(modelId).copy(braveSearch = enabled)
+        return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
+    }
+
+    /** These settings with the Web fetch tool switch of [modelId] set to [enabled]. */
+    fun withWebFetchTool(modelId: String, enabled: Boolean): AppSettings {
+        val updated = tools(modelId).copy(webFetch = enabled)
+        return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
+    }
+
+    /** These settings with the Timers tool switch of [modelId] set to [enabled]. */
+    fun withTimersTool(modelId: String, enabled: Boolean): AppSettings {
+        val updated = tools(modelId).copy(timers = enabled)
+        return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
+    }
+
+    /** These settings with the Recurring schedules tool switch of [modelId] set to [enabled]. */
+    fun withSchedulesTool(modelId: String, enabled: Boolean): AppSettings {
+        val updated = tools(modelId).copy(schedules = enabled)
+        return copy(modelTools = if (updated.isDefault) modelTools - modelId else modelTools + (modelId to updated))
+    }
+
+    /** These settings with [block] controlling whether Web fetch blocks private, loopback and local network addresses. */
+    fun withWebFetchBlockPrivateAddresses(block: Boolean): AppSettings =
+        if (webFetch.blockPrivateAddresses == block) this else copy(webFetch = webFetch.copy(blockPrivateAddresses = block))
+
+    /** These settings with [allowAll] controlling whether Web fetch may contact any domain without domain or provenance prompts. */
+    fun withWebFetchAllowAllDomains(allowAll: Boolean): AppSettings =
+        if (webFetch.allowAllDomains == allowAll) this else copy(webFetch = webFetch.copy(allowAllDomains = allowAll))
+
+    /**
+     * These settings with [rawDomain] normalised and appended to [WebFetchPreferences.allowedDomains]
+     * when valid, not already present, and below [WebDomain.MAX_ALLOWED_DOMAINS].
+     */
+    fun withAddedWebFetchDomain(rawDomain: String): AppSettings {
+        val normalized = WebDomain.normalize(rawDomain) ?: return this
+        if (normalized in webFetch.allowedDomains || webFetch.allowedDomains.size >= WebDomain.MAX_ALLOWED_DOMAINS) {
+            return this
+        }
+        return copy(webFetch = webFetch.copy(allowedDomains = webFetch.allowedDomains + normalized))
+    }
+
+    /** These settings with [domain] removed from [WebFetchPreferences.allowedDomains]. */
+    fun withRemovedWebFetchDomain(domain: String): AppSettings {
+        val normalized = WebDomain.normalize(domain) ?: domain.trim().lowercase()
+        if (normalized !in webFetch.allowedDomains) return this
+        return copy(webFetch = webFetch.copy(allowedDomains = webFetch.allowedDomains - normalized))
+    }
+
+    /** These settings with [count] as the default Brave Search result count (`3`, `5` or `10`). */
+    fun withBraveResultCount(count: Int): AppSettings =
+        if (count !in BraveSearchPreferences.COUNT_CHOICES || braveSearch.defaultCount == count) {
+            this
+        } else {
+            copy(braveSearch = braveSearch.copy(defaultCount = count))
+        }
+
+    /** These settings with [safeSearch] as the Brave Search SafeSearch filtering level. */
+    fun withBraveSafeSearch(safeSearch: BraveSafeSearch): AppSettings =
+        if (braveSearch.safeSearch == safeSearch) this else copy(braveSearch = braveSearch.copy(safeSearch = safeSearch))
+
+    /** These settings with [freshness] as the default Brave Search time filter. */
+    fun withBraveFreshness(freshness: BraveFreshness): AppSettings =
+        if (braveSearch.freshness == freshness) this else copy(braveSearch = braveSearch.copy(freshness = freshness))
+
     /** These settings with [endpoint] as the global MediaWiki endpoint for all models with Wikipedia turned on. */
     fun withWikipediaEndpoint(endpoint: WikipediaEndpoint): AppSettings =
         if (wikipediaEndpoint == endpoint) this else copy(wikipediaEndpoint = endpoint)
@@ -214,7 +327,28 @@ data class AppSettings(
         "AppSettings(systemPrompts for ${systemPrompts.keys}, modelOverrides=$modelOverrides, modelTools=$modelTools, " +
             "wikipediaCustomEndpoint=${!wikipediaEndpoint.isDefault}, " +
             "wikipediaEmailSet=${wikipediaEmail.isNotEmpty()}, wikipediaEmailHistoryCount=${wikipediaEmailHistory.size}, " +
-            "notificationsAsked=$notificationsAsked, messageLifetime=$messageLifetime, keepModelMemory=$keepModelMemory)"
+            "braveSearch=$braveSearch, " +
+            "webFetchAllowedDomainsCount=${webFetch.allowedDomains.size}, " +
+            "webFetchAllowAllDomains=${webFetch.allowAllDomains}, " +
+            "webFetchBlockPrivateAddresses=${webFetch.blockPrivateAddresses}, " +
+            "notificationsAsked=$notificationsAsked, notificationsSuppressed=$notificationsSuppressed, " +
+            "microphoneSuppressed=$microphoneSuppressed, exactAlarmsSuppressed=$exactAlarmsSuppressed, " +
+            "permissionLastUsedKeys=${permissionLastUsedMillis.keys}, messageLifetime=$messageLifetime, " +
+            "pinnedChatLifetime=$pinnedChatLifetime, keepModelMemory=$keepModelMemory)"
+
+    companion object {
+        const val PERMISSION_NOTIFICATIONS: String = "notifications"
+        const val PERMISSION_LOCAL_NETWORK: String = "local_network"
+        const val PERMISSION_MICROPHONE: String = "microphone"
+        const val PERMISSION_EXACT_ALARMS: String = "exact_alarms"
+        const val MAX_PERMISSION_ID_LENGTH: Int = 64
+        const val MAX_TRACKED_PERMISSIONS: Int = 32
+
+        /** True when [id] is a short lowercase ASCII permission key suitable for `settings.enc`. */
+        fun isValidPermissionId(id: String): Boolean =
+            id.length in 1..MAX_PERMISSION_ID_LENGTH &&
+                id.all { it in 'a'..'z' || it in '0'..'9' || it == '_' }
+    }
 }
 
 /**
@@ -224,7 +358,7 @@ data class AppSettings(
  * {"schemaVersion": 1, "settings": {
  *     "systemPrompts": {"<model id>": "<text>", ...},
  *     "models": {"<model id>": {"temperature": 0.7, "maxNewTokens": 512, "contextTokens": 8192}, ...},
- *     "notificationsAsked": true, "messageLifetimeDays": 30, "keepModelMemory": false}}
+ *     "notificationsAsked": true, "messageLifetimeHours": 720, "keepModelMemory": false}}
  * ```
  *
  * `keepModelMemory` is only written when it is false (the default is true), and was added
@@ -233,10 +367,11 @@ data class AppSettings(
  * is not switched on again by a value that cannot be read. [SettingsStore.open] then takes the
  * readable copy the lock keeps instead, when there is one.
  *
- * `messageLifetimeDays` is how long messages are kept, in days, 0 for Never
- * ([MessageLifetime.storedDays]); it is only written when it is not the default (7), and was
- * added without a new schema version: a file without it means the default. A value that is not
- * one of the choices is left out (the default applies) and counted.
+ * `messageLifetimeHours` is how long chats are kept after their first message, in hours, 0 for
+ * Never ([MessageLifetime.storedHours]); it is only written when it is not the default (168, 7
+ * days), and was added without a new schema version: a file without it falls back to legacy
+ * `messageLifetimeDays` when present (1, 7, 30, 90 or 0) and otherwise means the default. A
+ * value that is not one of the choices is left out (the default applies) and counted.
  *
  * `notificationsAsked` is only written once it is true, and was added, like `models`, without a
  * new schema version: a file without it means what it always meant.
@@ -279,6 +414,7 @@ object SettingsCodec {
             val schemaVersion: Int,
             val skippedEntries: Int = 0,
             val messageLifetimeRead: Boolean = true,
+            val pinnedLifetimeRead: Boolean = true,
             val keepModelMemoryRead: Boolean = true,
         ) : Decoded {
             /** True when [settings] is everything that was stored. */
@@ -311,8 +447,41 @@ object SettingsCodec {
                             putJsonObject(modelId) {
                                 if (tools.markdownFiles) put("markdownFiles", true)
                                 if (tools.wikipedia) put("wikipedia", true)
+                                if (tools.calculator) put("calculator", true)
+                                if (tools.braveSearch) put("braveSearch", true)
+                                if (tools.webFetch) put("webFetch", true)
+                                if (tools.timers) put("timers", true)
+                                if (tools.schedules) put("schedules", true)
                             }
                         }
+                    }
+                }
+            }
+            if (!settings.braveSearch.isDefault) {
+                putJsonObject("braveSearch") {
+                    if (settings.braveSearch.defaultCount != BraveSearchPreferences.DEFAULT_COUNT) {
+                        put("defaultCount", settings.braveSearch.defaultCount)
+                    }
+                    if (settings.braveSearch.safeSearch != BraveSafeSearch.DEFAULT) {
+                        put("safeSearch", settings.braveSearch.safeSearch.apiValue)
+                    }
+                    if (settings.braveSearch.freshness != BraveFreshness.DEFAULT) {
+                        put("freshness", settings.braveSearch.freshness.apiValue)
+                    }
+                }
+            }
+            if (!settings.webFetch.isDefault) {
+                putJsonObject("webFetch") {
+                    if (settings.webFetch.allowedDomains.isNotEmpty()) {
+                        putJsonArray("allowedDomains") {
+                            for (domain in settings.webFetch.allowedDomains) add(JsonPrimitive(domain))
+                        }
+                    }
+                    if (settings.webFetch.allowAllDomains) {
+                        put("allowAllDomains", true)
+                    }
+                    if (!settings.webFetch.blockPrivateAddresses) {
+                        put("blockPrivateAddresses", false)
                     }
                 }
             }
@@ -328,7 +497,22 @@ object SettingsCodec {
                 }
             }
             if (settings.notificationsAsked) put("notificationsAsked", true)
-            if (settings.messageLifetime != MessageLifetime.DEFAULT) put("messageLifetimeDays", settings.messageLifetime.storedDays)
+            if (settings.notificationsSuppressed) put("notificationsSuppressed", true)
+            if (settings.microphoneSuppressed) put("microphoneSuppressed", true)
+            if (settings.exactAlarmsSuppressed) put("exactAlarmsSuppressed", true)
+            if (settings.permissionLastUsedMillis.isNotEmpty()) {
+                putJsonObject("permissionLastUsedMillis") {
+                    for ((id, millis) in settings.permissionLastUsedMillis) {
+                        if (AppSettings.isValidPermissionId(id) && millis > 0L) {
+                            put(id, millis)
+                        }
+                    }
+                }
+            }
+            if (settings.messageLifetime != MessageLifetime.DEFAULT) put("messageLifetimeHours", settings.messageLifetime.storedHours)
+            if (settings.pinnedChatLifetime != PinnedChatLifetime.DEFAULT) {
+                put("pinnedLifetimeHours", settings.pinnedChatLifetime.storedHours)
+            }
             if (!settings.keepModelMemory) put("keepModelMemory", false)
         }
     }.toString()
@@ -412,8 +596,116 @@ object SettingsCodec {
                     val boolVal = (storedWiki as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
                     if (boolVal == null) skipped++ else wikipedia = boolVal
                 }
-                val read = ModelTools(markdownFiles = markdownFiles, wikipedia = wikipedia)
+                var calculator = false
+                val storedCalc = model["calculator"]
+                if (storedCalc != null) {
+                    val boolVal = (storedCalc as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (boolVal == null) skipped++ else calculator = boolVal
+                }
+                var braveSearch = false
+                val storedBrave = model["braveSearch"]
+                if (storedBrave != null) {
+                    val boolVal = (storedBrave as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (boolVal == null) skipped++ else braveSearch = boolVal
+                }
+                var webFetch = false
+                val storedWeb = model["webFetch"]
+                if (storedWeb != null) {
+                    val boolVal = (storedWeb as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (boolVal == null) skipped++ else webFetch = boolVal
+                }
+                var timers = false
+                val storedTimers = model["timers"]
+                if (storedTimers != null) {
+                    val boolVal = (storedTimers as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (boolVal == null) skipped++ else timers = boolVal
+                }
+                var schedules = false
+                val storedSchedules = model["schedules"]
+                if (storedSchedules != null) {
+                    val boolVal = (storedSchedules as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (boolVal == null) skipped++ else schedules = boolVal
+                }
+                val read = ModelTools(
+                    markdownFiles = markdownFiles,
+                    wikipedia = wikipedia,
+                    calculator = calculator,
+                    braveSearch = braveSearch,
+                    webFetch = webFetch,
+                    timers = timers,
+                    schedules = schedules,
+                )
                 if (!read.isDefault) tools[modelId] = read
+            }
+            else -> skipped++
+        }
+        var bravePrefs = BraveSearchPreferences()
+        when (val storedBravePrefs = stored["braveSearch"]) {
+            null -> Unit
+            is JsonObject -> {
+                var defaultCount = BraveSearchPreferences.DEFAULT_COUNT
+                val rawCount = storedBravePrefs["defaultCount"]
+                if (rawCount != null) {
+                    val parsedCount = (rawCount as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()
+                        ?.takeIf { it in BraveSearchPreferences.COUNT_CHOICES }
+                    if (parsedCount == null) skipped++ else defaultCount = parsedCount
+                }
+                var safeSearch = BraveSafeSearch.DEFAULT
+                val rawSafeSearch = storedBravePrefs["safeSearch"]
+                if (rawSafeSearch != null) {
+                    val parsedSafe = (rawSafeSearch as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        ?.let(BraveSafeSearch::fromApiValue)
+                    if (parsedSafe == null) skipped++ else safeSearch = parsedSafe
+                }
+                var freshness = BraveFreshness.DEFAULT
+                val rawFreshness = storedBravePrefs["freshness"]
+                if (rawFreshness != null) {
+                    val parsedFreshness = (rawFreshness as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        ?.let(BraveFreshness::fromStoredValue)
+                    if (parsedFreshness == null) skipped++ else freshness = parsedFreshness
+                }
+                bravePrefs = BraveSearchPreferences(
+                    defaultCount = defaultCount,
+                    safeSearch = safeSearch,
+                    freshness = freshness,
+                )
+            }
+            else -> skipped++
+        }
+        var webFetchPrefs = WebFetchPreferences()
+        when (val storedWebPrefs = stored["webFetch"]) {
+            null -> Unit
+            is JsonObject -> {
+                val allowedDomains = ArrayList<String>()
+                when (val rawDomains = storedWebPrefs["allowedDomains"]) {
+                    null -> Unit
+                    is JsonArray -> for (item in rawDomains) {
+                        val normalized = (item as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(WebDomain::normalize)
+                        if (normalized == null) {
+                            skipped++
+                        } else if (normalized !in allowedDomains && allowedDomains.size < WebDomain.MAX_ALLOWED_DOMAINS) {
+                            allowedDomains += normalized
+                        }
+                    }
+                    else -> skipped++
+                }
+                var allowAllDomains = false
+                val rawAllowAll = storedWebPrefs["allowAllDomains"]
+                if (rawAllowAll != null) {
+                    val parsedAllowAll = (rawAllowAll as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (parsedAllowAll == null) skipped++ else allowAllDomains = parsedAllowAll
+                }
+                var blockPrivateAddresses = true
+                val rawBlockPrivate = storedWebPrefs["blockPrivateAddresses"]
+                if (rawBlockPrivate != null) {
+                    val parsedBlock = (rawBlockPrivate as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (parsedBlock == null) skipped++ else blockPrivateAddresses = parsedBlock
+                }
+                webFetchPrefs = WebFetchPreferences(
+                    allowedDomains = allowedDomains,
+                    allowAllDomains = allowAllDomains,
+                    blockPrivateAddresses = blockPrivateAddresses,
+                )
             }
             else -> skipped++
         }
@@ -464,16 +756,89 @@ object SettingsCodec {
             val value = (storedAsked as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
             if (value == null) skipped++ else asked = value
         }
+        var notificationsSuppressed = false
+        val storedNotificationsSuppressed = stored["notificationsSuppressed"]
+        if (storedNotificationsSuppressed != null) {
+            val value = (storedNotificationsSuppressed as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            if (value == null) {
+                skipped++
+                notificationsSuppressed = true
+            } else {
+                notificationsSuppressed = value
+            }
+        }
+        var microphoneSuppressed = false
+        val storedMicrophoneSuppressed = stored["microphoneSuppressed"]
+        if (storedMicrophoneSuppressed != null) {
+            val value = (storedMicrophoneSuppressed as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            if (value == null) {
+                skipped++
+                microphoneSuppressed = true
+            } else {
+                microphoneSuppressed = value
+            }
+        }
+        var exactAlarmsSuppressed = false
+        val storedExactAlarmsSuppressed = stored["exactAlarmsSuppressed"]
+        if (storedExactAlarmsSuppressed != null) {
+            val value = (storedExactAlarmsSuppressed as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            if (value == null) {
+                skipped++
+                exactAlarmsSuppressed = true
+            } else {
+                exactAlarmsSuppressed = value
+            }
+        }
+        val permissionLastUsed = LinkedHashMap<String, Long>()
+        when (val storedLastUsed = stored["permissionLastUsedMillis"]) {
+            null -> Unit
+            is JsonObject -> for ((permId, rawMillis) in storedLastUsed) {
+                val millis = (rawMillis as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                if (!AppSettings.isValidPermissionId(permId) || millis == null) {
+                    skipped++
+                } else if (permId in permissionLastUsed || permissionLastUsed.size < AppSettings.MAX_TRACKED_PERMISSIONS) {
+                    permissionLastUsed[permId] = millis
+                } else {
+                    skipped++
+                }
+            }
+            else -> skipped++
+        }
         var lifetime = MessageLifetime.DEFAULT
         var lifetimeRead = true
-        val storedLifetime = stored["messageLifetimeDays"]
-        if (storedLifetime != null) {
-            val value = (storedLifetime as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()?.let(MessageLifetime::fromStoredDays)
+        val storedLifetimeHours = stored["messageLifetimeHours"]
+        if (storedLifetimeHours != null) {
+            val value = (storedLifetimeHours as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()?.let(MessageLifetime::fromStoredHours)
             if (value == null) {
                 skipped++
                 lifetimeRead = false
             } else {
                 lifetime = value
+            }
+        } else {
+            val storedLegacyDays = stored["messageLifetimeDays"]
+            if (storedLegacyDays != null) {
+                val value = (storedLegacyDays as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toIntOrNull()?.let(MessageLifetime::fromLegacyStoredDays)
+                if (value == null) {
+                    skipped++
+                    lifetimeRead = false
+                } else {
+                    lifetime = value
+                }
+            }
+        }
+        var pinnedLifetime = PinnedChatLifetime.DEFAULT
+        var pinnedLifetimeRead = true
+        val storedPinnedLifetimeHours = stored["pinnedLifetimeHours"]
+        if (storedPinnedLifetimeHours != null) {
+            val value = (storedPinnedLifetimeHours as? JsonPrimitive)?.takeUnless { it.isString }?.content
+                ?.toIntOrNull()?.let(PinnedChatLifetime::fromStoredHours)
+            if (value == null) {
+                skipped++
+                pinnedLifetimeRead = false
+            } else {
+                pinnedLifetime = value
             }
         }
         var keepMemory = true
@@ -497,13 +862,21 @@ object SettingsCodec {
                 wikipediaEndpoint = wikipediaEndpoint,
                 wikipediaEmail = wikipediaEmail,
                 wikipediaEmailHistory = wikipediaEmailHistory,
+                braveSearch = bravePrefs,
+                webFetch = webFetchPrefs,
                 notificationsAsked = asked,
+                notificationsSuppressed = notificationsSuppressed,
+                microphoneSuppressed = microphoneSuppressed,
+                exactAlarmsSuppressed = exactAlarmsSuppressed,
+                permissionLastUsedMillis = permissionLastUsed,
                 messageLifetime = lifetime,
+                pinnedChatLifetime = pinnedLifetime,
                 keepModelMemory = keepMemory,
             ),
             version,
             skipped,
             messageLifetimeRead = lifetimeRead,
+            pinnedLifetimeRead = pinnedLifetimeRead,
             keepModelMemoryRead = keepMemoryRead,
         )
     }
@@ -621,16 +994,26 @@ class SettingsStore private constructor(
             writer: CoalescingWriter,
             knownMessageLifetime: MessageLifetime? = null,
             knownKeepModelMemory: Boolean? = null,
+            knownPinnedLifetime: PinnedChatLifetime? = null,
         ): SettingsStore {
             val fallback = knownMessageLifetime ?: MessageLifetime.DEFAULT
+            val pinnedFallback = knownPinnedLifetime ?: PinnedChatLifetime.DEFAULT
             val decoded = when (val read = file.read()) {
                 SealedRead.Missing -> return SettingsStore(
                     file, writer,
-                    AppSettings(messageLifetime = fallback, keepModelMemory = knownKeepModelMemory ?: AppSettings().keepModelMemory),
+                    AppSettings(
+                        messageLifetime = fallback,
+                        pinnedChatLifetime = pinnedFallback,
+                        keepModelMemory = knownKeepModelMemory ?: AppSettings().keepModelMemory,
+                    ),
                     issue = null,
                 )
                 SealedRead.Undecryptable -> SettingsCodec.Decoded.Unreadable
-                is SealedRead.Opened -> SettingsCodec.decode(read.plaintext.toString(Charsets.UTF_8))
+                is SealedRead.Opened -> try {
+                    SettingsCodec.decode(read.plaintext.toString(Charsets.UTF_8))
+                } finally {
+                    read.plaintext.fill(0)
+                }
             }
             if (decoded is SettingsCodec.Decoded.Readable && decoded.complete) {
                 file.contentUnderstood()
@@ -639,6 +1022,7 @@ class SettingsStore private constructor(
             val usable = (decoded as? SettingsCodec.Decoded.Readable)?.let { readable ->
                 var settings = readable.settings
                 if (!readable.messageLifetimeRead) settings = settings.copy(messageLifetime = fallback)
+                if (!readable.pinnedLifetimeRead) settings = settings.copy(pinnedChatLifetime = pinnedFallback)
                 if (!readable.keepModelMemoryRead) settings = settings.copy(keepModelMemory = knownKeepModelMemory ?: false)
                 settings
             }
@@ -654,7 +1038,11 @@ class SettingsStore private constructor(
                 is SettingsCodec.Decoded.Readable -> SettingsStore(file, writer, checkNotNull(usable), LoadIssue.PARTLY_READ)
                 SettingsCodec.Decoded.Unreadable -> SettingsStore(
                     file, writer,
-                    AppSettings(messageLifetime = fallback, keepModelMemory = knownKeepModelMemory ?: AppSettings().keepModelMemory),
+                    AppSettings(
+                        messageLifetime = fallback,
+                        pinnedChatLifetime = pinnedFallback,
+                        keepModelMemory = knownKeepModelMemory ?: AppSettings().keepModelMemory,
+                    ),
                     LoadIssue.UNREADABLE,
                 )
             }

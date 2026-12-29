@@ -553,42 +553,70 @@ class LockHardeningTest {
     }
 
     /**
-     * The readable copy of how long messages are kept, and the trusted time, were added without
-     * a new version. A file without them reads and validates: the copy means 7 days and no time
-     * is trusted yet. A value outside the choices, or a mark no clock can give, is a damaged
-     * configuration like any other. Catches a default that would make old files unreadable, a
-     * copy that is not validated, and an unlock that does not record the trusted time.
+     * The readable copy of how long chats are kept, and the trusted time, were added without
+     * a new version. A file without them reads and validates: the copy means 7 days (168 hours)
+     * and no time is trusted yet. Legacy `messageLifetimeDays` files migrate losslessly for
+     * every legacy choice (1, 7, 30, 90, 0). A value outside the choices, or a mark no clock can
+     * give, is a damaged configuration like any other.
      */
     @Test
     fun theMessageLifetimeCopyAndTheTrustedTimeReadFromAnOlderFileAndAreValidated() {
         setUp()
         editStored {
-            it.remove("messageLifetimeDays")
+            it.remove("messageLifetimeHours")
             it.remove("trustedTime")
         }
         assertFalse(configFile.readText().contains("messageLifetime") || configFile.readText().contains("trustedTime"))
         val m = manager()
         assertEquals(StartResult.Locked, m.start())
         assertTrue(m.config!!.isValid(minIterations = 1))
-        assertEquals(7, m.messageLifetimeDays)
+        assertEquals(168, m.messageLifetimeHours)
         assertNull(m.config!!.trustedTime)
 
-        m.unlock(passphrase)
+        // Legacy lock.json files with messageLifetimeDays migrate losslessly for every legacy choice (1, 7, 30, 90, 0).
+        val legacyExpected = mapOf(1 to 24, 7 to 168, 30 to 720, 90 to 2160, 0 to 0)
+        for ((legacyDays, expectedHours) in legacyExpected) {
+            editStored {
+                it.remove("messageLifetimeHours")
+                it["messageLifetimeDays"] = legacyDays
+            }
+            val migrated = manager()
+            assertEquals("legacy days $legacyDays", StartResult.Locked, migrated.start())
+            assertEquals("legacy days $legacyDays", expectedHours, migrated.messageLifetimeHours)
+        }
+        // Invalid legacy messageLifetimeDays values are rejected as damaged configuration.
+        for (badLegacy in listOf<Any?>(2, 3, -7, 365, "never", null)) {
+            editStored {
+                it.remove("messageLifetimeHours")
+                it["messageLifetimeDays"] = badLegacy
+            }
+            assertEquals("legacy $badLegacy", StartResult.Unrecoverable(UnrecoverableReason.CONFIG_UNREADABLE), manager().start())
+        }
+        editStored {
+            it.remove("messageLifetimeDays")
+            it["messageLifetimeHours"] = 168
+        }
+
+        val unlocked = manager()
+        assertEquals(StartResult.Locked, unlocked.start())
+        unlocked.unlock(passphrase)
         assertEquals("an unlock records the trusted time", TimeMark(clock.wall, clock.elapsed, 1), store.read()!!.trustedTime)
 
-        m.setMessageLifetimeDays(LockConfig.MESSAGE_LIFETIME_NEVER)
-        assertThrows(IllegalArgumentException::class.java) { m.setMessageLifetimeDays(2) }
-        assertTrue(configFile.readText(), configFile.readText().contains("\"messageLifetimeDays\":0"))
+        unlocked.setMessageLifetimeHours(LockConfig.MESSAGE_LIFETIME_NEVER)
+        assertThrows(IllegalArgumentException::class.java) { unlocked.setMessageLifetimeHours(2) }
+        assertTrue(configFile.readText(), configFile.readText().contains("\"messageLifetimeHours\":0"))
         val restarted = manager()
         assertEquals(StartResult.Locked, restarted.start())
-        assertEquals("known before any passphrase is entered", 0, restarted.messageLifetimeDays)
+        assertEquals("known before any passphrase is entered", 0, restarted.messageLifetimeHours)
 
-        for (bad in listOf<Any?>(2, -7, 365, "never", null)) {
-            editStored { it["messageLifetimeDays"] = bad }
+        for (bad in listOf<Any?>(2, 3, 6, 48, -7, 365, "never", null)) {
+            editStored { it["messageLifetimeHours"] = bad }
             assertEquals("$bad", StartResult.Unrecoverable(UnrecoverableReason.CONFIG_UNREADABLE), manager().start())
         }
-        editStored { it["messageLifetimeDays"] = 30 }
-        assertEquals(StartResult.Locked, manager().start())
+        for (good in listOf(1, 12, 24, 72, 168, 720, 2160, 0)) {
+            editStored { it["messageLifetimeHours"] = good }
+            assertEquals("$good", StartResult.Locked, manager().start())
+        }
         for (bad in listOf(
             """{"wallMillis":-1,"elapsedMillis":5,"bootCount":1}""",
             """{"wallMillis":5,"elapsedMillis":-1,"bootCount":1}""",

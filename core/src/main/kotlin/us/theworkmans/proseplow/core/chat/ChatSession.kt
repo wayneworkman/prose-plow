@@ -1,11 +1,13 @@
 package us.theworkmans.proseplow.core.chat
 
 import kotlinx.serialization.Serializable
+import us.theworkmans.proseplow.core.brave.BraveSearchTools
 import us.theworkmans.proseplow.core.engine.EngineError
 import us.theworkmans.proseplow.core.engine.FinishReason
 import us.theworkmans.proseplow.core.engine.GenerationEvent
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
+import us.theworkmans.proseplow.core.web.WebUrl
 
 /**
  * One chat. Immutable: every operation returns a new instance and leaves the messages it did not
@@ -29,6 +31,8 @@ import us.theworkmans.proseplow.core.tools.QwenToolFormat
  *   model's format for every request.
  * @property draft text the user has typed but not sent.
  * @property error the failure of the last request, if it failed.
+ * @property pinned true when the user has pinned this chat so it stays at the top of the list and
+ *   is exempt from regular chat expiry (subject only to the pinned-chat lifetime setting).
  */
 @Serializable
 data class ChatSession(
@@ -40,6 +44,7 @@ data class ChatSession(
     val draft: String = "",
     val messages: List<ChatMessage> = emptyList(),
     val error: ChatError? = null,
+    val pinned: Boolean = false,
 ) {
     /** True while a reply is being generated. */
     val isGenerating: Boolean get() = messages.any { it.status == MessageStatus.STREAMING }
@@ -62,6 +67,12 @@ data class ChatSession(
      * keeps the model it was started with, because that is stamped on its message.
      */
     fun withModel(modelId: String): ChatSession = copy(modelId = modelId)
+
+    /**
+     * Marks this chat as pinned or unpinned without changing [updatedAtMillis], so unpinning a
+     * chat returns it to the place its conversation age gives it.
+     */
+    fun withPinned(pinned: Boolean): ChatSession = if (this.pinned == pinned) this else copy(pinned = pinned)
 
     // --- A turn ---
 
@@ -116,12 +127,41 @@ data class ChatSession(
         return copy(messages = messages + message, updatedAtMillis = now)
     }
 
-    /** Attaches verified Wikipedia [sources] to the finished assistant message [assistantId]. */
+    /** Attaches verified Wikipedia or web [sources] to the finished assistant message [assistantId]. */
     fun withAssistantSources(assistantId: String, sources: List<WikiSource>): ChatSession {
         if (sources.isEmpty()) return this
         return updateMessage(assistantId) {
             if (it.role == Role.ASSISTANT && it.sources != sources) it.copy(sources = sources) else it
         }
+    }
+
+    /**
+     * Exact web result URLs returned by non-failed `brave_search` [Role.TOOL] steps in this chat,
+     * preserving first-seen order for downstream URL provenance checks.
+     */
+    fun verifiedBraveSearchUrls(): Set<String> {
+        val urls = LinkedHashSet<String>()
+        for (message in messages) {
+            if (message.role == Role.TOOL && !message.toolFailed && message.toolName == BraveSearchTools.BRAVE_SEARCH) {
+                for (source in message.candidateSources) urls += source.url
+                for (source in message.sources) urls += source.url
+            }
+        }
+        return urls
+    }
+
+    /**
+     * Exact normalised `http(s)://` URL provenance keys written by the user inside [Role.USER]
+     * messages of this chat, for downstream `web_fetch` URL provenance checks.
+     */
+    fun userMessageUrls(): Set<String> {
+        val urls = LinkedHashSet<String>()
+        for (message in messages) {
+            if (message.role == Role.USER) {
+                urls += WebUrl.extractProvenanceKeysFromText(message.text)
+            }
+        }
+        return urls
     }
 
     /**
@@ -292,19 +332,6 @@ data class ChatSession(
         return copy(messages = messages.dropLast(1) + reopened, error = null, updatedAtMillis = clock.nowMillis())
     }
 
-    /**
-     * Keeps only [kept], which are messages of this chat in their order, for messages that have
-     * expired ([MessageExpiry]). A title that followed the first user message follows what is
-     * now the first one, so the text of a removed message does not survive as the title; an
-     * error that belonged to a removed turn goes with it. [updatedAtMillis] stays: the
-     * conversation did not change by anyone's hand.
-     */
-    fun keepingOnly(kept: List<ChatMessage>): ChatSession {
-        val ids = kept.mapTo(HashSet()) { it.id }
-        val error = error?.takeIf { it.userMessageId == null || it.userMessageId in ids }
-        return copy(messages = kept, error = error).retitled(from = this)
-    }
-
     // --- Loading and listing ---
 
     /**
@@ -326,6 +353,7 @@ data class ChatSession(
         modelId = modelId,
         messageCount = messages.size,
         oldestMessageAtMillis = messages.minOfOrNull { it.createdAtMillis },
+        pinned = pinned,
     )
 
     /** The title the first user message gives ([deriveTitle]); empty without one. */

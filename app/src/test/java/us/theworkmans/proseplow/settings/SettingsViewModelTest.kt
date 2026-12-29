@@ -1,9 +1,12 @@
 package us.theworkmans.proseplow.settings
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,12 +17,18 @@ import org.junit.rules.TemporaryFolder
 import us.theworkmans.proseplow.AppSession
 import us.theworkmans.proseplow.SessionFixture
 import us.theworkmans.proseplow.close
+import us.theworkmans.proseplow.core.brave.BraveFreshness
+import us.theworkmans.proseplow.core.brave.BraveSafeSearch
+import us.theworkmans.proseplow.core.brave.BraveSearchTransport
 import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
+import us.theworkmans.proseplow.core.wikipedia.WikipediaProbeStatus
 import us.theworkmans.proseplow.data.ModelOverrides
 import us.theworkmans.proseplow.data.SettingsStore
 import us.theworkmans.proseplow.openSession
+import java.io.File
 import java.util.Locale
 
 /** The Settings screen's ViewModel over the real session: edits are saved as they are made. */
@@ -591,6 +600,356 @@ class SettingsViewModelTest {
         assertEquals(SettingsStore.LoadIssue.UNREADABLE, viewModel.loadIssue.value)
         viewModel.loadIssueShown()
         assertNull(viewModel.loadIssue.value)
+        session.close()
+    }
+
+    @Test
+    fun theWikipediaPanelAndSummaryStayInStepAndInvalidateSavedModelMemory() = runTest {
+        val app = SessionFixture(temp.root, testScheduler)
+        val session = app.open()
+        runCurrent()
+        val settingsPage = viewModelOver(session)
+        val wikipediaPanel = viewModelOver(session)
+        val modelPage = viewModelOver(session)
+
+        assertEquals(listOf(ModelCatalog.QWEN35_0_8B), wikipediaPanel.toolCapableModels)
+        assertEquals(
+            emptyList<ModelSpec>(),
+            SettingsViewModel(session.settings, emptyList()).toolCapableModels,
+        )
+        assertEquals(
+            emptyList<ModelSpec>(),
+            SettingsViewModel(session.settings, listOf(ModelCatalog.PEACEBELL_V1_291M)).toolCapableModels,
+        )
+
+        assertEquals(
+            SettingsViewModel.WikipediaSummary(
+                endpointUrl = "https://en.wikipedia.org",
+                enabledModelCount = 0,
+                probe = SettingsViewModel.WikipediaProbeSummary.NONE,
+            ),
+            settingsPage.wikipediaSummary(settingsPage.stored.value),
+        )
+
+        fun plantMemory(): File {
+            app.layout.modelMemory.mkdirs()
+            return File(app.layout.modelMemory, "${session.openSession.id}.enc").apply {
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
+        }
+
+        // Turning Wikipedia on from the Wikipedia panel under en.wikipedia.org with no email prompts first.
+        val firstMemory = plantMemory()
+        wikipediaPanel.onWikipediaSwitchTap(qwen, true)
+        runCurrent()
+        assertEquals(SettingsViewModel.WikipediaEmailPrompt.Enabling(qwen), wikipediaPanel.wikipediaEmailPrompt.value)
+        assertFalse(modelPage.wikipediaEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        assertTrue("memory stays until the switch actually changes", firstMemory.exists())
+
+        assertTrue(wikipediaPanel.saveWikipediaEmailAndEnable(qwen, "reader@example.com"))
+        runCurrent()
+        assertNull(wikipediaPanel.wikipediaEmailPrompt.value)
+        assertEquals("reader@example.com", settingsPage.stored.value.wikipediaEmail)
+        assertTrue(modelPage.wikipediaEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        assertFalse("enabling Wikipedia deletes saved model memory at once", firstMemory.exists())
+        assertEquals(
+            SettingsViewModel.WikipediaSummary(
+                endpointUrl = "https://en.wikipedia.org",
+                enabledModelCount = 1,
+                probe = SettingsViewModel.WikipediaProbeSummary.NONE,
+            ),
+            settingsPage.wikipediaSummary(settingsPage.stored.value),
+        )
+
+        // Turning Wikipedia off from the model's own page updates the Wikipedia panel and deletes saved memory.
+        val secondMemory = plantMemory()
+        modelPage.onWikipediaSwitchTap(qwen, false)
+        runCurrent()
+        assertFalse(wikipediaPanel.wikipediaEnabled(ModelCatalog.QWEN35_0_8B, wikipediaPanel.stored.value))
+        assertFalse("disabling Wikipedia deletes saved model memory at once", secondMemory.exists())
+        assertEquals(0, settingsPage.wikipediaSummary(settingsPage.stored.value).enabledModelCount)
+
+        // Clearing email and enabling without email from the Wikipedia panel also deletes saved memory.
+        wikipediaPanel.clearWikipediaEmail()
+        runCurrent()
+        val thirdMemory = plantMemory()
+        wikipediaPanel.onWikipediaSwitchTap(qwen, true)
+        assertEquals(SettingsViewModel.WikipediaEmailPrompt.Enabling(qwen), wikipediaPanel.wikipediaEmailPrompt.value)
+        wikipediaPanel.enableWikipediaWithoutEmail(qwen)
+        runCurrent()
+        assertNull(wikipediaPanel.wikipediaEmailPrompt.value)
+        assertTrue(wikipediaPanel.wikipediaEnabled(ModelCatalog.QWEN35_0_8B, wikipediaPanel.stored.value))
+        assertFalse(thirdMemory.exists())
+
+        // Custom endpoint probe statuses map cleanly onto the Settings summary row.
+        wikipediaPanel.onWikipediaEndpointChange("https://wiki.lan:8443/wiki/Main_Page")
+        val custom = settingsPage.stored.value.wikipediaEndpoint
+        val other = (WikipediaEndpoint.parse("http://192.168.1.10:8080") as WikipediaEndpoint.Parsed.Valid).endpoint
+        assertEquals("https://wiki.lan:8443", custom.baseUrl)
+        assertEquals(
+            SettingsViewModel.WikipediaProbeSummary.CHECKING,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.CheckingSearch(custom)).probe,
+        )
+        assertEquals(
+            SettingsViewModel.WikipediaProbeSummary.CHECKING,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.CheckingArticle(custom, "Alphabet")).probe,
+        )
+        assertEquals(
+            SettingsViewModel.WikipediaProbeSummary.CONNECTED,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.Passed(custom, "Alphabet", "Alphabet")).probe,
+        )
+        assertEquals(
+            SettingsViewModel.WikipediaProbeSummary.FAILED,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.SearchFailed(custom, "Connection refused")).probe,
+        )
+        assertEquals(
+            SettingsViewModel.WikipediaProbeSummary.FAILED,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.ArticleFailed(custom, "Alphabet", "Timeout")).probe,
+        )
+        assertEquals(
+            "a probe status from an earlier endpoint is ignored",
+            SettingsViewModel.WikipediaProbeSummary.NONE,
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.Passed(other, "Alphabet", "Alphabet")).probe,
+        )
+
+        wikipediaPanel.useDefaultWikipediaEndpoint()
+        assertEquals(
+            SettingsViewModel.WikipediaSummary(
+                endpointUrl = "https://en.wikipedia.org",
+                enabledModelCount = 1,
+                probe = SettingsViewModel.WikipediaProbeSummary.NONE,
+            ),
+            settingsPage.wikipediaSummary(settingsPage.stored.value, WikipediaProbeStatus.Passed(custom, "Alphabet", "Alphabet")),
+        )
+
+        // Toggling Calculator invalidates saved model memory (STORE-27), ignores non-tool models, and survives restoreDefaults.
+        assertFalse(modelPage.calculatorEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        modelPage.onCalculatorChange(peacebell, true)
+        assertFalse(modelPage.calculatorEnabled(ModelCatalog.PEACEBELL_V1_291M, modelPage.stored.value))
+
+        val fourthMemory = plantMemory()
+        modelPage.onCalculatorChange(qwen, true)
+        runCurrent()
+        assertTrue(modelPage.calculatorEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        assertFalse("enabling Calculator deletes saved model memory at once", fourthMemory.exists())
+
+        modelPage.onTemperatureChange(qwen, "0.5")
+        modelPage.restoreDefaults(qwen)
+        assertTrue("restoreDefaults leaves Calculator enabled", modelPage.calculatorEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+
+        val fifthMemory = plantMemory()
+        modelPage.onCalculatorChange(qwen, false)
+        runCurrent()
+        assertFalse(modelPage.calculatorEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        assertFalse("disabling Calculator deletes saved model memory at once", fifthMemory.exists())
+        session.close()
+    }
+
+    @Test
+    fun theBraveSearchPanelPreferencesKeyProbeAndModelSwitchesStayInStepAndInvalidateMemory() = runTest {
+        var shouldFailProbe = false
+        var probeCallCount = 0
+        val app = SessionFixture(temp.root, testScheduler).apply {
+            braveSearchTransport = BraveSearchTransport { request ->
+                probeCallCount++
+                if (shouldFailProbe) {
+                    throw java.io.IOException("Brave Search rejected the API key (HTTP 401).")
+                }
+                assertEquals(1, request.count)
+                """{"web":{"results":[{"title":"Prose Plow","url":"https://github.com/wayneworkman/prose-plow","description":"Offline Android LLM app"}]}}"""
+            }
+        }
+        Dispatchers.setMain(app.dispatcher)
+        try {
+            val session = app.open()
+            runCurrent()
+            val settingsPage = viewModelOver(session)
+            val braveSettingsVm = viewModelOver(session)
+            val modelPage = viewModelOver(session)
+            val keyVm = BraveSearchSettingsViewModel(
+                keyStore = session.braveApiKeyStore,
+                transport = session.braveSearchTransport,
+                ioDispatcher = app.dispatcher,
+            )
+
+            assertEquals(
+                SettingsViewModel.BraveSearchSummary(hasApiKey = false, enabledModelCount = 0),
+                settingsPage.braveSearchSummary(settingsPage.stored.value, keyVm.hasKey.value),
+            )
+
+            // Testing without a saved key fails immediately.
+            keyVm.testApiKey()
+            assertTrue(keyVm.testStatus.value is BraveSearchSettingsViewModel.KeyTestStatus.Failed)
+
+            // Saving an API key wipes the caller's CharArray synchronously, updates hasKey, and passes the live probe.
+            val rawChars = "  BSA_panel_test_key  ".toCharArray()
+            keyVm.saveApiKey(rawChars)
+            assertTrue("saveApiKey must wipe input CharArray", rawChars.all { it == '\u0000' })
+            runCurrent()
+            assertTrue(keyVm.hasKey.value)
+
+            keyVm.testApiKey()
+            runCurrent()
+            assertEquals(BraveSearchSettingsViewModel.KeyTestStatus.Passed(1), keyVm.testStatus.value)
+
+            shouldFailProbe = true
+            keyVm.testApiKey()
+            runCurrent()
+            val failedProbe = keyVm.testStatus.value as BraveSearchSettingsViewModel.KeyTestStatus.Failed
+            assertTrue("HTTP 401" in failedProbe.detail)
+
+            // Search preference pickers update settings.enc urgently.
+            braveSettingsVm.onBraveResultCountChange(10)
+            braveSettingsVm.onBraveResultCountChange(7) // Ignored invalid choice
+            braveSettingsVm.onBraveSafeSearchChange(BraveSafeSearch.STRICT)
+            braveSettingsVm.onBraveFreshnessChange(BraveFreshness.PAST_MONTH)
+            assertEquals(10, settingsPage.stored.value.braveSearch.defaultCount)
+            assertEquals(BraveSafeSearch.STRICT, settingsPage.stored.value.braveSearch.safeSearch)
+            assertEquals(BraveFreshness.PAST_MONTH, settingsPage.stored.value.braveSearch.freshness)
+
+            // Per-model Brave Search toggle ignores non-tool models, syncs across screens, survives restoreDefaults, and invalidates model memory.
+            braveSettingsVm.onBraveSearchChange(peacebell, true)
+            assertFalse(modelPage.braveSearchEnabled(ModelCatalog.PEACEBELL_V1_291M, modelPage.stored.value))
+
+            app.layout.modelMemory.mkdirs()
+            val memory1 = File(app.layout.modelMemory, "${session.openSession.id}.enc").apply { writeBytes(byteArrayOf(1, 2)) }
+            braveSettingsVm.onBraveSearchChange(qwen, true)
+            runCurrent()
+            assertTrue(modelPage.braveSearchEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+            assertFalse("enabling Brave Search deletes saved model memory at once", memory1.exists())
+            assertEquals(
+                SettingsViewModel.BraveSearchSummary(hasApiKey = true, enabledModelCount = 1),
+                settingsPage.braveSearchSummary(settingsPage.stored.value, keyVm.hasKey.value),
+            )
+
+            modelPage.onTemperatureChange(qwen, "0.6")
+            modelPage.restoreDefaults(qwen)
+            assertTrue("restoreDefaults preserves Brave Search switch", modelPage.braveSearchEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+
+            // Clearing key removes brave-key.enc and updates summary.
+            keyVm.clearApiKey()
+            runCurrent()
+            assertFalse(keyVm.hasKey.value)
+            assertFalse(app.layout.braveKey.exists())
+
+            val memory2 = File(app.layout.modelMemory, "${session.openSession.id}.enc").apply { writeBytes(byteArrayOf(3, 4)) }
+            modelPage.onBraveSearchChange(qwen, false)
+            runCurrent()
+            assertFalse(braveSettingsVm.braveSearchEnabled(ModelCatalog.QWEN35_0_8B, braveSettingsVm.stored.value))
+            assertFalse("disabling Brave Search deletes saved model memory at once", memory2.exists())
+
+            // saveAndTestApiKey saves pending input and runs the live probe in one action.
+            shouldFailProbe = false
+            val callsBeforeOneStep = probeCallCount
+            val oneStepChars = "BSA_one_step".toCharArray()
+            keyVm.saveAndTestApiKey(oneStepChars)
+            assertTrue(oneStepChars.all { it == '\u0000' })
+            runCurrent()
+            assertTrue(keyVm.hasKey.value)
+            assertEquals(callsBeforeOneStep + 1, probeCallCount)
+            assertEquals(BraveSearchSettingsViewModel.KeyTestStatus.Passed(1), keyVm.testStatus.value)
+
+            // If a key is already saved on disk and saveAndTestApiKey fails to save a replacement
+            // (invalid token or IOException on atomic rename), it aborts with Failed and NEVER probes
+            // the old saved key on disk.
+            val invalidReplacement = "bad key with spaces".toCharArray()
+            keyVm.saveAndTestApiKey(invalidReplacement)
+            assertTrue(invalidReplacement.all { it == '\u0000' })
+            runCurrent()
+            assertEquals("invalid replacement must not probe old key", callsBeforeOneStep + 1, probeCallCount)
+            assertTrue(keyVm.testStatus.value is BraveSearchSettingsViewModel.KeyTestStatus.Failed)
+
+            // Simulate atomic write IOException by blocking brave-key.enc.tmp as a non-empty directory.
+            val tmpBlocker = File(app.layout.braveKey.parentFile, "${app.layout.braveKey.name}.tmp")
+            assertTrue(tmpBlocker.mkdirs())
+            File(tmpBlocker, "child").writeBytes(byteArrayOf(1))
+            val ioFailingReplacement = "BSA_new_key_blocked".toCharArray()
+            keyVm.saveAndTestApiKey(ioFailingReplacement)
+            assertTrue(ioFailingReplacement.all { it == '\u0000' })
+            runCurrent()
+            assertEquals("save IOException must not probe old key or overwrite Failed", callsBeforeOneStep + 1, probeCallCount)
+            assertTrue(keyVm.testStatus.value is BraveSearchSettingsViewModel.KeyTestStatus.Failed)
+            tmpBlocker.deleteRecursively()
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun webFetchPanelAndAllowedDomainsManageSwitchesNormaliseDomainsAndInvalidateModelMemory() = runTest {
+        val app = SessionFixture(temp.root, testScheduler)
+        var session = app.open()
+        runCurrent()
+
+        var settingsPage = viewModelOver(session)
+        val webFetchVm = viewModelOver(session)
+        val domainsVm = viewModelOver(session)
+        val modelPage = viewModelOver(session)
+
+        assertEquals(
+            SettingsViewModel.WebFetchSummary(allowAllDomains = false, allowedDomainCount = 0, enabledModelCount = 0),
+            settingsPage.webFetchSummary(settingsPage.stored.value),
+        )
+        assertTrue(settingsPage.stored.value.webFetch.blockPrivateAddresses)
+        assertFalse(settingsPage.stored.value.webFetch.allowAllDomains)
+
+        // Add and validate allowed domains.
+        assertFalse(domainsVm.addWebFetchAllowedDomain(""))
+        assertFalse(domainsVm.addWebFetchAllowedDomain("https://example.com/guide"))
+        assertFalse(domainsVm.addWebFetchAllowedDomain("com"))
+        assertTrue(domainsVm.addWebFetchAllowedDomain("  *.Docs.Example.COM. "))
+        assertTrue(domainsVm.addWebFetchAllowedDomain("kotlinlang.org"))
+        assertTrue("re-adding duplicate domain succeeds idempotently", domainsVm.addWebFetchAllowedDomain("DOCS.example.com"))
+        assertEquals(
+            listOf("docs.example.com", "kotlinlang.org"),
+            settingsPage.stored.value.webFetch.allowedDomains,
+        )
+
+        // Toggle SSRF private-address block and Allow all domains.
+        webFetchVm.onWebFetchBlockPrivateChange(false)
+        domainsVm.onWebFetchAllowAllDomainsChange(true)
+        assertFalse(settingsPage.stored.value.webFetch.blockPrivateAddresses)
+        assertTrue(settingsPage.stored.value.webFetch.allowAllDomains)
+
+        // Per-model Web fetch toggle ignores non-tool models, syncs across screens, survives restoreDefaults, and deletes model memory.
+        webFetchVm.onWebFetchChange(peacebell, true)
+        assertFalse(modelPage.webFetchEnabled(ModelCatalog.PEACEBELL_V1_291M, modelPage.stored.value))
+
+        app.layout.modelMemory.mkdirs()
+        val memory1 = File(app.layout.modelMemory, "${session.openSession.id}.enc").apply { writeBytes(byteArrayOf(1, 2)) }
+        webFetchVm.onWebFetchChange(qwen, true)
+        runCurrent()
+        assertTrue(modelPage.webFetchEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+        assertFalse("enabling Web fetch deletes saved model memory at once", memory1.exists())
+        assertEquals(
+            SettingsViewModel.WebFetchSummary(allowAllDomains = true, allowedDomainCount = 2, enabledModelCount = 1),
+            settingsPage.webFetchSummary(settingsPage.stored.value),
+        )
+
+        modelPage.onTemperatureChange(qwen, "0.4")
+        modelPage.restoreDefaults(qwen)
+        assertTrue("restoreDefaults preserves Web fetch switch", modelPage.webFetchEnabled(ModelCatalog.QWEN35_0_8B, modelPage.stored.value))
+
+        domainsVm.removeWebFetchAllowedDomain("docs.example.com")
+        domainsVm.onWebFetchAllowAllDomainsChange(false)
+        assertEquals(listOf("kotlinlang.org"), settingsPage.stored.value.webFetch.allowedDomains)
+
+        // Encrypted persistence across lock/unlock with zero cleartext domain names on disk.
+        session.close()
+        assertFalse(app.diskContains("kotlinlang.org"))
+
+        session = app.open()
+        settingsPage = viewModelOver(session)
+        assertEquals(listOf("kotlinlang.org"), settingsPage.stored.value.webFetch.allowedDomains)
+        assertFalse(settingsPage.stored.value.webFetch.blockPrivateAddresses)
+        assertFalse(settingsPage.stored.value.webFetch.allowAllDomains)
+        assertTrue(settingsPage.webFetchEnabled(ModelCatalog.QWEN35_0_8B, settingsPage.stored.value))
+
+        val memory2 = File(app.layout.modelMemory, "${session.openSession.id}.enc").apply { writeBytes(byteArrayOf(3, 4)) }
+        settingsPage.onWebFetchChange(qwen, false)
+        runCurrent()
+        assertFalse("disabling Web fetch deletes saved model memory at once", memory2.exists())
         session.close()
     }
 }

@@ -285,7 +285,7 @@ class ReadAheadChatTest {
                 exchange(session, "A new question", listOf("A new answer."))
                 assertEquals(1, app.engine.activeReadAheads)
                 val forgets = app.engine.forgetCount
-                session.changeMessageLifetime(MessageLifetime.ONE_DAY)
+                session.changeMessageLifetime(MessageLifetime.TWENTY_FOUR_HOURS)
                 runCurrent()
                 assertEquals(what, 0, app.engine.activeReadAheads)
                 assertEquals(what, forgets + 1, app.engine.forgetCount)

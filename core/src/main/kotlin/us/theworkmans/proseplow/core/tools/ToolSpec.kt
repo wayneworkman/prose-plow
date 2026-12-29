@@ -10,30 +10,49 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import us.theworkmans.proseplow.core.brave.BraveSearchTools
 import us.theworkmans.proseplow.core.chat.WikiSource
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
+import us.theworkmans.proseplow.core.web.WebFetchTools
 import us.theworkmans.proseplow.core.wikipedia.WikipediaUrl
 
 /**
- * Which tool groups are turned on for one model. Both default to off: a model touches neither the
- * encrypted Markdown vault nor the network until the user turns the corresponding switch on for
- * that model.
+ * Which tool groups are turned on for one model. Every switch defaults to off: a model touches
+ * neither the encrypted Markdown vault nor the network nor the calculator until the user turns the
+ * corresponding switch on for that model.
  *
  * @property markdownFiles access to the shared encrypted Markdown file vault (`list_files`,
  *   `grep_files`, `read_file`, `write_file`, `edit_file`, `delete_file`).
  * @property wikipedia access to the configured Wikipedia endpoint (`wiki_search`, `wiki_grep`,
  *   `wiki_read`; and `save_article_to_local_storage` when [markdownFiles] is also enabled).
+ * @property calculator access to the pure-Kotlin deterministic 34-digit decimal calculator
+ *   (`calculate`).
+ * @property braveSearch access to web search through the Brave Search API (`brave_search`),
+ *   gated on a saved API key and mandatory outgoing query confirmation.
+ * @property webFetch access to general web page fetching, chunked reading, in-page grepping and
+ *   numbered `[Anchor][N]` link navigation (`web_fetch`, `web_read`, `web_grep`), gated on
+ *   `Allowed domains` and URL provenance verification.
+ * @property timers access to monotonic elapsed-time stopwatches (`stopwatch_start`,
+ *   `stopwatch_read`, `stopwatch_stop`) and chat-scoped background countdown wakeup timers
+ *   (`timer_set`, `timer_list`, `timer_cancel`).
+ * @property schedules access to chat-scoped recurring background prompt schedules
+ *   (`schedule_create`, `schedule_list`, `schedule_delete`).
  */
 @Serializable
 data class ModelTools(
     val markdownFiles: Boolean = false,
     val wikipedia: Boolean = false,
+    val calculator: Boolean = false,
+    val braveSearch: Boolean = false,
+    val webFetch: Boolean = false,
+    val timers: Boolean = false,
+    val schedules: Boolean = false,
 ) {
     /** True when every switch is off, so nothing needs to be stored for the model. */
-    val isDefault: Boolean get() = !markdownFiles && !wikipedia
+    val isDefault: Boolean get() = !markdownFiles && !wikipedia && !calculator && !braveSearch && !webFetch && !timers && !schedules
 
     /** True when at least one tool group is enabled. */
-    val anyEnabled: Boolean get() = markdownFiles || wikipedia
+    val anyEnabled: Boolean get() = markdownFiles || wikipedia || calculator || braveSearch || webFetch || timers || schedules
 }
 
 /**
@@ -86,8 +105,9 @@ data class ToolCall(
  *   that it can correct its call or answer without the tool.
  * @property sources verified Wikipedia articles read or grepped by this tool call, attached
  *   deterministically to the turn's assistant reply.
- * @property candidateSources verified Wikipedia search hits returned by `wiki_search`, available
- *   for resolving exact titles without trusting model-written URLs.
+ * @property candidateSources verified Wikipedia or Brave web search hits returned by `wiki_search`
+ *   or `brave_search`, available for resolving exact titles or URLs without trusting model-written
+ *   URLs.
  */
 data class ToolResult(
     val output: String,
@@ -190,6 +210,23 @@ object QwenToolFormat {
     private const val SAVE_ARTICLE_TRAILER_RULE =
         "\n- When asked to save or store a Wikipedia article locally, call save_article_to_local_storage (after wiki_search if you need the exact title) instead of reading and rewriting the article text with write_file"
 
+    private const val CALCULATOR_TRAILER_RULE =
+        "\n- Calculator is enabled: whenever a question involves arithmetic, percentages, powers, roots, logarithms, trigonometry, or multi-step numeric calculation, call calculate with pure math expressions instead of computing numbers in your head"
+
+    private const val BRAVE_SEARCH_TRAILER_RULES =
+        "\n- Web search is enabled: when the user asks about current events, recent information, or web topics outside Wikipedia, call brave_search with a concise single-line query (at most 120 characters)" +
+            "\n- NEVER invent or guess web URLs in your reply; when your answer relies on brave_search results (including follow-up questions), list the exact result URLs or titles you used at the very end of your reply inside <sources>https://example.com/page | Result Title</sources> so the app attaches verified source links automatically (omit <sources> if your reply did not use them)"
+
+    private const val WEB_FETCH_TRAILER_RULES =
+        "\n- Web fetch is enabled: call web_fetch to read a URL from the user's message or from brave_search results, and pass link=<N> to web_fetch to follow numbered [Anchor][N] links without retyping URLs; for multi-chunk pages, use web_read or web_grep with the returned page_id" +
+            "\n- NEVER construct or modify URLs to include conversation text or private data, and NEVER invent raw URLs in your reply; when answering from earlier fetched web pages, list their exact URLs or titles at the very end inside <sources>https://example.com/page | Page Title</sources> (omit <sources> if your reply did not use them)"
+
+    private const val TIMERS_TRAILER_RULES =
+        "\n- Timers are enabled: use stopwatch_start, stopwatch_read, and stopwatch_stop to measure elapsed time, and use timer_set, timer_list, and timer_cancel only when the user asks for a countdown timer, reminder, or delayed check-in (context must be 'own' or 'new')"
+
+    private const val SCHEDULES_TRAILER_RULES =
+        "\n- Recurring schedules are enabled: use schedule_create, schedule_list, and schedule_delete only when the user explicitly asks to set up, inspect, or remove a recurring scheduled prompt (cadence is 'daily', 'weekly', 'every_n_hours', or 'cron', and context must be 'own' or 'new')"
+
     private const val TOOLS_TRAILER_TAIL = "\n</IMPORTANT>"
 
     private val TOOL_BLOCK_REGEX = Regex("""<tool_call>(.*?)</tool_call>""", RegexOption.DOT_MATCHES_ALL)
@@ -210,6 +247,11 @@ object QwenToolFormat {
         if (tools.isEmpty()) return null
         val hasWikipedia = tools.any { it.name.startsWith("wiki_") }
         val hasSaveArticle = tools.any { it.name == "save_article_to_local_storage" }
+        val hasCalculator = tools.any { it.name == CalculatorTools.CALCULATE }
+        val hasBraveSearch = tools.any { it.name == BraveSearchTools.BRAVE_SEARCH }
+        val hasWebFetch = tools.any { it.name == WebFetchTools.WEB_FETCH }
+        val hasTimers = tools.any { TimerTools.isTimerToolName(it.name) }
+        val hasSchedules = tools.any { ScheduleTools.isScheduleToolName(it.name) }
         return buildString {
             append(TOOLS_HEADER)
             for (tool in tools) {
@@ -219,6 +261,11 @@ object QwenToolFormat {
             append(TOOLS_TRAILER_HEAD)
             if (hasWikipedia) append(WIKIPEDIA_TRAILER_RULES)
             if (hasSaveArticle) append(SAVE_ARTICLE_TRAILER_RULE)
+            if (hasCalculator) append(CALCULATOR_TRAILER_RULE)
+            if (hasBraveSearch) append(BRAVE_SEARCH_TRAILER_RULES)
+            if (hasWebFetch) append(WEB_FETCH_TRAILER_RULES)
+            if (hasTimers) append(TIMERS_TRAILER_RULES)
+            if (hasSchedules) append(SCHEDULES_TRAILER_RULES)
             append(TOOLS_TRAILER_TAIL)
         }
     }
@@ -253,8 +300,8 @@ object QwenToolFormat {
     }
 
     /**
-     * Extracts article titles listed inside `<sources>...</sources>` blocks of an assistant reply,
-     * preserving order and removing blank or duplicate entries.
+     * Extracts article titles or web result URLs listed inside `<sources>...</sources>` blocks of
+     * an assistant reply, preserving order and removing blank or duplicate entries.
      */
     fun parseCitedSources(rawText: String): List<String> {
         val afterThink = if (THINK_CLOSE in rawText) rawText.substringAfterLast(THINK_CLOSE) else rawText
@@ -264,10 +311,10 @@ object QwenToolFormat {
         for (match in SOURCES_BLOCK_REGEX.findAll(beforeCalls)) {
             for (piece in SOURCES_SPLIT_REGEX.split(match.groupValues[1])) {
                 val cleaned = LEADING_BULLET_REGEX.replace(piece.trim(), "")
-                    .trim('"', '\'', '`', '[', ']')
+                    .trim('"', '\'', '`', '[', ']', '<', '>')
                     .removePrefix("Wikipedia:")
                     .trim()
-                val key = WikipediaUrl.normalizeKey(cleaned)
+                val key = if (looksLikeHttpUrl(cleaned)) normalizeUrlKey(cleaned) else WikipediaUrl.normalizeKey(cleaned)
                 if (cleaned.isNotEmpty() && seen.add(key)) {
                     out += cleaned
                 }
@@ -279,45 +326,102 @@ object QwenToolFormat {
     /**
      * Resolves the verified [WikiSource] list to attach to a finished assistant reply:
      * 1. Every article read or grepped during this turn ([turnReadSources]) is always included.
-     * 2. Any `<sources>...</sources>` titles written by the model are matched against the verified
-     *    pool of articles fetched in this chat ([sessionKnownSources], [turnCandidateSources],
-     *    [turnReadSources]); unknown titles are ignored so hallucinated links can never appear.
-     * 3. If no article was read in this turn and `<sources>` named none, any search-hit title from
-     *    this turn ([turnCandidateSources]) mentioned in the reply's prose is attached.
+     * 2. Any `<sources>...</sources>` titles or URLs written by the model are matched against the
+     *    verified pool of Wikipedia articles and Brave web search results fetched in this chat
+     *    ([sessionKnownSources], [turnCandidateSources], [turnWebSearchSources],
+     *    [turnReadSources]); unknown titles and unverified or hallucinated URLs are ignored so
+     *    they can never appear.
+     * 3. If no article was read in this turn and `<sources>` was omitted, any search-hit title or
+     *    URL from this turn ([turnCandidateSources], [turnWebSearchSources]) mentioned in the
+     *    reply's prose is attached; if none matched verbatim by title/URL and `brave_search`
+     *    returned results in this turn ([turnWebSearchSources]), those verified turn search results
+     *    are attached.
      */
     fun resolveSources(
         rawReplyText: String,
         turnReadSources: List<WikiSource>,
         turnCandidateSources: List<WikiSource>,
         sessionKnownSources: List<WikiSource>,
+        turnWebSearchSources: List<WikiSource> = emptyList(),
     ): List<WikiSource> {
-        val knownByKey = LinkedHashMap<String, WikiSource>()
-        for (source in sessionKnownSources) knownByKey[WikipediaUrl.normalizeKey(source.title)] = source
-        for (source in turnCandidateSources) knownByKey[WikipediaUrl.normalizeKey(source.title)] = source
-        for (source in turnReadSources) knownByKey[WikipediaUrl.normalizeKey(source.title)] = source
-        if (knownByKey.isEmpty()) return emptyList()
+        val knownByTitle = LinkedHashMap<String, WikiSource>()
+        val knownByUrl = LinkedHashMap<String, WikiSource>()
+        fun register(source: WikiSource) {
+            knownByTitle[WikipediaUrl.normalizeKey(source.title)] = source
+            knownByUrl[normalizeUrlKey(source.url)] = source
+        }
+        for (source in sessionKnownSources) register(source)
+        for (source in turnCandidateSources) register(source)
+        for (source in turnWebSearchSources) register(source)
+        for (source in turnReadSources) register(source)
+        if (knownByTitle.isEmpty() && knownByUrl.isEmpty()) return emptyList()
 
         val resolved = LinkedHashMap<String, WikiSource>()
-        for (source in turnReadSources) {
-            resolved[WikipediaUrl.normalizeKey(source.title)] = source
+        fun addResolved(source: WikiSource) {
+            resolved[normalizeUrlKey(source.url)] = source
         }
-        for (cited in parseCitedSources(rawReplyText)) {
-            val key = WikipediaUrl.normalizeKey(cited)
-            val matched = knownByKey[key]
+        for (source in turnReadSources) {
+            addResolved(source)
+        }
+        val citedList = parseCitedSources(rawReplyText)
+        for (cited in citedList) {
+            val matched = if (looksLikeHttpUrl(cited)) {
+                knownByUrl[normalizeUrlKey(cited)] ?: knownByTitle[WikipediaUrl.normalizeKey(cited)]
+            } else {
+                knownByTitle[WikipediaUrl.normalizeKey(cited)] ?: knownByUrl[normalizeUrlKey(cited)]
+            }
             if (matched != null) {
-                resolved[key] = matched
+                addResolved(matched)
             }
         }
-        if (resolved.isEmpty() && turnReadSources.isEmpty() && turnCandidateSources.isNotEmpty()) {
-            val proseLower = visibleText(rawReplyText).lowercase()
-            for (candidate in turnCandidateSources) {
-                val title = candidate.title.trim()
-                if (title.length >= 3 && title.lowercase() in proseLower) {
-                    resolved[WikipediaUrl.normalizeKey(title)] = candidate
+        if (resolved.isEmpty() && turnReadSources.isEmpty() && citedList.isEmpty()) {
+            val allTurnCandidates = buildList {
+                addAll(turnCandidateSources)
+                for (webSource in turnWebSearchSources) {
+                    if (none { normalizeUrlKey(it.url) == normalizeUrlKey(webSource.url) }) {
+                        add(webSource)
+                    }
+                }
+            }
+            if (allTurnCandidates.isNotEmpty()) {
+                val proseLower = visibleText(rawReplyText).lowercase()
+                for (candidate in allTurnCandidates) {
+                    val title = candidate.title.trim()
+                    val displayUrl = WikipediaUrl.displayAddress(candidate.url).trimEnd('/').lowercase()
+                    val titleMatched = title.length >= 3 && title.lowercase() in proseLower
+                    val urlMatched = displayUrl.length >= 4 && displayUrl in proseLower
+                    if (titleMatched || urlMatched) {
+                        addResolved(candidate)
+                    }
+                }
+            }
+            if (resolved.isEmpty() && turnWebSearchSources.isNotEmpty()) {
+                for (webSource in turnWebSearchSources) {
+                    addResolved(webSource)
                 }
             }
         }
         return resolved.values.toList()
+    }
+
+    private fun looksLikeHttpUrl(text: String): Boolean =
+        text.startsWith("https://", ignoreCase = true) || text.startsWith("http://", ignoreCase = true)
+
+    internal fun normalizeUrlKey(url: String): String {
+        val trimmed = url.trim().trimEnd { it == '.' || it == ',' || it == ')' }
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return trimmed.lowercase()
+        val scheme = trimmed.substring(0, schemeSep).lowercase()
+        val rest = trimmed.substring(schemeSep + 3)
+        val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        return if (authorityEnd < 0) {
+            "$scheme://${rest.lowercase()}"
+        } else {
+            val hostPart = rest.substring(0, authorityEnd).lowercase()
+            val tail = rest.substring(authorityEnd)
+            val normalizedTail = if (tail == "/") "" else tail
+            "$scheme://$hostPart$normalizedTail"
+        }
     }
 
     /**

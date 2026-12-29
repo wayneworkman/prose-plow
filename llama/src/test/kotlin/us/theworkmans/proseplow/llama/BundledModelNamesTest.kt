@@ -16,21 +16,21 @@ import java.io.File
  */
 class BundledModelNamesTest {
 
-    /** The ids of the manifest entries with `"purpose": "bundled"`, read without a JSON library. */
-    private fun bundledIds(): List<String> {
+    /** The ids of the manifest entries with `"purpose": [purpose]`, read without a JSON library. */
+    private fun idsWithPurpose(purpose: String): List<String> {
         val manifest = File(checkNotNull(System.getProperty("proseplow.manifest")) { "the test task passes the manifest's path" }).readText()
         val ids = ArrayList<String>()
         // Entries are objects of the "models" array; each has an id before its purpose.
         for (entry in manifest.split(Regex("""\{\s*"id"\s*:\s*""")).drop(1)) {
             val id = entry.substringAfter('"').substringBefore('"')
-            if (Regex(""""purpose"\s*:\s*"bundled"""").containsMatchIn(entry.substringBefore("\n    }"))) ids += id
+            if (Regex(""""purpose"\s*:\s*"${Regex.escape(purpose)}"""").containsMatchIn(entry.substringBefore("\n    }"))) ids += id
         }
         return ids
     }
 
     @Test
     fun `every bundled model of the manifest is a catalogue model with the asset name the build writes`() {
-        val ids = bundledIds()
+        val ids = idsWithPurpose("bundled")
         assertTrue("the manifest lists bundled models", ids.isNotEmpty())
         for (id in ids) {
             val model = checkNotNull(ModelCatalog.find(id)) { "$id is bundled by the manifest but unknown to the catalogue" }
@@ -40,6 +40,15 @@ class BundledModelNamesTest {
 
     @Test
     fun `every model the catalogue ships is one the manifest can bundle`() {
-        assertEquals(ModelCatalog.bundled.map { it.id }.sorted(), bundledIds().sorted())
+        assertEquals(ModelCatalog.bundled.map { it.id }.sorted(), idsWithPurpose("bundled").sorted())
+    }
+
+    @Test
+    fun `every bundled speech model of the manifest matches the speech asset names the engine opens`() {
+        val speechIds = idsWithPurpose("bundled-speech")
+        assertEquals(ModelFiles.speechModelIds().sorted(), speechIds.sorted())
+        for (id in speechIds) {
+            assertEquals("models/$id.gguf.so", ModelFiles.speechAssetPath(id))
+        }
     }
 }

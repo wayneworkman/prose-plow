@@ -21,13 +21,14 @@ build/
 *.dex
 captures/
 
-# Model weights are never committed (converted at build time, see README)
+# Model weights are never committed (converted at build time, see docs/building.md)
 *.gguf
 # ... nor under the name a model has as an asset of the app (native/README.md, "Models in the APK")
 *.gguf.so
 *.safetensors
-# ... nor a PyTorch checkpoint (Shard-2's weights are Shard-2.pt)
+# ... nor a PyTorch checkpoint (Shard-2's weights are Shard-2.pt; Kokoro-82M's are kokoro-v1_0.pth)
 *.pt
+*.pth
 
 # Signing material
 *.jks

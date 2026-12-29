@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- network/WikipediaHttpClient.kt is the single class in the app that opens a network
-         connection, confining every API request to the configured MediaWiki endpoint (defaulting to
-         https://en.wikipedia.org) and every certificate inspection to a user-submitted HTTPS host.
+    <!-- network/WikipediaHttpClient.kt, network/BraveSearchHttpClient.kt and
+         network/WebFetchHttpClient.kt are the only classes in the app that open a network
+         connection, confining MediaWiki API requests to the configured endpoint (defaulting to
+         https://en.wikipedia.org), certificate inspections to a user-submitted HTTPS host, Brave
+         web search requests strictly to https://api.search.brave.com/res/v1/web/search, and Web
+         fetch requests to user-allowed or user-approved URLs.
          Cleartext is enabled here solely so a user-configured http:// MediaWiki endpoint (such as a
-         local mirror) is permitted by Android's HttpURLConnection; TLS trusts only system CAs
-         (never OS-wide user-installed CAs), supplemented in WikipediaHttpClient by leaf
-         certificates the user explicitly pinned inside the app's encrypted store. -->
+         local mirror) or an approved http:// Web fetch target is permitted by Android's
+         HttpURLConnection; TLS trusts only system CAs (never OS-wide user-installed CAs),
+         supplemented in WikipediaHttpClient and WebFetchHttpClient by leaf certificates the user
+         explicitly pinned inside the app's encrypted store. -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />

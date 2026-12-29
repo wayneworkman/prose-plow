@@ -267,7 +267,7 @@ class ToolsCoreTest {
     fun `MarkdownPath normalizes directories and uppercase MD suffixes and rejects unsafe paths`() {
         assertEquals("Notes.md", MarkdownPath.normalizeFile("  ./Notes.MD  ").getOrThrow())
         assertEquals("sub/ReadMe.md", MarkdownPath.normalizeFile("sub/ReadMe.Md").getOrThrow())
-        // Decomposed e + combining acute normalizes to NFC U+00E9.
+        // Decomposed e + combining acute normalises to NFC U+00E9.
         assertEquals("caf\u00E9.md", MarkdownPath.normalizeFile("cafe\u0301.md").getOrThrow())
 
         for (badFile in listOf("", ".md", "dir/.md", "a//b.md", "dir/ space.md", "space /file.md", "bad:name.md", "bad*name.md", "a/b/c/d/e/f/g.md")) {
@@ -329,5 +329,25 @@ class ToolsCoreTest {
 
         assertFalse(executor.execute(ToolCall("delete_file", mapOf("path" to "empty.md"))).isError)
         assertTrue("deleting again reports missing file", executor.execute(ToolCall("delete_file", mapOf("path" to "empty.md"))).isError)
+    }
+
+    @Test
+    fun `SessionToolExecutor gates calculate behind calculator switch and renders calculator system rule`() = runTest {
+        val vault = InMemoryVault()
+        val mdTools = MarkdownTools(vault)
+
+        val calcOff = SessionToolExecutor(ModelTools(markdownFiles = true, wikipedia = false, calculator = false), mdTools, null)
+        assertTrue(calcOff.definitions.none { it.name == CalculatorTools.CALCULATE })
+        val refused = calcOff.execute(ToolCall(CalculatorTools.CALCULATE, mapOf("expression" to "2 + 2")))
+        assertTrue(refused.isError)
+        assertTrue("not available" in refused.output)
+
+        val calcOnly = SessionToolExecutor(ModelTools(calculator = true), mdTools, null)
+        assertEquals(listOf(CalculatorTools.CALCULATE), calcOnly.definitions.map { it.name })
+        assertTrue(checkNotNull(calcOnly.extraSystemText).contains("Calculator is enabled"))
+        val computed = calcOnly.execute(ToolCall(CalculatorTools.CALCULATE, mapOf("expression" to "subtotal = 19.95 * 3\nsubtotal * 1.08")))
+        assertFalse(computed.isError)
+        assertEquals("64.638", computed.output)
+        assertTrue(computed.summary.contains("64.638"))
     }
 }

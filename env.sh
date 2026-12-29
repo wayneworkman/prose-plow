@@ -2,7 +2,7 @@
 # Source this file (". ./env.sh" or "source env.sh") to put the project's JDK and
 # Android platform-tools on PATH for the current shell. Safe to source repeatedly.
 #
-# Both live in user space under ~/Android (see "Toolchain setup" in the README). Override either
+# Both live in user space under ~/Android (see "Toolchain setup" in docs/building.md). Override either
 # by exporting PROSEPLOW_JAVA_HOME or PROSEPLOW_ANDROID_HOME before sourcing this file. Where
 # neither the override nor the directory under ~/Android exists, a JAVA_HOME or ANDROID_HOME the
 # environment already has is kept; where that is missing too, a warning says so.
@@ -17,7 +17,7 @@ _proseplow_pick_home() {
     elif eval "[ -n \"\${$1:-}\" ] && [ -d \"\${$1}\" ]"; then
         export "${1?}"
     else
-        echo "env.sh: no $1: neither $3 nor the $1 of the environment exists (see \"Toolchain setup\" in README.md)" >&2
+        echo "env.sh: no $1: neither $3 nor the $1 of the environment exists (see \"Toolchain setup\" in docs/building.md)" >&2
     fi
 }
 _proseplow_pick_home JAVA_HOME "${PROSEPLOW_JAVA_HOME:-}" "${HOME}/Android/jdk"
