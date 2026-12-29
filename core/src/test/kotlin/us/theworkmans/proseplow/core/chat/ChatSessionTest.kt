@@ -70,11 +70,16 @@ class ChatSessionTest {
     }
 
     @Test
-    fun `typing a draft or switching the model does not count as a change of the conversation`() {
+    fun `typing a draft switching the model or pinning does not count as a change of the conversation`() {
         val session = oneExchange()
         clock.advance(10_000)
         assertEquals(session.updatedAtMillis, session.withDraft("typing").updatedAtMillis)
         assertEquals(session.updatedAtMillis, session.withModel("model-b").updatedAtMillis)
+        assertEquals(session.updatedAtMillis, session.withPinned(true).updatedAtMillis)
+        assertSame(session, session.withPinned(false))
+        assertTrue(session.withPinned(true).pinned)
+        assertTrue(session.withPinned(true).summary().pinned)
+        assertFalse(session.withPinned(true).withPinned(false).pinned)
         assertEquals("typing", session.withDraft("typing").draft)
     }
 

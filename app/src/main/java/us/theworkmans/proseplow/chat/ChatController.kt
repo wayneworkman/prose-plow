@@ -1,6 +1,7 @@
 package us.theworkmans.proseplow.chat
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -10,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,12 +23,18 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import us.theworkmans.proseplow.core.brave.BraveSearchDecision
+import us.theworkmans.proseplow.core.brave.BraveSearchTools
+import us.theworkmans.proseplow.core.chat.ChatSearchQuery
+import us.theworkmans.proseplow.core.chat.ChatSearchScanner
+import us.theworkmans.proseplow.core.chat.ChatSearchScratch
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.Clock
 import us.theworkmans.proseplow.core.chat.IdSource
 import us.theworkmans.proseplow.core.chat.MessageExpiry
 import us.theworkmans.proseplow.core.chat.MessageLifetime
 import us.theworkmans.proseplow.core.chat.MessageStatus
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.chat.SessionSummary
 import us.theworkmans.proseplow.core.chat.WikiSource
@@ -45,8 +53,15 @@ import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.model.SamplingParams
 import us.theworkmans.proseplow.core.prompt.PromptWhitespace
+import us.theworkmans.proseplow.core.tools.CalculatorTools
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
+import us.theworkmans.proseplow.core.tools.ScheduleTools
+import us.theworkmans.proseplow.core.tools.TimerTools
 import us.theworkmans.proseplow.core.tools.ToolExecutor
+import us.theworkmans.proseplow.core.web.WebFetchApprovalRequest
+import us.theworkmans.proseplow.core.web.WebFetchDecision
+import us.theworkmans.proseplow.core.web.WebFetchPromptReason
+import us.theworkmans.proseplow.core.web.WebFetchTools
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTools
 import us.theworkmans.proseplow.data.CoalescingWriter
 import us.theworkmans.proseplow.data.MemoryConversation
@@ -54,8 +69,10 @@ import us.theworkmans.proseplow.data.MemoryConversations
 import us.theworkmans.proseplow.data.RequestText
 import us.theworkmans.proseplow.data.SessionIndex
 import us.theworkmans.proseplow.data.SessionStore
+import us.theworkmans.proseplow.security.KeyDestroyedException
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** The chat that is on screen. */
@@ -80,7 +97,25 @@ sealed interface OpenChat {
 }
 
 /** Which kind of tool a turn is running right now, for the progress line under the streaming reply. */
-enum class ToolActivity { MARKDOWN_FILES, WIKIPEDIA }
+enum class ToolActivity { MARKDOWN_FILES, WIKIPEDIA, CALCULATOR, BRAVE_SEARCH, WEB_FETCH, TIMERS, SCHEDULES }
+
+/**
+ * An outgoing `brave_search` query (`<= 120` characters, single-line) waiting for the user to
+ * choose `Allow once`, `Allow all this session` or `Deny`.
+ */
+data class BraveSearchPrompt(val sessionId: String, val query: String)
+
+/**
+ * An outgoing `web_fetch` target URL waiting for the user to choose `Allow once`,
+ * `Always allow {domain}` or `Deny`.
+ */
+data class WebFetchPrompt(
+    val sessionId: String,
+    val url: String,
+    val domain: String,
+    val canAlwaysAllowDomain: Boolean,
+    val reason: WebFetchPromptReason,
+)
 
 /** How far the reply that is being generated has got. */
 sealed interface TurnPhase {
@@ -126,6 +161,8 @@ data class ChatState(
     val trimmedMessages: Map<String, Int> = emptyMap(),
     val contextNotes: Map<String, ContextNote> = emptyMap(),
     val restoringMemory: Boolean = false,
+    val pendingBraveSearch: BraveSearchPrompt? = null,
+    val pendingWebFetch: WebFetchPrompt? = null,
 ) {
     /** True when [modelId] is one of [models]. */
     fun offers(modelId: String): Boolean = models.any { it.id == modelId }
@@ -175,6 +212,21 @@ enum class ChatNotice {
     CHAT_GONE,
 }
 
+/** Outcome of running a background countdown wakeup turn against an open [ChatController]. */
+sealed interface UnlockedWakeupResult {
+    /** The controller was busy, closing, or finishing behind the lock; nothing was added. */
+    data object NotStarted : UnlockedWakeupResult
+
+    /** The wakeup turn finished while unlocked (or leased) and is saved in its target chat. */
+    data object Completed : UnlockedWakeupResult
+
+    /**
+     * The session locked before any tool call executed in the wakeup turn; partial wakeup messages
+     * were rolled back so `WakeupRunner` can complete the wakeup offline into `pending-inbox/`.
+     */
+    data class InterruptedByLock(val priorSession: ChatSession?) : UnlockedWakeupResult
+}
+
 /**
  * The chats of an unlocked session and the one generation that may be running in them.
  *
@@ -197,12 +249,12 @@ enum class ChatNotice {
  *   as it streams and for a draft as it is typed. The index of chats follows.
  * - **A chat with nothing in it is not stored.** A new chat is listed and written with its first
  *   message or draft, and a chat that is left empty is forgotten when the user moves on.
- * - **Expired messages go.** Under the limit [lifetime] gives, turns that have expired are
- *   removed ([MessageExpiry]) when a stored chat is opened, every [expiryIntervalMillis] while
- *   the session lives (hourly in the app), when [expireMessages] is called (the setting was shortened), and from a
- *   chat whose reply was being written as soon as that reply has ended, never during it. A chat
- *   left without messages is deleted whole, quietly. When the engine may hold the conversation
- *   of a chat that was pruned, its memory is marked not to be saved at once
+ * - **Expired chats go.** Under the limit [lifetime] gives, chats whose first message has
+ *   expired are deleted whole ([MessageExpiry]) when a stored chat is opened, every
+ *   [expiryIntervalMillis] while the session lives (every minute in the app), when
+ *   [expireMessages] is called (the setting was shortened), and as soon as a reply that was
+ *   being written in that chat has ended, never during it. When the engine may hold the
+ *   conversation of a chat that expired, its memory is marked not to be saved at once
  *   ([InferenceEngine.markNotToBeSaved]), before any request can be built, and the engine is
  *   made to forget it. (What expired before the unlock was removed before this class was made;
  *   see [SessionStore.expireAll].)
@@ -292,6 +344,10 @@ class ChatController(
     private val onMemoryRestored: () -> Unit = {},
     private val deleteSavedMemory: () -> Unit = {},
     private val mayReadAhead: () -> Boolean = { true },
+    private val pinnedLifetime: () -> PinnedChatLifetime = { PinnedChatLifetime.DEFAULT },
+    private val onChatRemoved: (String) -> Unit = {},
+    private val isExternalEngineActive: () -> Boolean = { false },
+    private val awaitExternalEngineIdle: suspend () -> Unit = {},
 ) : MemoryConversations {
     private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
@@ -305,13 +361,24 @@ class ChatController(
     private val incomplete = HashMap<String, SessionStore.Incomplete>()
 
     /** A reply in flight. An object of its own so that a job can tell whether it is still the current one. */
-    private class Running(val sessionId: String, @Volatile var assistantId: String) {
+    private class Running(
+        val sessionId: String,
+        @Volatile var assistantId: String,
+        val unattendedDepth: Int? = null,
+        val timeoutMillis: Long? = null,
+        val wakeupSnapshotBefore: ChatSession? = null,
+        val wakeupCreatedFreshChat: Boolean = false,
+    ) {
+        val isWakeup: Boolean get() = unattendedDepth != null
+        @Volatile var hasExecutedToolCall: Boolean = false
+        @Volatile var wakeupInterruptedByLock: Boolean = false
+        @Volatile var wakeupRolledBack: Boolean = false
         lateinit var job: Job
     }
 
     private class Loading(val modelId: String, val job: Job)
 
-    private var running: Running? = null
+    @Volatile private var running: Running? = null
 
     /**
      * The read-ahead under way for the chat [sessionId]. An object of its own so that its job can
@@ -400,10 +467,50 @@ class ChatController(
 
     private var opening: Opening? = null
     private val deletedIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Loaded sessions whose on-disk mtime has been verified or saved at least once in this session. */
+    private val restampedIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Desired pin state of unloaded chats whose disk move is still queued on the writer. */
+    private val pendingPin = ConcurrentHashMap<String, Boolean>()
+
+    /** Background full-text search scans running over unloaded session files. */
+    private val searchJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+    internal val activeSearchJobCount: Int get() = searchJobs.size
+
+    @Volatile
     private var closed = false
 
     /** Set while the session goes on behind the lock: the reply in flight may finish, nothing new begins. */
+    @Volatile
     private var finishingOnly = false
+
+    private class PendingBraveSearch(
+        val prompt: BraveSearchPrompt,
+        val deferred: CompletableDeferred<BraveSearchDecision>,
+    )
+
+    /** Pending outgoing `brave_search` confirmation dialog, if one is waiting on the user. Main thread only. */
+    private var pendingBraveSearch: PendingBraveSearch? = null
+
+    private class PendingWebFetch(
+        val prompt: WebFetchPrompt,
+        val deferred: CompletableDeferred<WebFetchDecision>,
+    )
+
+    /** Pending outgoing `web_fetch` confirmation dialog, if one is waiting on the user. Main thread only. */
+    private var pendingWebFetch: PendingWebFetch? = null
+
+    /**
+     * Set when the user taps "Allow all this session" on a `brave_search` confirmation dialog.
+     * Kept in memory only for the lifetime of this unlocked session and cleared on [shutdown].
+     */
+    @Volatile
+    private var braveSearchAllowedForSession = false
+
+    /** True while "Allow all this session" has been granted for `brave_search` in this unlocked session. */
+    val isBraveSearchAllowedForSession: Boolean
+        get() = braveSearchAllowedForSession
 
     /**
      * The chats whose next write removes or changes messages that were stored, so that their
@@ -481,31 +588,50 @@ class ChatController(
         opening?.job?.cancel()
         opening = null
         if (id == _state.value.open.id) return
-        val known = sessions[id]
-        if (known != null) {
-            show(OpenChat.Ready(known, incomplete[id]))
+        val unpinnedLimit = lifetime()
+        val pinnedLimit = pinnedLifetime()
+        val now = clock.nowMillis()
+        if (sessions.containsKey(id)) {
+            val activeLimit = if (sessions[id]?.pinned == true) pinnedLimit.asMessageLifetime else unpinnedLimit
+            if (activeLimit.limitMillis != null) expireLoaded(id, activeLimit, now)
+            val known = sessions[id]
+            if (known != null) {
+                show(OpenChat.Ready(known, incomplete[id]))
+            } else {
+                _notices.trySend(ChatNotice.CHAT_GONE)
+            }
             return
         }
         val title = _state.value.chats.firstOrNull { it.id == id }?.title.orEmpty()
-        val now = clock.nowMillis()
-        val limit = lifetime()
         lateinit var currentOpening: Opening
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var expiredOnOpen = false
             val loaded = withContext(ioDispatcher) {
                 if (id in deletedIds) return@withContext null
                 // What has expired goes before the chat is shown; a chat that has expired whole is gone.
-                expireStored(id, limit, now)
+                expiredOnOpen = expireStored(id, unpinnedLimit, now, pinnedLimit) == SessionStore.Expiry.Deleted
                 if (id in deletedIds) return@withContext null
                 loadOrUnreadable(id)
             }
             if (closed || id in deletedIds || opening !== currentOpening || loaded == null) return@launch
             opening = null
             val chat = openChatFor(id, loaded, title)
-            if (chat != null) {
+            if (chat is OpenChat.Ready) {
+                val activeLimit = if (chat.session.pinned) pinnedLifetime().asMessageLifetime else lifetime()
+                if (activeLimit.limitMillis != null) expireLoaded(id, activeLimit, clock.nowMillis())
+                val surviving = sessions[id]
+                if (surviving != null) {
+                    show(OpenChat.Ready(surviving, incomplete[id]))
+                } else {
+                    _notices.trySend(ChatNotice.CHAT_GONE)
+                }
+            } else if (chat != null) {
                 show(chat)
             } else {
                 // Its file is gone: the entry was all that was left of it.
+                onChatRemoved(id)
                 _state.update { state -> state.copy(chats = state.chats.filterNot { it.id == id }) }
+                if (expiredOnOpen) forgetIfHeld(id)
                 saveIndex(urgent = false)
                 _notices.trySend(ChatNotice.CHAT_GONE)
             }
@@ -524,10 +650,20 @@ class ChatController(
     fun deleteChat(id: String) {
         if (closed) return
         deletedIds += id
+        onChatRemoved(id)
+        pendingPin.remove(id)
         // A chat that is still being read from the disk must not arrive after its own deletion.
         if (opening?.sessionId == id) {
             opening?.job?.cancel()
             opening = null
+        }
+        pendingBraveSearch?.takeIf { it.prompt.sessionId == id }?.let { pending ->
+            pendingBraveSearch = null
+            pending.deferred.cancel()
+        }
+        pendingWebFetch?.takeIf { it.prompt.sessionId == id }?.let { pending ->
+            pendingWebFetch = null
+            pending.deferred.cancel()
         }
         running?.takeIf { it.sessionId == id }?.let { reply ->
             running = null
@@ -544,6 +680,8 @@ class ChatController(
                 chats = state.chats.filterNot { it.id == id },
                 open = replacement ?: state.open,
                 turn = state.turn?.takeUnless { it.sessionId == id },
+                pendingBraveSearch = state.pendingBraveSearch?.takeUnless { it.sessionId == id },
+                pendingWebFetch = state.pendingWebFetch?.takeUnless { it.sessionId == id },
                 trimmedMessages = state.trimmedMessages - id,
                 contextNotes = state.contextNotes - id,
             )
@@ -560,23 +698,195 @@ class ChatController(
      * Main thread; the stored chats are read and written by the writer, in turn with everything
      * else written to them.
      */
-    fun expireMessages() {
+    fun expireMessages(urgent: Boolean = false) {
         if (closed) return
-        val limit = lifetime()
-        if (limit.limitMillis == null) return
+        val unpinnedLimit = lifetime()
+        val pinnedLimit = pinnedLifetime()
+        val pinnedAsMessageLimit = pinnedLimit.asMessageLifetime
+        if (unpinnedLimit.limitMillis == null && pinnedAsMessageLimit.limitMillis == null) return
         val now = clock.nowMillis()
-        for (id in sessions.keys.toList()) expireLoaded(id, limit, now)
+        for (id in sessions.keys.toList()) {
+            val activeLimit = if (sessions[id]?.pinned == true) pinnedAsMessageLimit else unpinnedLimit
+            if (activeLimit.limitMillis != null) expireLoaded(id, activeLimit, now)
+        }
         for (summary in _state.value.chats) {
-            if (summary.id in sessions || summary.id in deletedIds || !MessageExpiry.mayHaveExpired(summary.oldestMessageAtMillis, limit, now)) continue
+            val activeLimit = if (summary.pinned) pinnedAsMessageLimit else unpinnedLimit
+            if (activeLimit.limitMillis == null) continue
+            if (summary.id in sessions || summary.id in deletedIds || !MessageExpiry.mayHaveExpired(summary.oldestMessageAtMillis, activeLimit, now)) continue
             val id = summary.id
             // Nothing else is pending for this chat: it is listed and not in memory, so it was
             // neither changed nor deleted since the unlock read it.
-            writer.submit(sessionKey(id), urgent = false) {
+            writer.submit(sessionKey(id), urgent = urgent) {
                 if (id in deletedIds) return@submit
-                val expiry = expireStored(id, limit, now)
+                val expiry = expireStored(id, unpinnedLimit, now, pinnedLimit)
                 scope.launch { storedExpired(id, expiry) }
             }
         }
+    }
+
+    /**
+     * Pins or unpins the stored chat [id], moving its encrypted file between `sessions/` and
+     * `pinned-sessions/` without changing `updatedAtMillis`. Unpinning a chat whose first message
+     * is past the active [lifetime] deletes it immediately; callers that show an interactive screen
+     * check [unpinDeletingLifetime] first to ask for confirmation.
+     */
+    fun setPinned(id: String, pinned: Boolean) {
+        if (closed || id in deletedIds) return
+        val summary = _state.value.chats.firstOrNull { it.id == id } ?: return
+        val loaded = sessions[id]
+        if (loaded != null) {
+            pendingPin.remove(id)
+            if (loaded.pinned == pinned) return
+            commit(loaded.withPinned(pinned), urgent = true)
+            if (!pinned) {
+                val limit = lifetime()
+                if (limit.limitMillis != null) expireLoaded(id, limit, clock.nowMillis())
+            }
+            return
+        }
+        if (summary.pinned == pinned) return
+        pendingPin[id] = pinned
+        _state.update { state -> state.copy(chats = withSummary(state.chats, summary.copy(pinned = pinned))) }
+        saveIndex(urgent = true)
+        writer.submit(sessionKey(id), urgent = true) {
+            if (id in deletedIds) return@submit
+            val desired = pendingPin[id] ?: return@submit
+            val inMemory = sessions[id]
+            if (inMemory != null) {
+                store.save(inMemory, dropMemoryFirst = memoryToDrop.remove(id))
+                restampedIds += id
+                pendingPin.remove(id, desired)
+                if (!inMemory.pinned) {
+                    scope.launch {
+                        val lim = lifetime()
+                        if (lim.limitMillis != null) expireLoaded(id, lim, clock.nowMillis())
+                    }
+                }
+                return@submit
+            }
+            when (val read = store.load(id)) {
+                is SessionStore.Loaded.Readable -> {
+                    store.save(read.session.withPinned(desired), dropMemoryFirst = false)
+                    restampedIds += id
+                }
+                SessionStore.Loaded.Unreadable -> store.moveRaw(id, desired)
+                SessionStore.Loaded.Missing -> Unit
+            }
+            pendingPin.remove(id, desired)
+            if (!desired) {
+                val limit = lifetime()
+                if (limit.limitMillis != null) {
+                    val expiry = expireStored(id, limit, clock.nowMillis(), pinnedLifetime())
+                    scope.launch { storedExpired(id, expiry) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns the active regular [MessageLifetime] if unpinning the pinned chat [id] right now
+     * would immediately delete it because its first message (or its file date for a draft-only
+     * chat) is already past that limit; null when [id] is not pinned or would survive unpinning.
+     */
+    fun unpinDeletingLifetime(id: String): MessageLifetime? {
+        if (closed || id in deletedIds) return null
+        val limit = lifetime()
+        if (limit.limitMillis == null) return null
+        val summary = _state.value.chats.firstOrNull { it.id == id }
+        val loaded = sessions[id]
+        val isPinned = loaded?.pinned ?: summary?.pinned ?: return null
+        if (!isPinned) return null
+        val now = clock.nowMillis()
+        if (loaded != null) {
+            if (loaded.messages.isNotEmpty()) {
+                val normalised = MessageExpiry.normalised(loaded, now, fileMillis = loaded.updatedAtMillis)
+                val firstMillis = normalised.messages.minOf { it.createdAtMillis }
+                return limit.takeIf { MessageExpiry.fileExpired(firstMillis, it, now) }
+            }
+            val date = store.fileDate(id) ?: loaded.createdAtMillis
+            return limit.takeIf { date > 0 && MessageExpiry.fileExpired(date, it, now) }
+        }
+        val date = summary?.oldestMessageAtMillis?.takeIf { it > 0 }?.coerceAtMost(now)
+            ?: store.fileDate(id)
+            ?: summary?.createdAtMillis?.takeIf { it > 0 }
+            ?: return null
+        return limit.takeIf { MessageExpiry.fileExpired(date, it, now) }
+    }
+
+    /** True when the chat [id] is currently loaded in memory. */
+    fun isLoaded(id: String): Boolean = sessions.containsKey(id)
+
+    /**
+     * Scans the in-memory session [id] for [query], returning a concise match snippet [String] or
+     * null when [id] is not loaded or does not match.
+     */
+    fun inMemorySearchSnippet(id: String, query: ChatSearchQuery): String? {
+        val session = sessions[id] ?: return null
+        return ChatSearchScanner.scanSession(session, query)
+    }
+
+    /**
+     * Scans [unloadedIds] on [ioDispatcher] inside a reusable zeroable buffer ([ChatSearchScratch]
+     * and [SessionStore.scanBody]), reporting each match on [mainDispatcher] through [onMatch] and
+     * calling [onDone] once the pass finishes or is cancelled. Both [query] and the scratch buffer
+     * are overwritten with zeros in `finally`, and [shutdown] cancels and joins any running scan
+     * before the session's data key is destroyed.
+     */
+    fun launchSearchScan(
+        query: ChatSearchQuery,
+        unloadedIds: List<String>,
+        onMatch: (id: String, snippet: String) -> Unit,
+        onDone: () -> Unit,
+    ): Job {
+        if (closed || unloadedIds.isEmpty()) {
+            query.wipe()
+            onDone()
+            return Job().apply { complete() }
+        }
+        val notifiedDone = AtomicBoolean(false)
+        lateinit var job: Job
+        job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val scratch = ChatSearchScratch()
+            try {
+                for (id in unloadedIds) {
+                    ensureActive()
+                    if (closed) break
+                    if (id in deletedIds) continue
+                    val snippet = sessions[id]?.let { ChatSearchScanner.scanSession(it, query) }
+                        ?: try {
+                            store.scanBody(id, query, scratch)
+                        } catch (_: KeyDestroyedException) {
+                            break
+                        } catch (_: IOException) {
+                            null
+                        }
+                    ensureActive()
+                    if (closed) break
+                    if (snippet != null) {
+                        withContext(mainDispatcher) {
+                            if (!closed && job.isActive) onMatch(id, snippet)
+                        }
+                    }
+                }
+            } finally {
+                scratch.wipe()
+                query.wipe()
+                searchJobs.remove(job)
+                withContext(NonCancellable + mainDispatcher) {
+                    if (notifiedDone.compareAndSet(false, true)) onDone()
+                }
+            }
+        }
+        searchJobs += job
+        job.invokeOnCompletion {
+            query.wipe()
+            searchJobs.remove(job)
+            if (!closed && notifiedDone.compareAndSet(false, true)) {
+                scope.launch { onDone() }
+            }
+        }
+        job.start()
+        return job
     }
 
     /**
@@ -702,11 +1012,255 @@ class ChatController(
     fun finishOnly() {
         finishingOnly = true
         stopReadingAhead()
+        // No confirmation dialog can be answered behind the lock screen: fail closed at once.
+        pendingBraveSearch?.let { pending ->
+            pendingBraveSearch = null
+            _state.update { it.copy(pendingBraveSearch = null) }
+            pending.deferred.complete(BraveSearchDecision.DENY)
+        }
+        pendingWebFetch?.let { pending ->
+            pendingWebFetch = null
+            _state.update { it.copy(pendingWebFetch = null) }
+            pending.deferred.complete(WebFetchDecision.DENY)
+        }
     }
 
     /** The user has unlocked again and is back in this very session: replies can be asked for as before. */
     fun resume() {
         finishingOnly = false
+    }
+
+    /**
+     * Asks the user to approve sending the sanitised single-line [query] (`<= 120` characters) to
+     * `api.search.brave.com`. Returns [BraveSearchDecision.ALLOW_SESSION] immediately when the user
+     * has already chosen "Allow all this session" during this unlock, and fails closed with
+     * [BraveSearchDecision.DENY] without suspending when the session is closed, running behind the
+     * lock screen ([finishingOnly]), or no longer the chat open on screen.
+     */
+    suspend fun requestBraveSearchConfirmation(query: String): BraveSearchDecision =
+        withContext(mainDispatcher) {
+            if (closed || finishingOnly) return@withContext BraveSearchDecision.DENY
+            if (braveSearchAllowedForSession) return@withContext BraveSearchDecision.ALLOW_SESSION
+            val sessionId = running?.sessionId ?: _state.value.open.id
+            if (sessionId != _state.value.open.id) return@withContext BraveSearchDecision.DENY
+            val deferred = CompletableDeferred<BraveSearchDecision>()
+            val pending = PendingBraveSearch(BraveSearchPrompt(sessionId, query), deferred)
+            pendingBraveSearch?.deferred?.cancel()
+            pendingBraveSearch = pending
+            _state.update { it.copy(pendingBraveSearch = pending.prompt) }
+            try {
+                deferred.await()
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    if (pendingBraveSearch === pending) {
+                        pendingBraveSearch = null
+                        _state.update { it.copy(pendingBraveSearch = null) }
+                    }
+                }
+            }
+        }
+
+    /**
+     * Delivers the user's [decision] ("Allow once", "Allow all this session" or "Deny") for the
+     * pending `brave_search` confirmation dialog. Main thread.
+     */
+    fun decideBraveSearch(decision: BraveSearchDecision) {
+        val pending = pendingBraveSearch ?: return
+        pendingBraveSearch = null
+        if (!closed && !finishingOnly && decision == BraveSearchDecision.ALLOW_SESSION) {
+            braveSearchAllowedForSession = true
+        }
+        _state.update { it.copy(pendingBraveSearch = null) }
+        pending.deferred.complete(if (closed || finishingOnly) BraveSearchDecision.DENY else decision)
+    }
+
+    /**
+     * Trusted URL provenance keys (`http(s)://...`) present in the active turn's chat history:
+     * exact unmodified URLs written by the user in [Role.USER] messages plus verified Brave Search
+     * hit URLs recorded in that chat's [Role.TOOL] messages. Safe to call from any thread.
+     */
+    fun activeTurnProvenanceUrls(): Set<String> {
+        if (closed) return emptySet()
+        val id = running?.sessionId ?: _state.value.open.id
+        val session = sessions[id] ?: return emptySet()
+        return session.userMessageUrls() + session.verifiedBraveSearchUrls()
+    }
+
+    /** Active chat identifier of the turn currently executing tools, or null if closed. */
+    fun activeTurnSessionId(): String? =
+        if (closed) null else (running?.sessionId ?: _state.value.open.id)
+
+    /** Model identifier of the turn currently executing tools, or null if closed. */
+    fun activeTurnModelId(): String? {
+        val id = activeTurnSessionId() ?: return null
+        return sessions[id]?.modelId
+    }
+
+    /**
+     * Parent `unattendedDepth` when the currently running turn is an unattended background wakeup,
+     * or null during a normal user-initiated turn.
+     */
+    fun activeTurnUnattendedDepth(): Int? = running?.unattendedDepth
+
+    /**
+     * Returns the current [ChatSession] snapshot for [id] (from in-memory sessions if loaded, or
+     * decrypted from [store] otherwise) for staging recent chat context into an armed timer bundle.
+     */
+    fun sessionSnapshot(id: String): ChatSession? {
+        if (closed || id in deletedIds) return null
+        sessions[id]?.let { return it }
+        return (loadOrUnreadable(id) as? SessionStore.Loaded.Readable)?.session
+    }
+
+    /**
+     * Returns the latest [ChatSession] snapshot for [id] for staging recent chat context,
+     * including during lock teardown after [shutdown] has set [closed]. Always returns null once
+     * [id] has been deleted or expired in this session so deleted messages are never re-staged.
+     */
+    fun snapshotForStaging(id: String): ChatSession? {
+        if (id in deletedIds) return null
+        sessions[id]?.let { return it }
+        return (loadOrUnreadable(id) as? SessionStore.Loaded.Readable)?.session
+    }
+
+    /**
+     * Integrates a [ChatSession] updated or created by live pending-inbox ingestion into this
+     * unlocked controller. Main thread.
+     */
+    fun acceptIngestedSession(ingested: ChatSession) {
+        if (closed || ingested.id in deletedIds) return
+        val existedInMemory = sessions.containsKey(ingested.id)
+        sessions[ingested.id] = ingested
+        if (existedInMemory) {
+            forgetIfHeld(ingested.id)
+        }
+        val currentState = _state.value
+        val openNow = currentState.open
+        val openEmptyUntouched = openNow is OpenChat.Ready &&
+            !hasContent(openNow.session) &&
+            currentState.chats.isEmpty() &&
+            running == null
+        val updatedOpen = when {
+            openNow is OpenChat.Ready && openNow.id == ingested.id -> openNow.copy(session = ingested)
+            openEmptyUntouched -> OpenChat.Ready(ingested)
+            else -> openNow
+        }
+        _state.update { state ->
+            state.copy(
+                chats = withSummary(state.chats, ingested.summary()),
+                open = updatedOpen,
+            )
+        }
+        saveIndex(urgent = true)
+    }
+
+    /**
+     * Executes an armed wakeup turn against this live unlocked controller when idle (never
+     * interrupting an active user generation). Returns [UnlockedWakeupResult.NotStarted] if this
+     * controller is closed, finishing behind the lock, or currently generating another turn, and
+     * [UnlockedWakeupResult.InterruptedByLock] if the app locked before any tool call executed in
+     * the wakeup turn (once a tool call has executed, a lock interruption keeps the committed steps
+     * as a stopped turn and returns [UnlockedWakeupResult.Completed]).
+     */
+    suspend fun executeUnlockedWakeup(
+        targetChatId: String,
+        createsNewChat: Boolean,
+        modelId: String,
+        prompt: String,
+        unattendedDepth: Int,
+        timeoutMillis: Long,
+    ): UnlockedWakeupResult {
+        val started = withContext(mainDispatcher) {
+            if (closed || finishingOnly || running != null) return@withContext null
+            val chosenModelId = models.firstOrNull { it.id == modelId }?.id
+                ?: models.firstOrNull { it.id == ModelCatalog.default.id }?.id
+                ?: models.firstOrNull()?.id
+                ?: return@withContext null
+            val existing: ChatSession? = if (!createsNewChat && targetChatId !in deletedIds) {
+                sessions[targetChatId] ?: (loadOrUnreadable(targetChatId) as? SessionStore.Loaded.Readable)?.session?.also {
+                    sessions[it.id] = it
+                }
+            } else {
+                null
+            }
+            val createdFreshChat = existing == null
+            val base: ChatSession = if (existing != null) {
+                existing.withModel(chosenModelId)
+            } else {
+                val canReuseTargetId = targetChatId !in deletedIds &&
+                    us.theworkmans.proseplow.data.SealedDirectory.isValidId(targetChatId) &&
+                    !sessions.containsKey(targetChatId) &&
+                    loadOrUnreadable(targetChatId) == SessionStore.Loaded.Missing
+                val freshId = if (canReuseTargetId) targetChatId else ids.newId()
+                ChatSession(
+                    id = freshId,
+                    createdAtMillis = clock.nowMillis(),
+                    updatedAtMillis = clock.nowMillis(),
+                    modelId = chosenModelId,
+                ).also { sessions[freshId] = it }
+            }
+            val preservedDraft = base.draft
+            val prepared = base.withUserTurn(typed(base, prompt), clock, ids).withDraft(preservedDraft)
+            beginWakeup(
+                prepared = prepared,
+                unattendedDepth = unattendedDepth,
+                timeoutMillis = timeoutMillis,
+                snapshotBefore = existing,
+                createdFreshChat = createdFreshChat,
+            )
+        } ?: return UnlockedWakeupResult.NotStarted
+        started.job.join()
+        return if (started.wakeupInterruptedByLock && !started.hasExecutedToolCall) {
+            UnlockedWakeupResult.InterruptedByLock(started.wakeupSnapshotBefore)
+        } else {
+            UnlockedWakeupResult.Completed
+        }
+    }
+
+    /**
+     * Asks the user to approve fetching [request] when the target domain is not in `Allowed domains`
+     * or the URL was constructed or modified by the model. Fails closed immediately with
+     * [WebFetchDecision.DENY] when the session is closed, running behind the lock screen
+     * ([finishingOnly]), or no longer the chat open on screen.
+     */
+    suspend fun requestWebFetchConfirmation(request: WebFetchApprovalRequest): WebFetchDecision =
+        withContext(mainDispatcher) {
+            if (closed || finishingOnly) return@withContext WebFetchDecision.DENY
+            val sessionId = running?.sessionId ?: _state.value.open.id
+            if (sessionId != _state.value.open.id) return@withContext WebFetchDecision.DENY
+            val deferred = CompletableDeferred<WebFetchDecision>()
+            val prompt = WebFetchPrompt(
+                sessionId = sessionId,
+                url = request.url,
+                domain = request.domain,
+                canAlwaysAllowDomain = request.canAlwaysAllowDomain,
+                reason = request.reason,
+            )
+            val pending = PendingWebFetch(prompt, deferred)
+            pendingWebFetch?.deferred?.cancel()
+            pendingWebFetch = pending
+            _state.update { it.copy(pendingWebFetch = pending.prompt) }
+            try {
+                deferred.await()
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    if (pendingWebFetch === pending) {
+                        pendingWebFetch = null
+                        _state.update { it.copy(pendingWebFetch = null) }
+                    }
+                }
+            }
+        }
+
+    /**
+     * Delivers the user's [decision] ("Allow once", "Always allow {domain}" or "Deny") for the
+     * pending `web_fetch` confirmation dialog. Main thread.
+     */
+    fun decideWebFetch(decision: WebFetchDecision) {
+        val pending = pendingWebFetch ?: return
+        pendingWebFetch = null
+        _state.update { it.copy(pendingWebFetch = null) }
+        pending.deferred.complete(if (closed || finishingOnly) WebFetchDecision.DENY else decision)
     }
 
     /**
@@ -720,14 +1274,36 @@ class ChatController(
     suspend fun shutdown() {
         withContext(NonCancellable + mainDispatcher) {
             closed = true
+            val interruptedWakeup = running?.takeIf { it.isWakeup && !it.hasExecutedToolCall }
+            if (interruptedWakeup != null) {
+                interruptedWakeup.wakeupInterruptedByLock = true
+            }
+            braveSearchAllowedForSession = false
+            pendingBraveSearch?.let { pending ->
+                pendingBraveSearch = null
+                _state.update { it.copy(pendingBraveSearch = null) }
+                pending.deferred.cancel()
+            }
+            pendingWebFetch?.let { pending ->
+                pendingWebFetch = null
+                _state.update { it.copy(pendingWebFetch = null) }
+                pending.deferred.cancel()
+            }
             opening?.job?.cancel()
             loading?.job?.cancel()
+            val activeSearches = searchJobs.toList()
+            for (job in activeSearches) job.cancel()
             // A restore stops at its next piece; the saved memory it was reading stays on disk.
             restoreJob?.cancel()
             val reading = readingAhead?.job
             stopReadingAhead()
             endRunning()
-            withTimeoutOrNull(ENGINE_TIMEOUT_MILLIS) { listOfNotNull(lastTurn, loading?.job, opening?.job, reading).joinAll() }
+            withTimeoutOrNull(ENGINE_TIMEOUT_MILLIS) {
+                (listOfNotNull(lastTurn, loading?.job, opening?.job, reading) + activeSearches).joinAll()
+            }
+            if (interruptedWakeup != null && !interruptedWakeup.hasExecutedToolCall) {
+                rollbackInterruptedWakeup(interruptedWakeup)
+            }
             scope.cancel()
             writer.flush()
         }
@@ -768,9 +1344,10 @@ class ChatController(
 
     private fun openChatFor(id: String, loaded: SessionStore.Loaded, title: String): OpenChat? = when (loaded) {
         is SessionStore.Loaded.Readable -> {
-            sessions[id] = loaded.session
+            val resolved = pendingPin[id]?.let(loaded.session::withPinned) ?: loaded.session
+            sessions[id] = resolved
             loaded.incomplete?.let { incomplete[id] = it }
-            OpenChat.Ready(loaded.session, loaded.incomplete)
+            OpenChat.Ready(resolved, loaded.incomplete)
         }
         SessionStore.Loaded.Unreadable -> OpenChat.Unreadable(id, title)
         SessionStore.Loaded.Missing -> null
@@ -779,12 +1356,29 @@ class ChatController(
     /** Puts [chat] on screen, and forgets the chat that was there if nothing was ever put into it. */
     private fun show(chat: OpenChat) {
         val leaving = _state.value.open
-        _state.update { it.copy(open = chat) }
+        if (leaving.id != chat.id) {
+            pendingBraveSearch?.takeIf { it.prompt.sessionId != chat.id }?.let { pending ->
+                pendingBraveSearch = null
+                pending.deferred.complete(BraveSearchDecision.DENY)
+            }
+            pendingWebFetch?.takeIf { it.prompt.sessionId != chat.id }?.let { pending ->
+                pendingWebFetch = null
+                pending.deferred.complete(WebFetchDecision.DENY)
+            }
+        }
+        _state.update {
+            it.copy(
+                open = chat,
+                pendingBraveSearch = it.pendingBraveSearch?.takeIf { p -> p.sessionId == chat.id },
+                pendingWebFetch = it.pendingWebFetch?.takeIf { p -> p.sessionId == chat.id },
+            )
+        }
         val left = (leaving as? OpenChat.Ready)?.let { sessions[it.id] }
         if (left != null && left.id != chat.id && !hasContent(left) && running?.sessionId != left.id) {
             sessions.remove(left.id)
             if (_state.value.chats.any { it.id == left.id }) {
                 // It was stored while it had a draft; the draft is gone, and so is the chat.
+                onChatRemoved(left.id)
                 _state.update { state -> state.copy(chats = state.chats.filterNot { it.id == left.id }) }
                 writer.submit(sessionKey(left.id), urgent = true) { store.delete(left.id) }
             }
@@ -820,7 +1414,10 @@ class ChatController(
                 memoryToDrop += id
                 staleSince[id] = changes.incrementAndGet()
             }
-            writer.submit(sessionKey(id), urgent) { store.save(updated, dropMemoryFirst = memoryToDrop.remove(id)) }
+            writer.submit(sessionKey(id), urgent) {
+                store.save(updated, dropMemoryFirst = memoryToDrop.remove(id))
+                restampedIds += id
+            }
             saveIndex(urgent = false)
         }
     }
@@ -830,20 +1427,28 @@ class ChatController(
         if (chats.any { it == summary }) chats else ordered(chats.filterNot { it.id == summary.id } + summary)
 
     private fun ordered(chats: List<SessionSummary>): List<SessionSummary> =
-        chats.sortedWith(compareByDescending<SessionSummary> { it.updatedAtMillis }.thenByDescending { it.createdAtMillis }.thenBy { it.id })
+        chats.sortedWith(
+            compareByDescending<SessionSummary> { it.pinned }
+                .thenByDescending { it.updatedAtMillis }
+                .thenByDescending { it.createdAtMillis }
+                .thenBy { it.id },
+        )
 
     /**
      * Writes the index when it differs from the one last written. The chat on screen is the
-     * active one once it is stored. Which chats there are and which one is on screen is written
-     * at once, whatever [urgent] says: that changes rarely, and it is what the next start goes
-     * by. What changes with every turn (a title, a time, a count) may wait.
+     * active one once it is stored. Which chats there are, which are pinned and which one is on
+     * screen is written at once, whatever [urgent] says: that changes rarely, and it is what the
+     * next start goes by. What changes with every turn (a title, a time, a count) may wait.
      */
     private fun saveIndex(urgent: Boolean) {
         val state = _state.value
         val index = SessionIndex(activeId = state.open.id.takeIf { id -> state.chats.any { it.id == id } }, sessions = state.chats)
         val written = writtenIndex
         if (index == written) return
-        val structural = written == null || written.activeId != index.activeId || written.sessions.size != index.sessions.size
+        val structural = written == null ||
+            written.activeId != index.activeId ||
+            written.sessions.size != index.sessions.size ||
+            written.sessions.map { it.id to it.pinned } != index.sessions.map { it.id to it.pinned }
         writtenIndex = index
         writer.submit(INDEX_KEY, urgent || structural) { store.saveIndex(index) }
     }
@@ -854,8 +1459,13 @@ class ChatController(
      * Applies the expiry of messages to the stored chat [id] (blocking, off the main thread). A
      * failure to read, write or delete leaves it as it is until the next pass.
      */
-    private fun expireStored(id: String, limit: MessageLifetime, now: Long): SessionStore.Expiry = try {
-        store.expire(id, limit, now)
+    private fun expireStored(
+        id: String,
+        limit: MessageLifetime,
+        now: Long,
+        pinnedLimit: PinnedChatLifetime = PinnedChatLifetime.DEFAULT,
+    ): SessionStore.Expiry = try {
+        store.expire(id, limit, now, pinnedLimit)
     } catch (_: IOException) {
         SessionStore.Expiry.Unchanged
     }
@@ -874,51 +1484,77 @@ class ChatController(
                 saveIndex(urgent = false)
                 return
             }
-            is SessionStore.Expiry.Pruned -> _state.update { it.copy(chats = withSummary(it.chats, expiry.session.summary())) }
-            SessionStore.Expiry.Deleted -> _state.update { state -> state.copy(chats = state.chats.filterNot { it.id == id }) }
+            SessionStore.Expiry.Deleted -> {
+                deletedIds += id
+                onChatRemoved(id)
+                val replacement = if (_state.value.open.id == id) OpenChat.Ready(newSession(null)) else null
+                _state.update { state ->
+                    state.copy(
+                        chats = state.chats.filterNot { it.id == id },
+                        open = replacement ?: state.open,
+                    )
+                }
+            }
         }
         forgetIfHeld(id)
         saveIndex(urgent = false)
     }
 
     /**
-     * Main thread: applies the expiry of messages to the chat [id] in memory. A chat whose reply
-     * is being written is left alone; [run] calls this again when the reply has ended. A chat
-     * without messages has nothing to date it by here, and is judged by its file at the next
-     * unlock. Messages without a date take the time the conversation last changed, the nearest
-     * thing to their file's date in memory (the unlock has normally given them one already).
+     * Main thread: applies whole-chat expiry to the chat [id] in memory. A chat whose reply is
+     * being written is left alone; [run] calls this again when the reply has ended. A chat
+     * without messages has no first message to date it by here, and is judged by its file at the
+     * next unlock. Messages without a date take the time the conversation last changed, the
+     * nearest thing to their file's date in memory (the unlock has normally given them one
+     * already).
      */
     private fun expireLoaded(id: String, limit: MessageLifetime, now: Long) {
         val session = sessions[id] ?: return
         if (running?.sessionId == id || session.isGenerating || session.messages.isEmpty()) return
         val normalised = MessageExpiry.normalised(session, now, fileMillis = session.updatedAtMillis)
-        when (val outcome = MessageExpiry.prune(normalised, limit, now)) {
-            MessageExpiry.Outcome.Unchanged -> if (normalised !== session) commit(normalised, urgent = false)
-            is MessageExpiry.Outcome.Pruned -> {
-                commit(outcome.session, urgent = true)
-                forgetIfHeld(id)
+        if (MessageExpiry.isExpired(normalised, limit, now)) {
+            removeExpired(id)
+        } else if (normalised !== session) {
+            commit(normalised, urgent = false)
+        } else {
+            val oldest = MessageExpiry.oldestMessageMillis(normalised)
+            if (oldest != null && oldest in 1..now && _state.value.chats.any { it.id == id }) {
+                if (_state.value.chats.any { it.id == id && it.oldestMessageAtMillis != oldest }) {
+                    _state.update { state ->
+                        state.copy(chats = state.chats.map { if (it.id == id) it.copy(oldestMessageAtMillis = oldest) else it })
+                    }
+                    saveIndex(urgent = false)
+                }
+                if (id !in restampedIds) {
+                    writer.submit(restampKey(id), urgent = false) {
+                        if (id !in deletedIds) {
+                            store.restampLegacyFileDate(id, oldest)
+                            restampedIds += id
+                        }
+                    }
+                }
             }
-            MessageExpiry.Outcome.Emptied -> removeExpired(id)
         }
     }
 
     /**
-     * Main thread: deletes the chat [id], all of whose messages have expired, as [deleteChat]
-     * does but quietly: its file, its kept copies and its entry go, and a chat on screen gives
-     * way to a new one with the same model and the same draft, which the user may be typing.
+     * Main thread: deletes the expired chat [id] whole (messages, draft, file, kept copies, saved
+     * memory and index entry), as [deleteChat] does, quietly. When it was the chat on screen, a
+     * new empty chat with the same model takes its place.
      */
     private fun removeExpired(id: String) {
         deletedIds += id
+        onChatRemoved(id)
+        pendingPin.remove(id)
         if (opening?.sessionId == id) {
             opening?.job?.cancel()
             opening = null
         }
+        if (readingAhead?.sessionId == id) stopReadingAhead()
         val removed = sessions.remove(id)
         incomplete.remove(id)
         writer.submit(sessionKey(id), urgent = true) { store.delete(id) }
         val replacement = if (_state.value.open.id == id) OpenChat.Ready(newSession(removed?.modelId)) else null
-        // What the user may be typing at this very moment is not a message, and has not expired.
-        val draft = removed?.draft.orEmpty()
         _state.update { state ->
             state.copy(
                 chats = state.chats.filterNot { it.id == id },
@@ -927,7 +1563,6 @@ class ChatController(
                 contextNotes = state.contextNotes - id,
             )
         }
-        if (replacement != null && draft.isNotEmpty()) commit(replacement.session.withDraft(draft), urgent = true)
         forgetIfHeld(id)
         saveIndex(urgent = true)
     }
@@ -950,6 +1585,7 @@ class ChatController(
         val previous = lastTurn
         lastTurn = scope.launch {
             previous?.join()
+            awaitExternalEngineIdle()
             try {
                 engine.forget()
             } catch (e: CancellationException) {
@@ -970,8 +1606,10 @@ class ChatController(
     private fun preload(modelId: String) {
         val spec = models.firstOrNull { it.id == modelId } ?: return
         if (closed || finishingOnly || running != null) return
-        val current = engine.state.value
-        if (current is EngineState.Ready && current.modelId == spec.id) return
+        if (!isExternalEngineActive()) {
+            val current = engine.state.value
+            if (current is EngineState.Ready && current.modelId == spec.id) return
+        }
         val previous = loading
         if (previous != null && previous.modelId == spec.id && previous.job.isActive) return
         // A load ends a read-ahead in the engine anyway; it is not left to find that out.
@@ -979,6 +1617,10 @@ class ChatController(
         readAheadDone = null
         val job = scope.launch(start = CoroutineStart.LAZY) {
             previous?.job?.cancelAndJoin()
+            awaitExternalEngineIdle()
+            if (closed || finishingOnly || running != null) return@launch
+            val current = engine.state.value
+            if (current is EngineState.Ready && current.modelId == spec.id) return@launch
             engine.load(spec)
         }
         loading = Loading(spec.id, job)
@@ -994,6 +1636,7 @@ class ChatController(
                 // this reply too; trying again at once would only make the user wait twice.
                 val underWay = pending.job.isActive
                 pending.job.join()
+                awaitExternalEngineIdle()
                 val result = engine.state.value
                 if (underWay && result is EngineState.Failed && result.modelId == spec.id) return
             } else {
@@ -1002,6 +1645,7 @@ class ChatController(
                 pending.job.cancelAndJoin()
             }
         }
+        awaitExternalEngineIdle()
         val current = engine.state.value
         if (current is EngineState.Ready && current.modelId == spec.id) return
         engine.load(spec)
@@ -1032,6 +1676,112 @@ class ChatController(
         return true
     }
 
+    /** Starts an unattended wakeup turn when no foreground reply is running, returning its [Running] handle. */
+    private fun beginWakeup(
+        prepared: ChatSession,
+        unattendedDepth: Int,
+        timeoutMillis: Long,
+        snapshotBefore: ChatSession?,
+        createdFreshChat: Boolean,
+    ): Running? {
+        if (finishingOnly || running != null) return null
+        val assistantId = prepared.streamingMessageId ?: return null
+        stopReadingAhead()
+        readAheadDone = null
+        val currentState = _state.value
+        val openNow = currentState.open
+        val openEmptyUntouched = openNow is OpenChat.Ready &&
+            !hasContent(openNow.session) &&
+            currentState.chats.isEmpty()
+        commit(prepared, urgent = true)
+        if (openEmptyUntouched && openNow.id != prepared.id) {
+            show(OpenChat.Ready(prepared))
+        }
+        val reply = Running(
+            sessionId = prepared.id,
+            assistantId = assistantId,
+            unattendedDepth = unattendedDepth,
+            timeoutMillis = timeoutMillis,
+            wakeupSnapshotBefore = snapshotBefore,
+            wakeupCreatedFreshChat = createdFreshChat,
+        )
+        val previous = lastTurn
+        val job = scope.launch(start = CoroutineStart.LAZY) { run(reply, previous) }
+        reply.job = job
+        running = reply
+        lastTurn = job
+        _state.update {
+            it.copy(
+                turn = Turn(reply.sessionId, reply.assistantId, TurnPhase.Preparing),
+                trimmedMessages = it.trimmedMessages - reply.sessionId,
+                contextNotes = it.contextNotes - reply.sessionId,
+            )
+        }
+        job.start()
+        return reply
+    }
+
+    /**
+     * Restores [reply]'s target chat to its pre-wakeup snapshot (or deletes the fresh wakeup chat)
+     * when locking interrupted an unlocked wakeup turn before any tool call executed, so
+     * `WakeupRunner` can run it cleanly into `pending-inbox/` without leaving a duplicate half-turn
+     * behind or repeating mutating tool side effects.
+     */
+    private fun rollbackInterruptedWakeup(reply: Running) {
+        if (!reply.isWakeup || reply.hasExecutedToolCall || reply.wakeupRolledBack) return
+        reply.wakeupRolledBack = true
+        reply.wakeupInterruptedByLock = true
+        if (running === reply) {
+            running = null
+        }
+        val id = reply.sessionId
+        if (id in deletedIds) {
+            _state.update { it.copy(turn = it.turn?.takeUnless { t -> t.sessionId == id }) }
+            return
+        }
+        if (reply.wakeupCreatedFreshChat || reply.wakeupSnapshotBefore == null) {
+            sessions.remove(id)
+            incomplete.remove(id)
+            writer.submit(sessionKey(id), urgent = true) { store.delete(id) }
+            val replacement = if (_state.value.open.id == id) OpenChat.Ready(newSession(null)) else null
+            _state.update { state ->
+                state.copy(
+                    chats = state.chats.filterNot { it.id == id },
+                    open = replacement ?: state.open,
+                    turn = state.turn?.takeUnless { it.sessionId == id },
+                    trimmedMessages = state.trimmedMessages - id,
+                    contextNotes = state.contextNotes - id,
+                )
+            }
+            if (!closed) forgetIfHeld(id)
+            saveIndex(urgent = true)
+        } else {
+            val before = reply.wakeupSnapshotBefore
+            sessions[id] = before
+            val stored = _state.value.chats.any { it.id == id } || hasContent(before)
+            memoryToDrop += id
+            staleSince[id] = changes.incrementAndGet()
+            if (stored) {
+                writer.submit(sessionKey(id), urgent = true) {
+                    store.save(before, dropMemoryFirst = memoryToDrop.remove(id))
+                    restampedIds += id
+                }
+            } else {
+                writer.submit(sessionKey(id), urgent = true) { store.delete(id) }
+            }
+            _state.update { state ->
+                val open = state.open
+                state.copy(
+                    chats = if (stored) withSummary(state.chats, before.summary()) else state.chats.filterNot { it.id == id },
+                    open = if (open is OpenChat.Ready && open.id == id) open.copy(session = before) else open,
+                    turn = state.turn?.takeUnless { it.sessionId == id },
+                )
+            }
+            if (!closed) forgetIfHeld(id)
+            saveIndex(urgent = true)
+        }
+    }
+
     /**
      * Ends the reply in flight, if there is one, as the Stop button does: its text so far is
      * kept and marked as stopped at once, and its job is cancelled, which makes the engine stop.
@@ -1039,16 +1789,26 @@ class ChatController(
     private fun endRunning(clearTurn: Boolean = true): Running? {
         val reply = running ?: return null
         running = null
+        pendingBraveSearch?.let { pending ->
+            pendingBraveSearch = null
+            pending.deferred.cancel()
+        }
+        pendingWebFetch?.let { pending ->
+            pendingWebFetch = null
+            pending.deferred.cancel()
+        }
         sessions[reply.sessionId]?.let { commit(it.stopped(reply.assistantId, clock), urgent = true) }
-        if (clearTurn) _state.update { it.copy(turn = null) }
+        _state.update { it.copy(turn = if (clearTurn) null else it.turn, pendingBraveSearch = null, pendingWebFetch = null) }
         reply.job.cancel()
         return reply
     }
 
     private suspend fun run(reply: Running, previous: Job?) {
         try {
-            // The turn before may still be unwinding inside the engine.
+            // The turn before may still be unwinding inside the engine, or a locked wakeup may be finishing.
             previous?.join()
+            awaitExternalEngineIdle()
+            if (closed || running !== reply) return
             val session = sessions[reply.sessionId] ?: return
             val modelId = session.messages.firstOrNull { it.id == reply.assistantId }?.modelId ?: session.modelId
             val spec = models.firstOrNull { it.id == modelId }
@@ -1070,98 +1830,125 @@ class ChatController(
             var completedNormally = false
             val turnReadSources = ArrayList<WikiSource>()
             val turnCandidateSources = ArrayList<WikiSource>()
-            while (!closed && running === reply) {
-                val allowTools = round < MAX_TOOL_ROUNDS
-                val currentSession = sessions[reply.sessionId] ?: return
-                val settings = requestSettings(spec)
-                val request = requestOf(currentSession, spec, allowTools = allowTools)
-                val builtAfter = changes.get()
-                val carried = RequestText(request.systemPrompt, request.extraSystemText)
-                builtRequests.incrementAndGet()
-                engineHolds = reply.sessionId
-                mayHold += reply.sessionId
-                var stepFinishedNonCancelled = false
-                var stepFailed = false
-                engine.generate(request).collect { event ->
-                    if (event.showsPromptRead() && !closed) {
-                        // The engine has read this request into its memory, which now holds this chat
-                        // and no other (it keeps only what this request's prompt begins with).
-                        mayHold.retainAll(setOf(reply.sessionId))
-                        mayHold += reply.sessionId
-                        // And its memory of this chat holds the text this request carried.
-                        readRequestTexts[reply.sessionId] = carried
-                    }
-                    if (running === reply) {
-                        // The engine has read this request: what it holds no longer has the text of a change made before it.
-                        if (event.showsPromptRead()) staleSince.computeIfPresent(reply.sessionId) { _, since -> since.takeIf { it > builtAfter } }
-                        if (event is GenerationEvent.Done && event.finishReason != FinishReason.CANCELLED) {
-                            stepFinishedNonCancelled = true
-                        } else if (event is GenerationEvent.Error) {
-                            stepFailed = true
+            val turnWebSearchSources = ArrayList<WikiSource>()
+            val generateLoop: suspend () -> Unit = {
+                while (!closed && running === reply) {
+                    val allowTools = round < MAX_TOOL_ROUNDS
+                    val currentSession = sessions[reply.sessionId] ?: break
+                    val settings = requestSettings(spec)
+                    val request = requestOf(currentSession, spec, allowTools = allowTools)
+                    val builtAfter = changes.get()
+                    val carried = RequestText(request.systemPrompt, request.extraSystemText)
+                    builtRequests.incrementAndGet()
+                    engineHolds = reply.sessionId
+                    mayHold += reply.sessionId
+                    var stepFinishedNonCancelled = false
+                    var stepFailed = false
+                    engine.generate(request).collect { event ->
+                        if (event.showsPromptRead() && !closed) {
+                            // The engine has read this request into its memory, which now holds this chat
+                            // and no other (it keeps only what this request's prompt begins with).
+                            mayHold.retainAll(setOf(reply.sessionId))
+                            mayHold += reply.sessionId
+                            // And its memory of this chat holds the text this request carried.
+                            readRequestTexts[reply.sessionId] = carried
                         }
-                        onEvent(reply, event)
-                    }
-                }
-                if (stepFailed || !stepFinishedNonCancelled || closed || running !== reply) break
-                val afterStep = sessions[reply.sessionId] ?: break
-                val written = afterStep.messages.firstOrNull { it.id == reply.assistantId } ?: break
-                val activeTools = if (spec.supportsTools && allowTools) settings.tools else null
-                val mayRunTools = activeTools != null && !finishingOnly &&
-                    written.status == MessageStatus.COMPLETE && written.finishReason in ENDED_BY_ITSELF
-                if (!mayRunTools) {
-                    attachVerifiedSources(reply.assistantId, written, afterStep, turnReadSources, turnCandidateSources)
-                    completedNormally = true
-                    break
-                }
-                val parsed = QwenToolFormat.parseAssistantReply(written.text)
-                if (parsed.calls.isEmpty() && !parsed.hadMalformedCall) {
-                    attachVerifiedSources(reply.assistantId, written, afterStep, turnReadSources, turnCandidateSources)
-                    completedNormally = true
-                    break
-                }
-                if (parsed.hadMalformedCall && parsed.calls.isEmpty()) {
-                    val withErr = (sessions[reply.sessionId] ?: break).withToolResult(
-                        toolName = "tool_call",
-                        output = "Error: malformed <tool_call> block. Reply with <tool_call><function=name><parameter=key>value</parameter></function></tool_call>.",
-                        summary = "Invalid tool call",
-                        failed = true,
-                        clock = clock,
-                        ids = ids,
-                    )
-                    commit(withErr, urgent = true)
-                } else {
-                    for (call in parsed.calls) {
-                        if (closed || finishingOnly || running !== reply) break
-                        val activity = if (call.name.startsWith("wiki_") || call.name == WikipediaTools.SAVE_ARTICLE_TO_LOCAL_STORAGE) {
-                            ToolActivity.WIKIPEDIA
-                        } else {
-                            ToolActivity.MARKDOWN_FILES
+                        if (running === reply) {
+                            // The engine has read this request: what it holds no longer has the text of a change made before it.
+                            if (event.showsPromptRead()) staleSince.computeIfPresent(reply.sessionId) { _, since -> since.takeIf { it > builtAfter } }
+                            if (event is GenerationEvent.Done && event.finishReason != FinishReason.CANCELLED) {
+                                stepFinishedNonCancelled = true
+                            } else if (event is GenerationEvent.Error) {
+                                stepFailed = true
+                            }
+                            onEvent(reply, event)
                         }
-                        phase(reply, TurnPhase.UsingTool(activity))
-                        val result = withContext(ioDispatcher) { activeTools.execute(call) }
-                        if (closed || finishingOnly || running !== reply) break
-                        turnReadSources += result.sources
-                        turnCandidateSources += result.candidateSources
-                        val withRes = (sessions[reply.sessionId] ?: break).withToolResult(
-                            toolName = call.name,
-                            output = result.output,
-                            summary = result.summary,
-                            failed = result.isError,
-                            sources = result.sources,
-                            candidateSources = result.candidateSources,
+                    }
+                    if (stepFailed || !stepFinishedNonCancelled || closed || running !== reply) break
+                    val afterStep = sessions[reply.sessionId] ?: break
+                    val written = afterStep.messages.firstOrNull { it.id == reply.assistantId } ?: break
+                    val activeTools = if (spec.supportsTools && allowTools) settings.tools else null
+                    val stepEndedCleanly = written.status == MessageStatus.COMPLETE && written.finishReason in ENDED_BY_ITSELF
+                    if (activeTools != null && finishingOnly && reply.isWakeup && !reply.hasExecutedToolCall && stepEndedCleanly) {
+                        val lockedCheck = QwenToolFormat.parseAssistantReply(written.text)
+                        if (lockedCheck.calls.isNotEmpty() || lockedCheck.hadMalformedCall) {
+                            rollbackInterruptedWakeup(reply)
+                            break
+                        }
+                    }
+                    val mayRunTools = activeTools != null && !finishingOnly && stepEndedCleanly
+                    if (!mayRunTools) {
+                        attachVerifiedSources(reply.assistantId, written, afterStep, turnReadSources, turnCandidateSources, turnWebSearchSources)
+                        completedNormally = true
+                        break
+                    }
+                    val parsed = QwenToolFormat.parseAssistantReply(written.text)
+                    if (parsed.calls.isEmpty() && !parsed.hadMalformedCall) {
+                        attachVerifiedSources(reply.assistantId, written, afterStep, turnReadSources, turnCandidateSources, turnWebSearchSources)
+                        completedNormally = true
+                        break
+                    }
+                    if (parsed.hadMalformedCall && parsed.calls.isEmpty()) {
+                        val withErr = (sessions[reply.sessionId] ?: break).withToolResult(
+                            toolName = "tool_call",
+                            output = "Error: malformed <tool_call> block. Reply with <tool_call><function=name><parameter=key>value</parameter></function></tool_call>.",
+                            summary = "Invalid tool call",
+                            failed = true,
                             clock = clock,
                             ids = ids,
                         )
-                        commit(withRes, urgent = true)
+                        commit(withErr, urgent = true)
+                    } else {
+                        for (call in parsed.calls) {
+                            if (closed || finishingOnly || running !== reply) break
+                            val activity = when {
+                                call.name == CalculatorTools.CALCULATE -> ToolActivity.CALCULATOR
+                                TimerTools.isTimerToolName(call.name) -> ToolActivity.TIMERS
+                                ScheduleTools.isScheduleToolName(call.name) -> ToolActivity.SCHEDULES
+                                call.name == BraveSearchTools.BRAVE_SEARCH -> ToolActivity.BRAVE_SEARCH
+                                call.name == WebFetchTools.WEB_FETCH ||
+                                    call.name == WebFetchTools.WEB_READ ||
+                                    call.name == WebFetchTools.WEB_GREP -> ToolActivity.WEB_FETCH
+                                call.name.startsWith("wiki_") || call.name == WikipediaTools.SAVE_ARTICLE_TO_LOCAL_STORAGE -> ToolActivity.WIKIPEDIA
+                                else -> ToolActivity.MARKDOWN_FILES
+                            }
+                            phase(reply, TurnPhase.UsingTool(activity))
+                            reply.hasExecutedToolCall = true
+                            val result = withContext(ioDispatcher) { activeTools.execute(call) }
+                            if (closed || running !== reply) break
+                            turnReadSources += result.sources
+                            turnCandidateSources += result.candidateSources
+                            if (!result.isError && call.name == BraveSearchTools.BRAVE_SEARCH) {
+                                turnWebSearchSources += result.candidateSources
+                            }
+                            val withRes = (sessions[reply.sessionId] ?: break).withToolResult(
+                                toolName = call.name,
+                                output = result.output,
+                                summary = result.summary,
+                                failed = result.isError,
+                                sources = result.sources,
+                                candidateSources = result.candidateSources,
+                                clock = clock,
+                                ids = ids,
+                            )
+                            commit(withRes, urgent = true)
+                            if (finishingOnly) break
+                        }
                     }
+                    if (closed || finishingOnly || running !== reply) break
+                    round++
+                    val withNext = (sessions[reply.sessionId] ?: break).withAssistantPlaceholder(clock, ids)
+                    val nextId = withNext.streamingMessageId ?: break
+                    reply.assistantId = nextId
+                    commit(withNext, urgent = true)
+                    _state.update { it.copy(turn = Turn(reply.sessionId, nextId, TurnPhase.Preparing)) }
                 }
-                if (closed || finishingOnly || running !== reply) break
-                round++
-                val withNext = (sessions[reply.sessionId] ?: break).withAssistantPlaceholder(clock, ids)
-                val nextId = withNext.streamingMessageId ?: break
-                reply.assistantId = nextId
-                commit(withNext, urgent = true)
-                _state.update { it.copy(turn = Turn(reply.sessionId, nextId, TurnPhase.Preparing)) }
+            }
+            val limitMillis = reply.timeoutMillis
+            if (limitMillis != null) {
+                withTimeoutOrNull(limitMillis) { generateLoop() }
+            } else {
+                generateLoop()
             }
             if (completedNormally && !closed) onReplyFinished()
         } catch (e: CancellationException) {
@@ -1180,8 +1967,9 @@ class ChatController(
             }
             // It could not be pruned while the reply was being written; it can now.
             if (running?.sessionId != reply.sessionId && !closed) {
-                val limit = lifetime()
-                if (limit.limitMillis != null) expireLoaded(reply.sessionId, limit, clock.nowMillis())
+                val isPinned = sessions[reply.sessionId]?.pinned == true
+                val activeLimit = if (isPinned) pinnedLifetime().asMessageLifetime else lifetime()
+                if (activeLimit.limitMillis != null) expireLoaded(reply.sessionId, activeLimit, clock.nowMillis())
             }
             if (running == null && !closed) {
                 onTurnEnded()
@@ -1201,13 +1989,14 @@ class ChatController(
         return session.generationRequest(spec, settings.systemPrompt, settings.sampling, settings.maxNewTokens, settings.maxContextTokens, extra).copy(conversationKey = conversationKeyOf(session.id))
     }
 
-    /** Resolves and attaches verified Wikipedia sources to [written] once the turn's answer finishes. */
+    /** Resolves and attaches verified Wikipedia and web search sources to [written] once the turn's answer finishes. */
     private fun attachVerifiedSources(
         assistantId: String,
         written: us.theworkmans.proseplow.core.chat.ChatMessage,
         session: ChatSession,
         turnReadSources: List<WikiSource>,
         turnCandidateSources: List<WikiSource>,
+        turnWebSearchSources: List<WikiSource>,
     ) {
         if (written.status != MessageStatus.COMPLETE) return
         val knownSources = buildList {
@@ -1223,6 +2012,7 @@ class ChatController(
             turnReadSources = turnReadSources,
             turnCandidateSources = turnCandidateSources,
             sessionKnownSources = knownSources,
+            turnWebSearchSources = turnWebSearchSources,
         )
         if (resolved.isNotEmpty()) {
             commit(session.withAssistantSources(assistantId, resolved), urgent = true)
@@ -1265,6 +2055,8 @@ class ChatController(
         reading.job = scope.launch(start = CoroutineStart.LAZY) {
             var result: ReadAheadResult? = null
             try {
+                awaitExternalEngineIdle()
+                if (closed || finishingOnly || running != null) return@launch
                 result = engine.readAhead(request)
             } catch (e: CancellationException) {
                 throw e
@@ -1324,6 +2116,8 @@ class ChatController(
         val load = loading?.job
         restoreJob = scope.launch {
             load?.join()
+            awaitExternalEngineIdle()
+            if (closed) return@launch
             val session = sessions[id] ?: return@launch
             val spec = models.firstOrNull { it.id == session.modelId } ?: return@launch
             if (engineHolds != id) restoreMemory(id, spec)
@@ -1439,7 +2233,7 @@ class ChatController(
             }
         }
         val oldest = listOfNotNull(listed?.oldestMessageAtMillis, session.messages.minOfOrNull { it.createdAtMillis }).minOrNull() ?: return null
-        return MemoryConversation(id, session.messages, oldest, requestTextFor(spec), readRequestTexts[id])
+        return MemoryConversation(id, session.messages, oldest, requestTextFor(spec), readRequestTexts[id], pinned = session.pinned)
     }
 
     /**
@@ -1502,8 +2296,8 @@ class ChatController(
         /** The key in the [CoalescingWriter] of a deletion of the saved memory for a changed system prompt. */
         const val MEMORY_KEY: String = "model-memory"
 
-        /** How often expired messages are looked for while a session lives: hourly. */
-        const val EXPIRY_INTERVAL_MILLIS: Long = 60 * 60 * 1000L
+        /** How often expired chats are looked for while a session lives: every minute. */
+        const val EXPIRY_INTERVAL_MILLIS: Long = 60 * 1000L
 
         /** How an answer ends by itself: the model ended its turn, or wrote a stop string. */
         private val ENDED_BY_ITSELF = setOf(FinishReason.END_OF_TURN, FinishReason.STOP_STRING)
@@ -1516,6 +2310,9 @@ class ChatController(
 
         /** The key of the session [id] in the [CoalescingWriter]. */
         fun sessionKey(id: String): String = "session:$id"
+
+        /** Separate [CoalescingWriter] key for legacy mtime re-stamping so a pending [sessionKey] save is never replaced by it. */
+        private fun restampKey(id: String): String = "session-date:$id"
 
         /**
          * The conversation key ([us.theworkmans.proseplow.core.engine.GenerationRequest.conversationKey])

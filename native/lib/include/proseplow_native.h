@@ -111,6 +111,22 @@ bool pp_pbkdf2_hmac_sha256(
         uint8_t * key,
         int32_t key_len);
 
+// Derives tag_len bytes into tag with Argon2id v1.3 (RFC 9106, y = 2, v = 0x13) over BLAKE2b
+// (RFC 7693), with no secret and no associated data. Wipes the working memory blocks and every
+// stack buffer before returning. Returns false for negative password_len, null pointers with
+// positive lengths, salt_len below 8, tag_len below 4, parallelism outside 1..8, iterations
+// below 1, memory_kib below 8 * parallelism or above 524288 (512 MiB), or allocation failure.
+bool pp_argon2id(
+        const uint8_t * password,
+        int32_t password_len,
+        const uint8_t * salt,
+        int32_t salt_len,
+        int32_t memory_kib,
+        int32_t iterations,
+        int32_t parallelism,
+        uint8_t * tag,
+        int32_t tag_len);
+
 #ifdef __cplusplus
 }
 #endif

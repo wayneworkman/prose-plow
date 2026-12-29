@@ -3,6 +3,8 @@ package us.theworkmans.proseplow.background
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 
 /** What an unlocked session says about the answer it is writing. Main thread. */
 interface AnswerEvents {
@@ -166,6 +168,7 @@ class AnswerWork(
     private val probe: KeepAliveProbe,
 ) : AnswerEvents {
     private var writing = false
+    private var wakeupRunning = false
     private var sessionEnding = false
     private var lockPending = false
     private var closeWaits = false
@@ -174,6 +177,7 @@ class AnswerWork(
     private var keepAliveStarted: () -> Unit = {}
 
     private val _keepAliveWanted = MutableStateFlow(false)
+    private val _keepAliveRunningFlow = MutableStateFlow(false)
 
     /** The answer service runs while this is true, and stops itself when it turns false. */
     val keepAliveWanted: StateFlow<Boolean> = _keepAliveWanted.asStateFlow()
@@ -225,6 +229,7 @@ class AnswerWork(
      */
     fun onKeepAlive(running: Boolean) {
         keepAliveRunning = running
+        _keepAliveRunningFlow.value = running
         if (!running) {
             _keepAliveWanted.value = false
             keepAliveEnded()
@@ -236,8 +241,20 @@ class AnswerWork(
     /** Android refused the foreground: nothing is kept alive, and nothing is wanted until it is asked for again. */
     fun onKeepAliveRefused() {
         keepAliveRunning = false
+        _keepAliveRunningFlow.value = false
         _keepAliveWanted.value = false
         keepAliveEnded()
+    }
+
+    /**
+     * Suspends until the keep-alive foreground service has either confirmed startup
+     * ([keepAliveRunning] true) or is no longer awaited ([keepAliveWanted] false, after an
+     * immediate refusal or work completion).
+     */
+    suspend fun awaitKeepAliveHandoff() {
+        if (keepAliveRunning || !_keepAliveWanted.value) return
+        combine(_keepAliveRunningFlow, _keepAliveWanted) { running, wanted -> running || !wanted }
+            .first { it }
     }
 
     override fun onWriting(writing: Boolean) {
@@ -310,13 +327,30 @@ class AnswerWork(
         if (pending) startKeepAlive() else settle()
     }
 
+    /**
+     * A scheduled background wakeup job is actively running or queued ([running] true), or none is.
+     * Starts the keep-alive immediately under Android's alarm-broadcast foreground-service
+     * exemption, showing the fixed sentence [KeepAliveNotice.WRITING].
+     */
+    fun onWakeupRunning(running: Boolean) {
+        if (wakeupRunning == running) return
+        wakeupRunning = running
+        refreshNotice()
+        if (running) startKeepAlive() else settle()
+    }
+
+    /** Posts the fixed `"Your answer is ready."` notice when a background wakeup completes out of sight. */
+    fun notifyBackgroundReplyReady() {
+        if (!inFront) readyNotice.show()
+    }
+
     private fun settle() {
-        if (!writing && !sessionEnding && !lockPending && !closeWaits) _keepAliveWanted.value = false
+        if (!writing && !wakeupRunning && !sessionEnding && !lockPending && !closeWaits) _keepAliveWanted.value = false
     }
 
     private fun refreshNotice() {
         when {
-            writing -> _notice.value = KeepAliveNotice.WRITING
+            writing || wakeupRunning -> _notice.value = KeepAliveNotice.WRITING
             lockPending -> _notice.value = KeepAliveNotice.LOCK_PENDING
             sessionEnding || closeWaits -> _notice.value = KeepAliveNotice.LOCKING
             // None: nothing is kept alive. The notice stays as it was.

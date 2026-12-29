@@ -35,6 +35,7 @@
 // library is loaded (not at the first call) if the two sides have drifted apart.
 
 #include "proseplow_session.h"
+#include "proseplow_speech.h"
 
 #include <jni.h>
 
@@ -53,8 +54,9 @@ const char * const k_jni_class       = "us/theworkmans/proseplow/llama/LlamaJni"
 const char * const k_exception_class = "us/theworkmans/proseplow/core/engine/NativeLlamaException";
 const char * const k_observer_class  = "us/theworkmans/proseplow/core/engine/EvaluationObserver";
 const char * const k_progress_class  = "us/theworkmans/proseplow/core/engine/LoadProgress";
-const char * const k_sink_class      = "us/theworkmans/proseplow/core/engine/MemorySink";
-const char * const k_source_class    = "us/theworkmans/proseplow/core/engine/MemorySource";
+const char * const k_sink_class         = "us/theworkmans/proseplow/core/engine/MemorySink";
+const char * const k_source_class       = "us/theworkmans/proseplow/core/engine/MemorySource";
+const char * const k_speech_cancel_class = "us/theworkmans/proseplow/core/speech/SpeechCancelCheck";
 
 // Global references, held for the life of the process: a method id is only valid while its
 // class is loaded.
@@ -69,6 +71,8 @@ jclass    g_sink_class         = nullptr;
 jclass    g_source_class       = nullptr;
 jmethodID g_sink_write         = nullptr; // MemorySink.write(int, boolean): boolean
 jmethodID g_source_read        = nullptr; // MemorySource.read(): int
+jclass    g_speech_cancel_class = nullptr;
+jmethodID g_speech_cancelled    = nullptr; // SpeechCancelCheck.isCancelled(): boolean
 
 void wipe(void * data, size_t size) {
     if (data == nullptr || size == 0) {
@@ -818,6 +822,272 @@ jbyteArray pbkdf2_hmac_sha256(JNIEnv * env, jclass, jbyteArray password, jbyteAr
     });
 }
 
+jbyteArray argon2id(JNIEnv * env, jclass, jbyteArray password, jbyteArray salt, jint memory_kib, jint iterations, jint parallelism, jint length) {
+    return guarded(env, PP_STATUS_INVALID_ARGUMENT, (jbyteArray) nullptr, [&]() -> jbyteArray {
+        if (password == nullptr || salt == nullptr || iterations < 1 || parallelism < 1 || parallelism > 8 ||
+            memory_kib < 8 * parallelism || memory_kib > 524288 || length < 4 || length > 1024) {
+            throw_native(env, PP_STATUS_INVALID_ARGUMENT, "invalid arguments to argon2id");
+            return nullptr;
+        }
+        const jsize pw_len = env->GetArrayLength(password);
+        const jsize salt_len = env->GetArrayLength(salt);
+        if (pw_len > PP_TOKENIZE_BYTES_MAX || salt_len < 8 || salt_len > 4096) {
+            throw_native(env, PP_STATUS_INVALID_ARGUMENT, "password or salt outside native limit");
+            return nullptr;
+        }
+        wiped<uint8_t> pw((size_t) pw_len);
+        wiped<uint8_t> sl((size_t) salt_len);
+        wiped<uint8_t> tag((size_t) length);
+        if (pw_len > 0) {
+            env->GetByteArrayRegion(password, 0, pw_len, (jbyte *) pw.data());
+        }
+        env->GetByteArrayRegion(salt, 0, salt_len, (jbyte *) sl.data());
+        if (env->ExceptionCheck()) {
+            return nullptr;
+        }
+        if (!pp_argon2id(
+                pw.data(), (int32_t) pw_len,
+                sl.data(), (int32_t) salt_len,
+                (int32_t) memory_kib, (int32_t) iterations, (int32_t) parallelism,
+                tag.data(), (int32_t) length)) {
+            throw_native(env, PP_STATUS_OUT_OF_MEMORY, "pp_argon2id failed or refused its arguments");
+            return nullptr;
+        }
+        jbyteArray out = env->NewByteArray((jsize) length);
+        if (out != nullptr) {
+            env->SetByteArrayRegion(out, 0, (jsize) length, (const jbyte *) tag.data());
+        }
+        return out;
+    });
+}
+
+//
+// Speech (Silero VAD + Whisper base.en)
+//
+
+int speech_is_cancelled(void * data) {
+    upcall * call = (upcall *) data;
+    if (call == nullptr || call->target == nullptr) {
+        return 0;
+    }
+    if (call->threw) {
+        return 1;
+    }
+    if (!call->usable()) {
+        return 0;
+    }
+    const jboolean cancelled = call->env->CallBooleanMethod(call->target, g_speech_cancelled);
+    if (call->env->ExceptionCheck()) {
+        call->threw = true;
+        return 1;
+    }
+    return cancelled == JNI_TRUE ? 1 : 0;
+}
+
+jlong vad_open_fd(JNIEnv * env, jclass, jint fd, jlong offset, jlong length) {
+    return guarded(env, PP_SPEECH_ERR_LOAD_FAILED, (jlong) 0, [&]() -> jlong {
+        pp_vad * vad = nullptr;
+        char err[256] = {};
+        const int32_t status = pp_vad_open_fd((int) fd, (int64_t) offset, (int64_t) length, &vad, err, sizeof(err));
+        if (status != PP_SPEECH_OK) {
+            throw_native(env, status, err);
+            return 0;
+        }
+        return (jlong) vad;
+    });
+}
+
+void vad_reset(JNIEnv * env, jclass, jlong handle) {
+    if (handle == 0) {
+        throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "the VAD handle is closed");
+        return;
+    }
+    pp_vad_reset((pp_vad *) handle);
+}
+
+jfloat vad_process(JNIEnv * env, jclass, jlong handle, jfloatArray pcm512) {
+    return guarded(env, PP_SPEECH_ERR_EVAL_FAILED, 0.0f, [&]() -> jfloat {
+        if (handle == 0 || pcm512 == nullptr) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "invalid argument to vadProcess");
+            return 0.0f;
+        }
+        if (env->GetArrayLength(pcm512) != PP_SPEECH_VAD_WINDOW) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "vadProcess requires 512 float samples");
+            return 0.0f;
+        }
+        wiped<float> frame(PP_SPEECH_VAD_WINDOW);
+        env->GetFloatArrayRegion(pcm512, 0, PP_SPEECH_VAD_WINDOW, frame.data());
+        if (env->ExceptionCheck()) {
+            return 0.0f;
+        }
+        float prob = 0.0f;
+        char err[256] = {};
+        const int32_t status = pp_vad_process((pp_vad *) handle, frame.data(), &prob, err, sizeof(err));
+        if (status != PP_SPEECH_OK) {
+            throw_native(env, status, err);
+            return 0.0f;
+        }
+        return prob;
+    });
+}
+
+void vad_close(JNIEnv *, jclass, jlong handle) {
+    if (handle != 0) {
+        pp_vad_close((pp_vad *) handle);
+    }
+}
+
+jlong whisper_open_fd(JNIEnv * env, jclass, jint fd, jlong offset, jlong length) {
+    return guarded(env, PP_SPEECH_ERR_LOAD_FAILED, (jlong) 0, [&]() -> jlong {
+        pp_whisper * whisper = nullptr;
+        char err[256] = {};
+        const int32_t status = pp_whisper_open_fd((int) fd, (int64_t) offset, (int64_t) length, &whisper, err, sizeof(err));
+        if (status != PP_SPEECH_OK) {
+            throw_native(env, status, err);
+            return 0;
+        }
+        return (jlong) whisper;
+    });
+}
+
+jbyteArray whisper_transcribe(JNIEnv * env, jclass, jlong handle, jfloatArray pcm, jint sample_count, jint threads, jobject cancel_check) {
+    return guarded(env, PP_SPEECH_ERR_EVAL_FAILED, (jbyteArray) nullptr, [&]() -> jbyteArray {
+        if (handle == 0 || sample_count < 0 || sample_count > PP_SPEECH_WHISPER_MAX_PCM) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "invalid argument to whisperTranscribe");
+            return nullptr;
+        }
+        if (sample_count > 0 && (pcm == nullptr || env->GetArrayLength(pcm) < sample_count)) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "PCM array shorter than sampleCount");
+            return nullptr;
+        }
+        wiped<float> samples((size_t) sample_count);
+        if (sample_count > 0) {
+            env->GetFloatArrayRegion(pcm, 0, sample_count, samples.data());
+            if (env->ExceptionCheck()) {
+                return nullptr;
+            }
+        }
+        wiped<char> utf8(PP_SPEECH_WHISPER_MAX_TEXT);
+        size_t utf8_len = 0;
+        char err[256] = {};
+        upcall call{env, cancel_check};
+        const int32_t status = pp_whisper_transcribe(
+            (pp_whisper *) handle,
+            samples.data(),
+            (int32_t) sample_count,
+            (int32_t) threads,
+            cancel_check != nullptr ? &speech_is_cancelled : nullptr,
+            cancel_check != nullptr ? &call : nullptr,
+            utf8.data(),
+            utf8.size(),
+            &utf8_len,
+            nullptr,
+            err,
+            sizeof(err));
+        if (call.threw) {
+            return nullptr;
+        }
+        if (status != PP_SPEECH_OK) {
+            throw_native(env, status, err);
+            return nullptr;
+        }
+        jbyteArray out = env->NewByteArray((jsize) utf8_len);
+        if (out != nullptr && utf8_len > 0) {
+            env->SetByteArrayRegion(out, 0, (jsize) utf8_len, (const jbyte *) utf8.data());
+        }
+        return out;
+    });
+}
+
+void whisper_close(JNIEnv *, jclass, jlong handle) {
+    if (handle != 0) {
+        pp_whisper_close((pp_whisper *) handle);
+    }
+}
+
+jlong tts_open_fd(JNIEnv * env, jclass, jint fd, jlong offset, jlong length) {
+    return guarded(env, PP_SPEECH_ERR_LOAD_FAILED, (jlong) 0, [&]() -> jlong {
+        pp_tts * tts = nullptr;
+        char err[256] = {};
+        const int32_t status = pp_tts_open_fd((int) fd, (int64_t) offset, (int64_t) length, &tts, err, sizeof(err));
+        if (status != PP_SPEECH_OK) {
+            throw_native(env, status, err);
+            return 0;
+        }
+        return (jlong) tts;
+    });
+}
+
+jshortArray tts_synthesize(JNIEnv * env, jclass, jlong handle, jbyteArray utf8, jfloat speed, jint threads, jobject cancel_check) {
+    return guarded(env, PP_SPEECH_ERR_EVAL_FAILED, (jshortArray) nullptr, [&]() -> jshortArray {
+        if (handle == 0 || utf8 == nullptr) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "invalid argument to ttsSynthesize");
+            return nullptr;
+        }
+        const jsize n_bytes = env->GetArrayLength(utf8);
+        if (n_bytes < 0 || n_bytes > 65536) {
+            throw_native(env, PP_SPEECH_ERR_INVALID_ARG, "TTS sentence UTF-8 exceeds 64 KiB bound");
+            return nullptr;
+        }
+        if (n_bytes == 0) {
+            return env->NewShortArray(0);
+        }
+        wiped<char> text((size_t) n_bytes);
+        env->GetByteArrayRegion(utf8, 0, n_bytes, (jbyte *) text.data());
+        if (env->ExceptionCheck()) {
+            return nullptr;
+        }
+
+        pp_tts_pcm pcm{nullptr, 0};
+        char err[256] = {};
+        upcall call{env, cancel_check};
+        const int32_t status = pp_tts_synthesize(
+            (pp_tts *) handle,
+            text.data(),
+            (size_t) n_bytes,
+            (float) speed,
+            (int32_t) threads,
+            cancel_check != nullptr ? &speech_is_cancelled : nullptr,
+            cancel_check != nullptr ? &call : nullptr,
+            &pcm,
+            err,
+            sizeof(err));
+        if (call.threw) {
+            pp_tts_pcm_free(&pcm);
+            return nullptr;
+        }
+        if (status != PP_SPEECH_OK) {
+            pp_tts_pcm_free(&pcm);
+            throw_native(env, status, err);
+            return nullptr;
+        }
+        if (pcm.n_samples == 0 || pcm.samples == nullptr) {
+            pp_tts_pcm_free(&pcm);
+            return env->NewShortArray(0);
+        }
+
+        const size_t count = pcm.n_samples;
+        wiped<jshort> pcm16(count);
+        for (size_t i = 0; i < count; ++i) {
+            const float clamped = std::max(-1.0f, std::min(1.0f, pcm.samples[i]));
+            pcm16.data()[i] = (jshort) std::nearbyint(clamped * 32767.0f);
+        }
+        pp_tts_pcm_free(&pcm);
+
+        jshortArray out = env->NewShortArray((jsize) count);
+        if (out != nullptr) {
+            env->SetShortArrayRegion(out, 0, (jsize) count, pcm16.data());
+        }
+        return out;
+    });
+}
+
+void tts_close(JNIEnv *, jclass, jlong handle) {
+    if (handle != 0) {
+        pp_tts_close((pp_tts *) handle);
+    }
+}
+
 // The table of native methods: name, signature, function. The Kotlin declarations in
 // LlamaJni.kt must match line for line.
 const JNINativeMethod k_methods[] = {
@@ -847,6 +1117,17 @@ const JNINativeMethod k_methods[] = {
     {"sampleNext",         "(J)I",                                                              (void *) sample_next},
     {"threadSetup",        "(J)I",                                                              (void *) thread_setup},
     {"pbkdf2HmacSha256",   "([B[BII)[B",                                                        (void *) pbkdf2_hmac_sha256},
+    {"argon2id",           "([B[BIIII)[B",                                                      (void *) argon2id},
+    {"vadOpenFd",          "(IJJ)J",                                                            (void *) vad_open_fd},
+    {"vadReset",           "(J)V",                                                              (void *) vad_reset},
+    {"vadProcess",         "(J[F)F",                                                            (void *) vad_process},
+    {"vadClose",           "(J)V",                                                              (void *) vad_close},
+    {"whisperOpenFd",      "(IJJ)J",                                                            (void *) whisper_open_fd},
+    {"whisperTranscribe",  "(J[FIILus/theworkmans/proseplow/core/speech/SpeechCancelCheck;)[B", (void *) whisper_transcribe},
+    {"whisperClose",       "(J)V",                                                              (void *) whisper_close},
+    {"ttsOpenFd",          "(IJJ)J",                                                            (void *) tts_open_fd},
+    {"ttsSynthesize",      "(J[BFILus/theworkmans/proseplow/core/speech/SpeechCancelCheck;)[S", (void *) tts_synthesize},
+    {"ttsClose",           "(J)V",                                                              (void *) tts_close},
 };
 
 } // namespace
@@ -863,7 +1144,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void *) {
     jclass progress  = observer != nullptr ? env->FindClass(k_progress_class) : nullptr;
     jclass sink      = progress != nullptr ? env->FindClass(k_sink_class) : nullptr;
     jclass source    = sink != nullptr ? env->FindClass(k_source_class) : nullptr;
-    jclass natives   = source != nullptr ? env->FindClass(k_jni_class) : nullptr;
+    jclass speech_c  = source != nullptr ? env->FindClass(k_speech_cancel_class) : nullptr;
+    jclass natives   = speech_c != nullptr ? env->FindClass(k_jni_class) : nullptr;
     if (natives == nullptr) {
         return JNI_ERR; // with the VM's own exception pending, which names the missing class
     }
@@ -872,7 +1154,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void *) {
     g_progress_class     = g_observer_class != nullptr ? (jclass) env->NewGlobalRef(progress) : nullptr;
     g_sink_class         = g_progress_class != nullptr ? (jclass) env->NewGlobalRef(sink) : nullptr;
     g_source_class       = g_sink_class != nullptr ? (jclass) env->NewGlobalRef(source) : nullptr;
-    if (g_source_class == nullptr) {
+    g_speech_cancel_class = g_source_class != nullptr ? (jclass) env->NewGlobalRef(speech_c) : nullptr;
+    if (g_speech_cancel_class == nullptr) {
         return JNI_ERR;
     }
     g_exception_init     = env->GetMethodID(g_exception_class, "<init>", "(ILjava/lang/String;)V");
@@ -881,7 +1164,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void *) {
     g_load_progress      = g_observer_cancelled != nullptr ? env->GetMethodID(g_progress_class, "onProgress", "(F)Z") : nullptr;
     g_sink_write         = g_load_progress != nullptr ? env->GetMethodID(g_sink_class, "write", "(IZ)Z") : nullptr;
     g_source_read        = g_sink_write != nullptr ? env->GetMethodID(g_source_class, "read", "()I") : nullptr;
-    if (g_source_read == nullptr) {
+    g_speech_cancelled   = g_source_read != nullptr ? env->GetMethodID(g_speech_cancel_class, "isCancelled", "()Z") : nullptr;
+    if (g_speech_cancelled == nullptr) {
         return JNI_ERR;
     }
     if (env->RegisterNatives(natives, k_methods, (jint) (sizeof(k_methods) / sizeof(k_methods[0]))) != JNI_OK) {

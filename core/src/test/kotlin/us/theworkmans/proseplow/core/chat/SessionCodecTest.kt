@@ -49,9 +49,10 @@ class SessionCodecTest {
 
     @Test
     fun `a session survives the round trip unchanged`() {
-        val session = richSession()
+        val session = richSession().withPinned(true)
         val decoded = readable(SessionCodec.encode(session))
         assertEquals(session, decoded.session)
+        assertTrue(decoded.session.pinned)
         assertEquals(SessionCodec.SCHEMA_VERSION, decoded.schemaVersion)
         assertTrue(decoded.complete)
         assertFalse(decoded.fromNewerVersion)
@@ -102,7 +103,7 @@ class SessionCodecTest {
         assertEquals(setOf("schemaVersion", "session"), root.keys)
         assertEquals(1, root.getValue("schemaVersion").jsonPrimitive.content.toInt())
         assertEquals(
-            setOf("id", "title", "createdAtMillis", "updatedAtMillis", "modelId", "draft", "messages", "error"),
+            setOf("id", "title", "createdAtMillis", "updatedAtMillis", "modelId", "draft", "messages", "error", "pinned"),
             root.getValue("session").jsonObject.keys,
         )
         val message = Json.parseToJsonElement(SessionCodec.encode(richSession())).jsonObject
@@ -120,7 +121,7 @@ class SessionCodecTest {
         val text = """
             {"schemaVersion":1,"futureTopLevel":{"a":1},
              "session":{"id":"s1","title":"T","createdAtMillis":5,"updatedAtMillis":6,"modelId":"model-a","draft":"d",
-               "pinned":true,"folder":{"name":"work"},
+               "archived":true,"folder":{"name":"work"},
                "messages":[
                  {"id":"m1","role":"USER","text":"Hello","status":"COMPLETE","createdAtMillis":5,"attachments":["a.jpg"],"edited":true},
                  {"id":"m2","role":"ASSISTANT","text":"Hi","status":"COMPLETE","finishReason":"END_OF_TURN","modelId":"model-a",
@@ -274,9 +275,10 @@ class SessionCodecTest {
 
     @Test
     fun `missing or mistyped session fields take their defaults`() {
-        val text = """{"schemaVersion":1,"session":{"id":"s1","title":42,"createdAtMillis":"yesterday","draft":null,"messages":"none"}}"""
+        val text = """{"schemaVersion":1,"session":{"id":"s1","title":42,"createdAtMillis":"yesterday","draft":null,"messages":"none","pinned":"yes"}}"""
         val decoded = readable(text)
         assertEquals(ChatSession(id = "s1", createdAtMillis = 0, updatedAtMillis = 0, modelId = ""), decoded.session)
+        assertFalse(decoded.session.pinned)
     }
 
     @Test
@@ -329,12 +331,15 @@ class SessionCodecTest {
 
     @Test
     fun `a session summary can be stored on its own`() {
-        val summary = richSession().summary()
+        val summary = richSession().withPinned(true).summary()
+        assertTrue(summary.pinned)
         val json = Json { ignoreUnknownKeys = true }
         val text = json.encodeToString(SessionSummary.serializer(), summary)
         assertEquals(summary, json.decodeFromString(SessionSummary.serializer(), text))
-        // A later version may add fields to the index entries.
-        val extended = JsonObject(Json.parseToJsonElement(text).jsonObject + ("pinned" to Json.parseToJsonElement("true")))
+        // Summaries written before pinned existed default to false, and later fields are ignored.
+        val legacy = JsonObject(Json.parseToJsonElement(text).jsonObject - "pinned")
+        assertFalse(json.decodeFromJsonElement(SessionSummary.serializer(), legacy).pinned)
+        val extended = JsonObject(Json.parseToJsonElement(text).jsonObject + ("archived" to Json.parseToJsonElement("true")))
         assertEquals(summary, json.decodeFromJsonElement(SessionSummary.serializer(), extended))
     }
 }

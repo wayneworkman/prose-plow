@@ -19,7 +19,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import us.theworkmans.proseplow.DataLayout
+import us.theworkmans.proseplow.core.brave.BraveFreshness
+import us.theworkmans.proseplow.core.brave.BraveSafeSearch
+import us.theworkmans.proseplow.core.brave.BraveSearchPreferences
+import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.model.ModelCatalog
+import us.theworkmans.proseplow.core.web.WebFetchPreferences
 import us.theworkmans.proseplow.security.AppFiles
 import us.theworkmans.proseplow.security.BlobCipher
 import us.theworkmans.proseplow.security.Envelope
@@ -623,7 +629,11 @@ class SettingsStoreTest {
         settings = settings
             .withMarkdownFilesTool(qwen, true)
             .withWikipediaTool(qwen, true)
-        assertEquals(us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = true), settings.tools(qwen))
+            .withCalculatorTool(qwen, true)
+        assertEquals(
+            us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = true, calculator = true),
+            settings.tools(qwen),
+        )
 
         // Add 12 emails: MRU deduplicates case-insensitively and caps history at 10.
         for (i in 1..12) {
@@ -651,24 +661,316 @@ class SettingsStoreTest {
         assertTrue(roundTrip.complete)
         assertEquals(settings, roundTrip.settings)
 
-        // Turning both tools back off removes the model's entry from modelTools completely.
-        val toolsOff = settings.withMarkdownFilesTool(qwen, false).withWikipediaTool(qwen, false)
+        // Turning all tools back off removes the model's entry from modelTools completely.
+        val calcOnly = settings.withMarkdownFilesTool(qwen, false).withWikipediaTool(qwen, false)
+        val calcOnlyJson = SettingsCodec.encode(calcOnly)
+        assertTrue(calcOnlyJson.contains("\"calculator\":true"))
+        assertFalse(calcOnlyJson.contains("markdownFiles"))
+        assertFalse(calcOnlyJson.contains("wikipedia\""))
+        val toolsOff = calcOnly.withCalculatorTool(qwen, false)
         assertTrue(toolsOff.modelTools.isEmpty())
+        assertFalse(SettingsCodec.encode(toolsOff).contains("\"tools\""))
 
         // Damaged tool booleans and invalid email entries in stored JSON are skipped and counted without losing valid values.
         val damaged = decoded(
             """
             {"schemaVersion":1,"settings":{
-              "tools":{"$qwen":{"markdownFiles":true,"wikipedia":"yes"},"badModel":42},
+              "tools":{"$qwen":{"markdownFiles":true,"wikipedia":"yes","calculator":1},"badModel":42},
               "wikipediaEmail":"evil\nheader@example.org",
               "wikipediaEmailHistory":["good@example.org","not-an-email",99]
             }}
             """.trimIndent(),
         )
         assertFalse(damaged.complete)
-        assertTrue(damaged.skippedEntries >= 4)
-        assertEquals(us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = false), damaged.settings.tools(qwen))
+        assertTrue(damaged.skippedEntries >= 5)
+        assertEquals(
+            us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = false, calculator = false),
+            damaged.settings.tools(qwen),
+        )
         assertEquals("", damaged.settings.wikipediaEmail)
         assertEquals(listOf("good@example.org"), damaged.settings.wikipediaEmailHistory)
+    }
+
+    @Test
+    fun messageLifetimeHoursRoundTripsAndLegacyMessageLifetimeDaysMigratesLosslessly() {
+        // Default (7 days = 168 hours) omits both fields.
+        val defaultEncoded = SettingsCodec.encode(AppSettings())
+        assertFalse(defaultEncoded.contains("messageLifetimeHours"))
+        assertFalse(defaultEncoded.contains("messageLifetimeDays"))
+
+        // Every non-default choice encodes as messageLifetimeHours and decodes completely.
+        for (choice in MessageLifetime.entries) {
+            val encoded = SettingsCodec.encode(AppSettings(messageLifetime = choice))
+            if (choice == MessageLifetime.DEFAULT) {
+                assertFalse(encoded.contains("messageLifetimeHours"))
+            } else {
+                assertTrue(choice.name, encoded.contains("\"messageLifetimeHours\":${choice.storedHours}"))
+            }
+            val roundTrip = decoded(encoded)
+            assertTrue(choice.name, roundTrip.complete)
+            assertTrue(choice.name, roundTrip.messageLifetimeRead)
+            assertEquals(choice, roundTrip.settings.messageLifetime)
+        }
+
+        // Legacy settings.enc files with messageLifetimeDays migrate losslessly for every legacy choice (1, 7, 30, 90, 0).
+        val legacyExpected = mapOf(
+            1 to MessageLifetime.TWENTY_FOUR_HOURS,
+            7 to MessageLifetime.SEVEN_DAYS,
+            30 to MessageLifetime.THIRTY_DAYS,
+            90 to MessageLifetime.NINETY_DAYS,
+            0 to MessageLifetime.NEVER,
+        )
+        for ((legacyDays, expected) in legacyExpected) {
+            val read = decoded("""{"schemaVersion":1,"settings":{"messageLifetimeDays":$legacyDays}}""")
+            assertTrue("legacy days $legacyDays is completely understood", read.complete)
+            assertTrue("legacy days $legacyDays read flag", read.messageLifetimeRead)
+            assertEquals("legacy days $legacyDays", expected, read.settings.messageLifetime)
+        }
+
+        // Invalid values in either field mark messageLifetimeRead = false and count as skipped.
+        for (bad in listOf("2", "3", "-7", "365", "\"7\"", "null", "true")) {
+            val badHours = decoded("""{"schemaVersion":1,"settings":{"messageLifetimeHours":$bad}}""")
+            assertFalse("bad hours $bad", badHours.complete)
+            assertFalse("bad hours $bad", badHours.messageLifetimeRead)
+            assertEquals(1, badHours.skippedEntries)
+
+            val badLegacy = decoded("""{"schemaVersion":1,"settings":{"messageLifetimeDays":$bad}}""")
+            assertFalse("bad legacy $bad", badLegacy.complete)
+            assertFalse("bad legacy $bad", badLegacy.messageLifetimeRead)
+            assertEquals(1, badLegacy.skippedEntries)
+        }
+    }
+
+    @Test
+    fun pinnedLifetimeHoursRoundTripsOmitsDefaultAndFallsBackToLocksCopyWhenUnreadable() = runTest {
+        assertEquals(PinnedChatLifetime.UNTIL_UNPINNED, AppSettings().pinnedChatLifetime)
+        assertFalse(SettingsCodec.encode(AppSettings()).contains("pinnedLifetimeHours"))
+
+        val ninety = AppSettings(pinnedChatLifetime = PinnedChatLifetime.NINETY_DAYS)
+        val encoded = SettingsCodec.encode(ninety)
+        assertTrue(encoded.contains("\"pinnedLifetimeHours\":2160"))
+        val roundTrip = decoded(encoded)
+        assertTrue(roundTrip.complete)
+        assertTrue(roundTrip.pinnedLifetimeRead)
+        assertEquals(PinnedChatLifetime.NINETY_DAYS, roundTrip.settings.pinnedChatLifetime)
+
+        for (bad in listOf("168", "-1", "\"2160\"", "true", "null")) {
+            val badPinned = decoded("""{"schemaVersion":1,"settings":{"pinnedLifetimeHours":$bad}}""")
+            assertFalse("bad pinned $bad", badPinned.complete)
+            assertFalse("bad pinned $bad", badPinned.pinnedLifetimeRead)
+            assertEquals(1, badPinned.skippedEntries)
+        }
+
+        // Unreadable pinnedLifetimeHours falls back to knownPinnedLifetime from lock.json.
+        plant("""{"schemaVersion":1,"settings":{"pinnedLifetimeHours":168}}""")
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val writer = CoalescingWriter(scope, lazyMillis = 1_000) { _, _ -> }
+        val fallbackStore = SettingsStore.open(
+            SealedFile(layout.settings, DataLayout.SETTINGS_PURPOSE, countingCipher, layout.kept, "settings"),
+            writer,
+            knownPinnedLifetime = PinnedChatLifetime.NINETY_DAYS,
+        )
+        assertEquals(PinnedChatLifetime.NINETY_DAYS, fallbackStore.settings.value.pinnedChatLifetime)
+        assertEquals(SettingsStore.LoadIssue.PARTLY_READ, fallbackStore.loadIssue.value)
+    }
+
+    @Test
+    fun braveSearchToolFlagAndPreferencesRoundTripOmitDefaultsAndSkipDamagedValues() {
+        val qwen = ModelCatalog.QWEN35_0_8B.id
+        val defaults = AppSettings()
+        assertFalse(SettingsCodec.encode(defaults).contains("braveSearch"))
+
+        val customized = defaults
+            .withBraveSearchTool(qwen, true)
+            .withBraveResultCount(10)
+            .withBraveSafeSearch(BraveSafeSearch.STRICT)
+            .withBraveFreshness(BraveFreshness.PAST_WEEK)
+        val encoded = SettingsCodec.encode(customized)
+        assertTrue(encoded.contains("\"braveSearch\":true"))
+        assertTrue(encoded.contains("\"defaultCount\":10"))
+        assertTrue(encoded.contains("\"safeSearch\":\"strict\""))
+        assertTrue(encoded.contains("\"freshness\":\"pw\""))
+
+        val roundTrip = decoded(encoded)
+        assertTrue(roundTrip.complete)
+        assertEquals(customized, roundTrip.settings)
+
+        // Returning to defaults removes both tools.<modelId> and top-level braveSearch object.
+        val backToDefault = customized
+            .withBraveSearchTool(qwen, false)
+            .withBraveResultCount(BraveSearchPreferences.DEFAULT_COUNT)
+            .withBraveSafeSearch(BraveSafeSearch.DEFAULT)
+            .withBraveFreshness(BraveFreshness.DEFAULT)
+        assertEquals(defaults, backToDefault)
+        assertFalse(SettingsCodec.encode(backToDefault).contains("braveSearch"))
+
+        // Damaged values in either tools.<id>.braveSearch or settings.braveSearch are skipped and counted.
+        val damaged = decoded(
+            """
+            {"schemaVersion":1,"settings":{
+              "tools":{"$qwen":{"braveSearch":"yes"}},
+              "braveSearch":{"defaultCount":7,"safeSearch":"extreme","freshness":"hour"}
+            }}
+            """.trimIndent(),
+        )
+        assertFalse(damaged.complete)
+        assertEquals(4, damaged.skippedEntries)
+        assertFalse(damaged.settings.tools(qwen).braveSearch)
+        assertEquals(BraveSearchPreferences(), damaged.settings.braveSearch)
+    }
+
+    @Test
+    fun webFetchToolFlagAndPreferencesRoundTripNormaliseDomainsRedactToStringAndFailClosedOnDamage() {
+        val qwen = ModelCatalog.QWEN35_0_8B.id
+        val defaults = AppSettings()
+        assertFalse(SettingsCodec.encode(defaults).contains("webFetch"))
+        assertTrue(defaults.webFetch.blockPrivateAddresses)
+        assertFalse(defaults.webFetch.allowAllDomains)
+
+        val customized = defaults
+            .withWebFetchTool(qwen, true)
+            .withAddedWebFetchDomain("  *.Example.COM. ")
+            .withAddedWebFetchDomain("M\u00FCnchen.de")
+            .withAddedWebFetchDomain("example.com") // Duplicate after normalisation -> ignored
+            .withAddedWebFetchDomain("https://bad.url/path") // Invalid domain -> ignored
+            .withWebFetchAllowAllDomains(true)
+            .withWebFetchBlockPrivateAddresses(false)
+
+        assertEquals(listOf("example.com", "xn--mnchen-3ya.de"), customized.webFetch.allowedDomains)
+        assertFalse("toString never prints allowed domain names", customized.toString().contains("example.com"))
+        assertTrue(customized.toString().contains("webFetchAllowedDomainsCount=2"))
+
+        val encoded = SettingsCodec.encode(customized)
+        assertTrue(encoded.contains("\"webFetch\":true"))
+        assertTrue(encoded.contains("\"allowedDomains\":[\"example.com\",\"xn--mnchen-3ya.de\"]"))
+        assertTrue(encoded.contains("\"allowAllDomains\":true"))
+        assertTrue(encoded.contains("\"blockPrivateAddresses\":false"))
+
+        val roundTrip = decoded(encoded)
+        assertTrue(roundTrip.complete)
+        assertEquals(customized, roundTrip.settings)
+
+        // Returning to defaults omits both tools.<id> and top-level webFetch from JSON.
+        val backToDefault = customized
+            .withWebFetchTool(qwen, false)
+            .withRemovedWebFetchDomain("example.com")
+            .withRemovedWebFetchDomain("xn--mnchen-3ya.de")
+            .withWebFetchAllowAllDomains(false)
+            .withWebFetchBlockPrivateAddresses(true)
+        assertEquals(defaults, backToDefault)
+        assertFalse(SettingsCodec.encode(backToDefault).contains("webFetch"))
+
+        // Damaged values in tools.<id>.webFetch or settings.webFetch fail closed (allowAllDomains=false, blockPrivateAddresses=true).
+        val damaged = decoded(
+            """
+            {"schemaVersion":1,"settings":{
+              "tools":{"$qwen":{"webFetch":"yes"}},
+              "webFetch":{
+                "allowedDomains":["kotlinlang.org","https://not-a-domain/x",42],
+                "allowAllDomains":"true",
+                "blockPrivateAddresses":"false"
+              }
+            }}
+            """.trimIndent(),
+        )
+        assertFalse(damaged.complete)
+        assertEquals(5, damaged.skippedEntries)
+        assertFalse(damaged.settings.tools(qwen).webFetch)
+        assertEquals(
+            WebFetchPreferences(
+                allowedDomains = listOf("kotlinlang.org"),
+                allowAllDomains = false,
+                blockPrivateAddresses = true,
+            ),
+            damaged.settings.webFetch,
+        )
+    }
+
+    @Test
+    fun permissionLastUsedMillisAndNotificationsSuppressedRoundTripOmitDefaultsAndHandleDamagedEntries() = runTest {
+        val defaults = AppSettings()
+        val defaultEncoded = SettingsCodec.encode(defaults)
+        assertFalse(defaultEncoded.contains("permissionLastUsedMillis"))
+        assertFalse(defaultEncoded.contains("notificationsSuppressed"))
+
+        // Monotonic recording, invalid key rejection and non-positive timestamp rejection.
+        val recorded = defaults
+            .withPermissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS, 1_760_000_100_000L)
+            .withPermissionLastUsed(AppSettings.PERMISSION_LOCAL_NETWORK, 1_760_000_200_000L)
+            .withPermissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS, 1_760_000_050_000L) // Older -> ignored
+            .withPermissionLastUsed("Invalid-Key!", 1_760_000_300_000L) // Invalid key -> ignored
+            .withPermissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS, 0L) // Non-positive -> ignored
+            .withNotificationsSuppressed(true)
+
+        assertEquals(1_760_000_100_000L, recorded.permissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS))
+        assertEquals(1_760_000_200_000L, recorded.permissionLastUsed(AppSettings.PERMISSION_LOCAL_NETWORK))
+        assertNull(recorded.permissionLastUsed("Invalid-Key!"))
+        assertTrue(recorded.notificationsSuppressed)
+
+        val encoded = SettingsCodec.encode(recorded)
+        assertTrue(encoded.contains("\"notificationsSuppressed\":true"))
+        assertTrue(encoded.contains("\"permissionLastUsedMillis\":{\"notifications\":1760000100000,\"local_network\":1760000200000}"))
+
+        val roundTrip = decoded(encoded)
+        assertTrue(roundTrip.complete)
+        assertEquals(recorded, roundTrip.settings)
+
+        // Clearing notificationsSuppressed omits the field while retaining timestamps.
+        val unsuppressed = recorded.withNotificationsSuppressed(false)
+        assertFalse(SettingsCodec.encode(unsuppressed).contains("notificationsSuppressed"))
+        assertEquals(unsuppressed, decoded(SettingsCodec.encode(unsuppressed)).settings)
+
+        // Legacy settings.enc without either field decodes completely with empty map and false suppression.
+        val legacy = decoded("""{"schemaVersion":1,"settings":{"systemPrompts":{}}}""")
+        assertTrue(legacy.complete)
+        assertTrue(legacy.settings.permissionLastUsedMillis.isEmpty())
+        assertFalse(legacy.settings.notificationsSuppressed)
+
+        // Damaged entries in permissionLastUsedMillis are skipped and counted while valid entries survive;
+        // damaged notificationsSuppressed fails closed to true.
+        val damaged = decoded(
+            """
+            {"schemaVersion":1,"settings":{
+              "notificationsSuppressed":"yes",
+              "permissionLastUsedMillis":{
+                "notifications":1760000500000,
+                "microphone":1760000600000,
+                "local_network":"1760000700000",
+                "zero_time":0,
+                "negative_time":-10,
+                "float_time":12.5,
+                "UPPERCASE":1760000800000,
+                "has-dash":1760000900000
+              }
+            }}
+            """.trimIndent(),
+        )
+        assertFalse(damaged.complete)
+        assertEquals(7, damaged.skippedEntries)
+        assertTrue("damaged notificationsSuppressed fails closed to true", damaged.settings.notificationsSuppressed)
+        assertEquals(
+            mapOf(
+                "notifications" to 1_760_000_500_000L,
+                "microphone" to 1_760_000_600_000L,
+            ),
+            damaged.settings.permissionLastUsedMillis,
+        )
+
+        // Non-object permissionLastUsedMillis is skipped and counted.
+        val wrongShape = decoded("""{"schemaVersion":1,"settings":{"permissionLastUsedMillis":[1760000500000]}}""")
+        assertFalse(wrongShape.complete)
+        assertEquals(1, wrongShape.skippedEntries)
+        assertTrue(wrongShape.settings.permissionLastUsedMillis.isEmpty())
+
+        // Persisting through encrypted SettingsStore writes ciphertext and reloads across unlocks.
+        val store = open()
+        store.update(urgent = true) {
+            it.withNotificationsSuppressed(true)
+                .withPermissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS, 1_760_000_999_000L)
+        }
+        runCurrent()
+        val reopened = open()
+        assertTrue(reopened.settings.value.notificationsSuppressed)
+        assertEquals(1_760_000_999_000L, reopened.settings.value.permissionLastUsed(AppSettings.PERMISSION_NOTIFICATIONS))
     }
 }

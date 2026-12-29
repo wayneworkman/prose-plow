@@ -31,6 +31,28 @@ object AnswerNotifications {
     private const val WRITING_CHANNEL = "answer_writing"
     private const val READY_CHANNEL = "answer_ready"
 
+    @Volatile
+    private var appAllowsPosting: () -> Boolean = { true }
+
+    @Volatile
+    private var onPostedListener: () -> Unit = {}
+
+    /**
+     * Connects the app's in-session notification removal gate and last-used timestamp listener
+     * without giving the background package access to settings or chats.
+     */
+    fun configureHooks(allowsPosting: () -> Boolean, onPosted: () -> Unit) {
+        appAllowsPosting = allowsPosting
+        onPostedListener = onPosted
+    }
+
+    /** True when both Android and the app's Permissions panel currently allow posting notifications. */
+    fun canPost(context: Context): Boolean =
+        appAllowsPosting() &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+
     private fun channels(context: Context) {
         val writing = NotificationChannelCompat.Builder(WRITING_CHANNEL, NotificationManagerCompat.IMPORTANCE_LOW)
             .setName(context.getString(R.string.channel_answer_writing))
@@ -74,9 +96,10 @@ object AnswerNotifications {
      * changed, as nothing was shown (the service runs all the same).
      */
     fun updateKeepAlive(context: Context, notice: KeepAliveNotice) {
-        if (!mayPost(context)) return
+        if (!canPost(context)) return
         try {
             NotificationManagerCompat.from(context).notify(WRITING_ID, keepAlive(context, notice))
+            onPostedListener()
         } catch (_: SecurityException) {
             // The permission went away between the check and the call. The service runs all the same.
         }
@@ -92,15 +115,12 @@ object AnswerNotifications {
             .build()
     }
 
-    private fun mayPost(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-
     /** Shows "Your answer is ready." unless the user has not allowed notifications, in which case nothing happens. */
     fun showReady(context: Context) {
-        if (!mayPost(context)) return
+        if (!canPost(context)) return
         try {
             NotificationManagerCompat.from(context).notify(READY_ID, ready(context))
+            onPostedListener()
         } catch (_: SecurityException) {
             // The permission went away between the check and the call. Nothing depends on this notification.
         }

@@ -12,7 +12,8 @@ import us.theworkmans.proseplow.core.tools.ToolCall
  * and turns are separated by a blank line. Tool steps stay compact: they show the parsed call
  * signature (with long or multi-line argument values shortened) and the one-line summary stored on
  * the [Role.TOOL] message, omitting raw multi-kilobyte article or file bodies. Verified Wikipedia
- * articles attached to an assistant reply are listed under `Sources:` with their canonical URLs.
+ * and web search sources attached to an assistant reply are listed under `Sources:` with their
+ * verified URLs.
  */
 object ConversationTranscript {
 

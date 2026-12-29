@@ -23,6 +23,7 @@ import us.theworkmans.proseplow.core.wikipedia.WikipediaService
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTools
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.KeyStore
@@ -335,6 +336,46 @@ class WikipediaHttpClientTest {
         val readRes = tools.execute(ToolCall("wiki_read", mapOf("title" to "Moon (disambiguation)")))
         assertFalse("wiki_read failed: ${readRes.output}", readRes.isError)
         assertEquals("https://127.0.0.1:8443/wiki/Moon_(disambiguation)", readRes.sources.single().url)
+    }
+
+    @Test
+    fun `split-horizon DNS resolving custom MediaWiki or certificate host to LAN IP stamps local network and refuses when removed`() = runTest {
+        var allowed = false
+        val usedCalls = AtomicInteger(0)
+        val dnsCalls = AtomicInteger(0)
+        val client = WikipediaHttpClient(
+            localNetworkAllowed = { allowed },
+            onLocalNetworkUsed = { usedCalls.incrementAndGet() },
+            dnsResolver = { host ->
+                dnsCalls.incrementAndGet()
+                when (host) {
+                    "wiki.corp.example.com" -> arrayOf(
+                        InetAddress.getByAddress(host, byteArrayOf(192.toByte(), 168.toByte(), 1, 50)),
+                    )
+                    else -> arrayOf(
+                        InetAddress.getByAddress(host, byteArrayOf(127, 0, 0, 1)),
+                    )
+                }
+            },
+        )
+
+        val splitHorizonEndpoint = (WikipediaEndpoint.parse("https://wiki.corp.example.com/wiki/") as WikipediaEndpoint.Parsed.Valid).endpoint
+        assertFalse("Domain syntax alone looks public before DNS", splitHorizonEndpoint.usesLocalNetwork)
+
+        // While removed (!allowed), both API GET and TLS certificate fetch abort before opening any socket.
+        val apiErr = assertThrowsIo { client.forEndpoint(splitHorizonEndpoint).getJson(mapOf("action" to "query")) }
+        assertTrue("removed" in apiErr.message.orEmpty())
+        val certErr = assertThrowsIo { client.fetchLeafCertificate(CertificateTarget("wiki.corp.example.com", 8443)) }
+        assertTrue("removed" in certErr.message.orEmpty())
+        assertEquals(0, usedCalls.get())
+        assertEquals(2, dnsCalls.get())
+
+        // IPv4-mapped IPv6 LAN literals ([::ffff:192.168.1.1]) are also refused immediately without DNS lookup.
+        val mappedLanEndpoint = (WikipediaEndpoint.parse("http://[::ffff:192.168.1.1]:8080") as WikipediaEndpoint.Parsed.Valid).endpoint
+        assertTrue(mappedLanEndpoint.usesLocalNetwork)
+        val mappedErr = assertThrowsIo { client.forEndpoint(mappedLanEndpoint).getJson(mapOf("action" to "query")) }
+        assertTrue("removed" in mappedErr.message.orEmpty())
+        assertEquals("IPv6 literal must not invoke DNS resolver", 2, dnsCalls.get())
     }
 
     private suspend fun assertThrowsIo(block: suspend () -> Unit): IOException {

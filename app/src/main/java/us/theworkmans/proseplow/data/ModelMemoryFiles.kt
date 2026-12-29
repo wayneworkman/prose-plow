@@ -2,6 +2,7 @@ package us.theworkmans.proseplow.data
 
 import us.theworkmans.proseplow.core.chat.MessageExpiry
 import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.security.AppFiles
 import us.theworkmans.proseplow.security.deleteOrThrow
 import us.theworkmans.proseplow.security.syncDirectory
@@ -52,9 +53,15 @@ fun interface SavedMemoryDeletion {
  * Everything here blocks on the disk; nothing needs the key.
  *
  * @param directory where the memory lives: `files/model-memory`.
- * @param sessionsDir the chats, `files/sessions`: a memory whose chat file is not there goes.
+ * @param sessionsDir the unpinned chats, `files/sessions`.
+ * @param pinnedSessionsDir the pinned chats, `files/pinned-sessions`. A memory whose chat file is
+ *   in neither directory goes.
  */
-class ModelMemoryFiles(val directory: File, private val sessionsDir: File) : SavedMemoryDeletion {
+class ModelMemoryFiles(
+    val directory: File,
+    private val sessionsDir: File,
+    private val pinnedSessionsDir: File = File(sessionsDir.parentFile, "pinned-sessions"),
+) : SavedMemoryDeletion {
 
     private val lock = Any()
 
@@ -69,8 +76,15 @@ class ModelMemoryFiles(val directory: File, private val sessionsDir: File) : Sav
         return File(directory, chatId + AppFiles.ENCRYPTED_SUFFIX)
     }
 
+    /** True when the chat [chatId] is stored in [pinnedSessionsDir]. */
+    fun isPinnedChat(chatId: String): Boolean =
+        SealedDirectory.isValidId(chatId) && File(pinnedSessionsDir, chatId + AppFiles.ENCRYPTED_SUFFIX).isFile
+
     /** The file of the chat [chatId], which a saved memory of it cannot outlive. */
-    fun chatFileFor(chatId: String): File = File(sessionsDir, chatId + AppFiles.ENCRYPTED_SUFFIX)
+    fun chatFileFor(chatId: String): File {
+        val pinned = File(pinnedSessionsDir, chatId + AppFiles.ENCRYPTED_SUFFIX)
+        return if (pinned.exists()) pinned else File(sessionsDir, chatId + AppFiles.ENCRYPTED_SUFFIX)
+    }
 
     /** The memory files there are now (`*.enc`), whatever their names. */
     fun storedFiles(): List<File> =
@@ -150,7 +164,11 @@ class ModelMemoryFiles(val directory: File, private val sessionsDir: File) : Sav
      * has ended cannot put anything back afterwards. Every deletion is tried even when one before
      * it failed; the directory is flushed after a deletion.
      */
-    fun sweep(lifetime: MessageLifetime?, nowMillis: Long) {
+    fun sweep(
+        lifetime: MessageLifetime?,
+        nowMillis: Long,
+        pinnedLifetime: PinnedChatLifetime? = PinnedChatLifetime.DEFAULT,
+    ) {
         synchronized(lock) {
             count++
             var deleted = false
@@ -161,7 +179,14 @@ class ModelMemoryFiles(val directory: File, private val sessionsDir: File) : Sav
                     name.endsWith(TEMP_SUFFIX) -> true
                     name.endsWith(AppFiles.ENCRYPTED_SUFFIX) -> {
                         val id = name.removeSuffix(AppFiles.ENCRYPTED_SUFFIX)
-                        !SealedDirectory.isValidId(id) || !chatFileFor(id).exists() || expired(file, lifetime, nowMillis)
+                        if (!SealedDirectory.isValidId(id)) {
+                            true
+                        } else {
+                            val inPinned = File(pinnedSessionsDir, name).exists()
+                            val inUnpinned = File(sessionsDir, name).exists()
+                            val applicable = if (inPinned) pinnedLifetime?.asMessageLifetime else lifetime
+                            (!inPinned && !inUnpinned) || expired(file, applicable, nowMillis)
+                        }
                     }
                     else -> false
                 }

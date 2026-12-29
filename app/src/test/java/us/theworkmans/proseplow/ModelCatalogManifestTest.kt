@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.theworkmans.proseplow.core.model.ModelCatalog
+import us.theworkmans.proseplow.core.speech.SpeechModels
 import java.io.File
 
 /**
@@ -33,6 +34,11 @@ class ModelCatalogManifestTest {
     @Test
     fun everyModelOfTheCatalogueIsInTheManifest() {
         for (model in ModelCatalog.all) assertTrue(model.id, model.id in entries)
+        for (speech in SpeechModels.all) {
+            val entry = checkNotNull(entries[speech.id]) { "${speech.id} is missing from models/manifest.json" }
+            assertEquals("bundled-speech", entry["purpose"]?.jsonPrimitive?.content)
+            assertEquals(speech.sourceRepository, entry["repository"]?.jsonPrimitive?.content)
+        }
     }
 
     @Test

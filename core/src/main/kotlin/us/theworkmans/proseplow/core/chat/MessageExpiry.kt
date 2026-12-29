@@ -1,38 +1,32 @@
 package us.theworkmans.proseplow.core.chat
 
 /**
- * How long a message is kept: one age limit for every chat, chosen in the security settings.
+ * How long a chat is kept after its first message: one age limit for every chat, chosen in the
+ * security settings.
  *
- * @property days the limit in days, or null for [NEVER].
+ * @property hours the limit in hours, or null for [NEVER].
  */
-enum class MessageLifetime(val days: Int?) {
-    ONE_DAY(1),
-    SEVEN_DAYS(7),
-    THIRTY_DAYS(30),
-    NINETY_DAYS(90),
+enum class MessageLifetime(val hours: Int?) {
+    ONE_HOUR(1),
+    TWELVE_HOURS(12),
+    TWENTY_FOUR_HOURS(24),
+    THREE_DAYS(3 * 24),
+    SEVEN_DAYS(7 * 24),
+    THIRTY_DAYS(30 * 24),
+    NINETY_DAYS(90 * 24),
     NEVER(null),
     ;
 
     /** The limit in milliseconds, or null for [NEVER]. */
-    val limitMillis: Long? get() = days?.let { it * DAY_MILLIS }
+    val limitMillis: Long? get() = hours?.let { it * HOUR_MILLIS }
+
+    /** The number stored for this choice: its hours, and [NEVER_STORED] for [NEVER]. */
+    val storedHours: Int get() = hours ?: NEVER_STORED
 
     /**
-     * How far ahead of the limit a pruning reaches once it has to remove something (see
-     * [MessageExpiry.prune]): a day for limits of a week and more, three hours for one day.
-     * Null for [NEVER].
-     */
-    val stepMillis: Long? get() = when (this) {
-        NEVER -> null
-        ONE_DAY -> 3 * HOUR_MILLIS
-        SEVEN_DAYS, THIRTY_DAYS, NINETY_DAYS -> DAY_MILLIS
-    }
-
-    /** The number stored for this choice: its days, and [NEVER_STORED] for [NEVER]. */
-    val storedDays: Int get() = days ?: NEVER_STORED
-
-    /**
-     * True when changing from [other] to this deletes messages that [other] would have kept: this
-     * has a limit, and [other] has none or a longer one. Such a change asks for confirmation.
+     * True when changing from [other] to this deletes chats now that [other] would have kept:
+     * this has a limit, and [other] has none or a longer one. Such a change asks for
+     * confirmation.
      */
     fun isShorterThan(other: MessageLifetime): Boolean {
         val mine = limitMillis ?: return false
@@ -50,36 +44,82 @@ enum class MessageLifetime(val days: Int?) {
         const val HOUR_MILLIS: Long = 60 * 60 * 1000L
         const val DAY_MILLIS: Long = 24 * HOUR_MILLIS
 
-        /** The choice stored as [days], or null when no choice is stored as that number. */
-        fun fromStoredDays(days: Int): MessageLifetime? = entries.firstOrNull { it.storedDays == days }
+        /** The choice stored as [hours], or null when no choice is stored as that number. */
+        fun fromStoredHours(hours: Int): MessageLifetime? = entries.firstOrNull { it.storedHours == hours }
+
+        /**
+         * The choice stored in a file written before sub-day choices existed (`messageLifetimeDays`:
+         * 1, 7, 30, 90 or 0), or null when [days] was not one of those choices.
+         */
+        fun fromLegacyStoredDays(days: Int): MessageLifetime? = when (days) {
+            1 -> TWENTY_FOUR_HOURS
+            7 -> SEVEN_DAYS
+            30 -> THIRTY_DAYS
+            90 -> NINETY_DAYS
+            NEVER_STORED -> NEVER
+            else -> null
+        }
     }
 }
 
 /**
- * The rules by which messages expire, on a chat that has been decrypted. Pure: the caller
- * supplies the trusted time ([TrustedTime]) and whatever it knows of the chat's file.
+ * How long a pinned chat is kept after its first message: exempt from regular chat expiry until
+ * unpinned ([UNTIL_UNPINNED], the default), or subject to a hard 90-day ceiling ([NINETY_DAYS]),
+ * chosen in the security settings.
  *
- * The unit of expiry is the turn: a user message and the replies that follow it up to the next
- * user message (messages before the first user message form a turn of their own). A turn's age
- * is the age of its newest message, so a question never outlives its answer or the other way
- * round, and a turn is removed whole.
+ * @property hours the limit in hours, or null for [UNTIL_UNPINNED].
+ */
+enum class PinnedChatLifetime(val hours: Int?) {
+    NINETY_DAYS(90 * 24),
+    UNTIL_UNPINNED(null),
+    ;
+
+    /** The limit in milliseconds, or null for [UNTIL_UNPINNED]. */
+    val limitMillis: Long? get() = hours?.let { it * MessageLifetime.HOUR_MILLIS }
+
+    /** The number stored for this choice: its hours, and [UNTIL_UNPINNED_STORED] for [UNTIL_UNPINNED]. */
+    val storedHours: Int get() = hours ?: UNTIL_UNPINNED_STORED
+
+    /** This ceiling expressed as a [MessageLifetime] for [MessageExpiry]. */
+    val asMessageLifetime: MessageLifetime
+        get() = when (this) {
+            NINETY_DAYS -> MessageLifetime.NINETY_DAYS
+            UNTIL_UNPINNED -> MessageLifetime.NEVER
+        }
+
+    /**
+     * True when changing from [other] to this deletes pinned chats now that [other] would have
+     * kept: this has a limit, and [other] has none or a longer one. Such a change asks for
+     * confirmation.
+     */
+    fun isShorterThan(other: PinnedChatLifetime): Boolean =
+        asMessageLifetime.isShorterThan(other.asMessageLifetime)
+
+    companion object {
+        /** The choice of a new installation, and of a file that does not name one. */
+        val DEFAULT: PinnedChatLifetime = UNTIL_UNPINNED
+
+        /** What [UNTIL_UNPINNED] is stored as. */
+        const val UNTIL_UNPINNED_STORED: Int = 0
+
+        /** The choice stored as [hours], or null when no choice is stored as that number. */
+        fun fromStoredHours(hours: Int): PinnedChatLifetime? = entries.firstOrNull { it.storedHours == hours }
+    }
+}
+
+/**
+ * The rules by which chats expire, on a chat that has been decrypted. Pure: the caller supplies
+ * the trusted time ([TrustedTime]) and whatever it knows of the chat's file.
+ *
+ * The unit of expiry is the whole chat, measured strictly from the date of its first (oldest)
+ * message. Once the oldest message is older than the limit, the entire chat (every message and
+ * any unsent draft) expires together, bounding how long any conversation context can remain on
+ * disk.
  */
 object MessageExpiry {
 
-    /** What [prune] made of a chat. */
-    sealed interface Outcome {
-        /** Nothing has expired. */
-        data object Unchanged : Outcome
-
-        /** Turns were removed; [session] is what remains, with its title derived again. */
-        data class Pruned(val session: ChatSession) : Outcome
-
-        /** Every message has expired: the chat is to be deleted whole. */
-        data object Emptied : Outcome
-    }
-
     /**
-     * [session] with every message date made usable for [prune], or the very same object when
+     * [session] with every message date made usable for [isExpired], or the very same object when
      * nothing needed it:
      * - a date of 0 (a message stored without one) becomes [fileMillis], the date of the chat's
      *   file, so that such a message expires once its file is past the limit and not before;
@@ -103,33 +143,27 @@ object MessageExpiry {
     }
 
     /**
-     * Removes the turns of [session] that have expired under [lifetime] at [nowMillis].
+     * True when [session] as a whole has expired under [lifetime] at [nowMillis]: [lifetime] has
+     * a limit, no reply is being generated, [session] has at least one message, and its first
+     * (oldest) message is strictly older than the limit.
      *
-     * Pruning goes in steps, so that a long chat does not lose a turn every few minutes (each
-     * removal changes the start of the conversation, and the model must then read the rest
-     * again): nothing is removed until some turn is older than the limit; then every turn older
-     * than the limit less [MessageLifetime.stepMillis] goes. Messages therefore go up to one step
-     * early, never late. "Older than" is strict: a turn exactly at the limit stays.
-     *
-     * A chat whose reply is being generated is never pruned (it is pruned when the reply has
-     * ended), and a chat without messages is not judged here: it has no message to date it by.
-     * Dates are taken as they are; see [normalised].
+     * "Older than" is strict: a chat whose first message is exactly at the limit stays. A chat
+     * whose reply is being generated never expires while it streams (it is checked as soon as
+     * the reply has ended), and a chat without messages is not judged here: it has no first
+     * message to date it by, and goes by its file's date instead. Dates are taken as they are;
+     * see [normalised].
      */
-    fun prune(session: ChatSession, lifetime: MessageLifetime, nowMillis: Long): Outcome {
-        val limit = lifetime.limitMillis ?: return Outcome.Unchanged
-        val step = lifetime.stepMillis ?: return Outcome.Unchanged
-        if (session.isGenerating || session.messages.isEmpty()) return Outcome.Unchanged
-        val turns = turns(session.messages)
-        if (turns.none { olderThan(newest(it), limit, nowMillis) }) return Outcome.Unchanged
-        val kept = turns.filter { !olderThan(newest(it), limit - step, nowMillis) }
-        if (kept.isEmpty()) return Outcome.Emptied
-        return Outcome.Pruned(session.keepingOnly(kept.flatten()))
+    fun isExpired(session: ChatSession, lifetime: MessageLifetime, nowMillis: Long): Boolean {
+        val limit = lifetime.limitMillis ?: return false
+        if (session.isGenerating || session.messages.isEmpty()) return false
+        val firstMessageMillis = session.messages.minOf { it.createdAtMillis }
+        return olderThan(firstMessageMillis, limit, nowMillis)
     }
 
     /**
-     * True when a chat file dated [fileMillis] is past [lifetime] at [nowMillis]. A chat's file
-     * is dated by its newest message ([newestMessageMillis]), so this is the rule by which a
-     * whole chat can expire without being decrypted. Never true for [MessageLifetime.NEVER].
+     * True when a file dated [fileMillis] is past [lifetime] at [nowMillis]. A chat's file is
+     * dated by its first (oldest) message ([oldestMessageMillis]), so this is the rule by which
+     * a whole chat expires without being decrypted. Never true for [MessageLifetime.NEVER].
      */
     fun fileExpired(fileMillis: Long, lifetime: MessageLifetime, nowMillis: Long): Boolean {
         val limit = lifetime.limitMillis ?: return false
@@ -137,13 +171,14 @@ object MessageExpiry {
     }
 
     /**
-     * True when a chat whose oldest message is dated [oldestMessageMillis] (null: not known) may
-     * hold a turn that has expired, so that it has to be read to find out. False only when every
-     * message is known to be within the limit, which a turn's age cannot then exceed.
+     * True when a chat whose oldest message is dated [oldestMessageMillis] (null: not known, or
+     * a chat without messages) may have expired or carries a future date that must be normalised
+     * under [lifetime] at [nowMillis], so that it has to be checked. False only when its oldest
+     * message is known to lie in `1..nowMillis` and within the limit.
      */
     fun mayHaveExpired(oldestMessageMillis: Long?, lifetime: MessageLifetime, nowMillis: Long): Boolean {
         val limit = lifetime.limitMillis ?: return false
-        if (oldestMessageMillis == null || oldestMessageMillis <= 0) return true
+        if (oldestMessageMillis == null || oldestMessageMillis <= 0 || oldestMessageMillis > nowMillis) return true
         return olderThan(oldestMessageMillis, limit, nowMillis)
     }
 
@@ -154,19 +189,10 @@ object MessageExpiry {
         return thenMillis < nowMillis - limitMillis
     }
 
-    /** The date of the newest message of [session] that has a date, or null when none has. */
-    fun newestMessageMillis(session: ChatSession): Long? =
-        session.messages.maxOfOrNull { it.createdAtMillis }?.takeIf { it > 0 }
-
-    private fun newest(turn: List<ChatMessage>): Long = turn.maxOf { it.createdAtMillis }
-
-    /** [messages] cut before every user message: the turns, in order. */
-    private fun turns(messages: List<ChatMessage>): List<List<ChatMessage>> {
-        val turns = ArrayList<MutableList<ChatMessage>>()
-        for (message in messages) {
-            if (message.role == Role.USER || turns.isEmpty()) turns += ArrayList<ChatMessage>()
-            turns.last() += message
-        }
-        return turns
-    }
+    /**
+     * The date of the first (oldest) message of [session], when every message in [session] has a
+     * positive date, or null when [session] has no messages or holds an undated message.
+     */
+    fun oldestMessageMillis(session: ChatSession): Long? =
+        session.messages.minOfOrNull { it.createdAtMillis }?.takeIf { it > 0 }
 }

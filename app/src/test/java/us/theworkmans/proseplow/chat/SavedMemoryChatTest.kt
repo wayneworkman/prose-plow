@@ -106,9 +106,9 @@ class SavedMemoryChatTest {
         session.close()
     }
 
-    /** Catches a prune while unlocked that leaves the memory of the turns it removed. */
+    /** Catches whole-chat expiry while unlocked leaving the saved memory behind. */
     @Test
-    fun aPruneWhileUnlockedDeletesTheMemory() = runTest {
+    fun anExpiryWhileUnlockedDeletesTheChatAndItsMemory() = runTest {
         val session = unlocked()
         exchange(session, "Old question")
         app.clock.advance(2 * DAY_MILLIS)
@@ -118,7 +118,7 @@ class SavedMemoryChatTest {
         app.clock.advance(5 * DAY_MILLIS + 1)
         session.chat.expireMessages()
         runCurrent()
-        assertEquals(2, app.stored(id)!!.messages.size)
+        assertNull(app.stored(id))
         assertFalse(memoryOf(id).exists())
         session.close()
     }

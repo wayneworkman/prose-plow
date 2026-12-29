@@ -9,14 +9,14 @@ the script that converts them.
 | `manifest.json` | One entry per model: where it comes from, the revision and SHA-256 of every source file, the converter, the float type and the output file name |
 | `convert_models.py` | Verifies the source files against the manifest and converts them |
 
-Model weights are never committed: `*.gguf`, `*.gguf.so`, `*.safetensors` and `*.pt` are
+Model weights are never committed: `*.gguf`, `*.gguf.so`, `*.safetensors`, `*.pt` and `*.pth` are
 git-ignored, and both the checkpoints and the converted files live outside the source
 directories.
 
 A checkpoint is data from somebody else. Keep each in a directory of its own, never run
 anything from it, and note which kind of file the weights are: safetensors is data by
-construction, while a PyTorch `.pt` file is a pickle that can run code when it is loaded
-carelessly (see "shard-2" below for the one model here that has one).
+construction, while a PyTorch `.pt` or `.pth` file is a pickle that can run code when it is loaded
+carelessly (see "shard-2" and "kokoro-82m" below for the two models here that have them).
 
 ## The manifest
 
@@ -41,26 +41,27 @@ carelessly (see "shard-2" below for the one model here that has one).
 | --- | --- |
 | `id` | Our name for the model: the directory and file names are derived from it. Lower case, no spaces |
 | `status` | `ready`: converted by the script. `planned`: a placeholder for a model whose port or wiring does not exist yet; the script skips it and the `note` says what is missing |
-| `purpose` | `bundled`: goes into the app. `validation`: converted and tested only |
+| `purpose` | `bundled`: language model packaged into the app and offered in the chat model picker. `bundled-speech`: speech/VAD/TTS model packaged into the app for on-device voice input and voice readout (never shown in the chat picker). `validation`: converted and tested only |
 | `trained_context` | The longest conversation the model is offered, in tokens: the context its file says it was trained for. The app shows it before the model is loaded, and a host test holds it to the file (`<model>.context`) |
 | `context_bytes_per_token` | What one token of context costs in memory: the bytes of the key-value buffers llama.cpp allocates per token for this file (16-bit keys and values of every attention layer). The same test reads it from llama.cpp's report of a context it created |
 | `file_context` | Only where the file's own context is longer than `trained_context` (`shard-2`: the card states 4,096 trained and the positions reach 8,192): the file's figure, which is what a loaded session reports as its largest. The test then holds `trained_context` to "not above the file" |
 | `name` | Written into the GGUF as `general.name`. For the `upstream` converter it is the name of the directory that converter is shown, from which it derives `general.name` (`Qwen3.5-0.8B` becomes "Qwen3.5 0.8B"), `general.basename` and `general.size_label` |
 | `repository`, `revision` | The model repository on the Hugging Face hub and the exact commit of it |
-| `converter` | Which converter turns the checkpoint into a GGUF; the names are the keys of `CONVERTERS` in `convert_models.py`: `peacebell`, `boris2` and `shard2` for the architectures this project ported, `upstream` for a model that upstream llama.cpp supports as it is |
+| `converter` | Which converter turns the checkpoint into a GGUF; the names are the keys of `CONVERTERS` in `convert_models.py`: `peacebell`, `boris2` and `shard2` for the language-model architectures this project ported, `whisper`, `silero_vad` and `kokoro` for the on-device speech models run by `native/speech/`, and `upstream` for a model that upstream llama.cpp supports as it is |
 | `converter_args` | Only with `upstream`: arguments passed through to upstream's `convert_hf_to_gguf.py`, for example `["--no-mtp"]` |
 | `ftype` | The weight format of the file that ships: `f16` for the ported architectures and unquantised stock models, or `q4_k_m`, `q5_k_m`, `q6_k`, `q6_k_q8_embd` or `q8_0` for a stock model quantised by `proseplow_quantize` |
 | `output` | The file name of the result, under `<output directory>/<id>/` |
 | `output_sha256` | The SHA-256 the converted file must have. Conversion is deterministic, so anyone who converts the pinned files with the pinned tools gets these bytes; a conversion that produces others fails. Leave it out while adding a model, then record the hash the script prints |
 | `files` | Every file the converter reads, with its SHA-256. A conversion is refused unless all of them match. With `upstream` these are also the only files the converter gets to see (see "The models" below) |
+| `extra_sources` | Optional map of auxiliary pinned Hugging Face repositories (such as `kokoro-82m`'s `lexicon` from `datasets/hexgrad/misaki`, with `repo_type`, `repository`, `revision` and `files` SHA-256 map) verified before conversion and tracked in the `.gguf.json` cache record |
 | `reference_files` | Files that only the validation tests read (the PyTorch reference code that ships with a checkpoint). They are verified before the tests execute them. For `shard-2` the file is never executed: the tests read it as text, to check that their own copy of its architecture is still the same |
 
 ## Getting the checkpoints
 
 Nothing in this repository downloads a model. Fetch each `ready` entry yourself, at the pinned
 revision, into one directory: `~/proseplow/checkpoints` unless `PROSEPLOW_MODEL_SRC` (or the
-Gradle property `proseplow.modelSrc`) names another. The root `README.md`, "Get the model
-checkpoints", has the command for each model. Either layout works:
+Gradle property `proseplow.modelSrc`) names another. [`docs/building.md`](../docs/building.md#get-the-model-checkpoints),
+"Get the model checkpoints", has the command for each model. Either layout works:
 
 - `<directory>/<id>/` with the files directly inside, for example with the Hugging Face CLI
   (installed with `native/requirements.txt`), taking repository and revision from the manifest:
@@ -70,7 +71,9 @@ checkpoints", has the command for each model. Either layout works:
   ```
 
 - or a Hugging Face hub cache, where the same files are at
-  `<directory>/models--<owner>--<name>/snapshots/<revision>/`.
+  `<directory>/models--<owner>--<name>/snapshots/<revision>/` (or
+  `<directory>/datasets--<owner>--<name>/snapshots/<revision>/` for a dataset source such as
+  `kokoro-82m`'s `extra_sources.lexicon`).
 
 How the files got there does not matter: the hashes decide whether they are the right ones.
 
@@ -83,8 +86,8 @@ otherwise (running this script for that one model, one model at a time, with the
 `~/proseplow/venv` or `PROSEPLOW_VENV`), and stops with the `hf download` command of the model
 when its checkpoint is not there either. Its outputs are the converted files and its inputs the
 selection and this manifest, so a build in which nothing changed skips it. Only the tasks that
-build an APK run it; `./gradlew check`, lint and the unit tests need no model. The root
-`README.md`, "Build a debug APK", shows what it prints.
+build an APK run it; `./gradlew check`, lint and the unit tests need no model.
+[`docs/building.md`](../docs/building.md#build-a-debug-apk), "Build a debug APK", shows what it prints.
 
 By hand, for the host tests or to convert without building, with the environment of
 `native/README.md` (`. native/tools/env.sh`, which takes the same places as the Gradle build:
@@ -92,7 +95,7 @@ By hand, for the host tests or to convert without building, with the environment
 
 ```sh
 native/tools/prepare-llama-src.sh            # the converters live in the patched llama.cpp copy
-python3 models/convert_models.py             # every ready model, as it ships (F16)
+python3 models/convert_models.py             # every ready model, as it ships (Q8_0 or F16)
 python3 models/convert_models.py --also-f32  # also the F32 files the validation tests use
 python3 models/convert_models.py --list      # what the manifest contains
 ```
@@ -121,7 +124,7 @@ same change, so the new hash is reviewed with its cause.
    SHA-256 (`sha256sum`) of every file the converter reads. List under `reference_files` what
    only the tests read. The build's message for a missing checkpoint takes its `hf download`
    command from `repository` and `revision`; add the same command to "Get the model checkpoints"
-   in the root `README.md`.
+   in [`docs/building.md`](../docs/building.md#get-the-model-checkpoints).
 3. Choose the converter. A model of an architecture that already has one (`peacebell`,
    `boris2`, `shard2`) needs nothing else: the converters are driven by `config.json`. A model that
    upstream llama.cpp already loads uses `upstream`: list under `files` everything upstream's
@@ -157,6 +160,9 @@ can go too, but nothing breaks if they stay.
 | `peacebell-v1-291m`, `peacebell-v1-148m` | `peacebell` (ported) | `peacebell` | 583,680,096 and 297,831,072 bytes | SentencePiece tokenizer through the front-end of our native library; the chat markers are tokens |
 | `boris-2-instruct` | `boris2` (ported) | `boris2` | 291,853,184 bytes | ChatML is plain text and a reply ends on a stop string; the memory can only be rewound through checkpoints. Both are described under "The boris2 architecture" in `native/README.md` |
 | `shard-2` | `shard2` (ported) | `shard2` | 99,048,160 bytes | It continues text and has no chat format; one of its tokens deletes the token before it, which is for the application to show; its memory can be cut back freely until a checkpoint is restored. See below, and "The shard2 architecture" in `native/README.md` |
+| `whisper-base.en` | `whisper` (`native/speech/`) | `whisper` | 145,998,368 bytes (`f16`) | `bundled-speech`: 80-bin log-Mel filterbank + 6-layer encoder + 6-layer greedy English decoder + lossless GPT-2 byte-level BPE pieces (`51,864` tokens), loaded by `proseplow_speech` |
+| `silero-vad` | `silero_vad` (`native/speech/`) | `silero_vad` | 755,648 bytes (`f16`) | `bundled-speech`: 16 kHz STFT + 4-block Conv1d + 1-layer (128-unit) LSTM + 1x1 speech-probability head extracted deterministically from `onnx/model.onnx` without `onnx` or `onnxruntime` |
+| `kokoro-82m` | `kokoro` (`native/speech/`) | `kokoro` | 167,691,744 bytes (`f16`) | `bundled-speech`: 24 kHz StyleTTS 2 + ISTFTNet English TTS (`kokoro-v1_0.pth` + `voices/af_heart.pt` loaded strictly with `weights_only=True`) + embedded Misaki US-English pronunciation lexicon (`us_gold.json` + `us_silver.json`), loaded by `proseplow_speech` |
 
 ### boris-2-instruct
 
@@ -171,9 +177,9 @@ kernels, which are stored in the order and with the identity term the C++ convol
 
 ### shard-2
 
-Glint-Research/Shard-2, 49.4 M parameters, `bundled`. Its repository
+CompactAI/Shard2 (preserving Glint-Research/Shard-2), 49.4 M parameters, `bundled`. Its repository
 names a licence (MIT) only in the metadata of the model card and has no licence file and no
-copyright notice (the root README, "Shard-2's licence"). The converter reads three files:
+copyright notice ([`docs/models.md`](../docs/models.md#shard-2s-licence), "Shard-2's licence"). The converter reads three files:
 `config.json`, `tokenizer.json` and the weights, `Shard-2.pt`.
 
 **The weights are a pickle.** `Shard-2.pt` is a PyTorch checkpoint, and a pickle can run code
@@ -271,3 +277,23 @@ What the app's prompt format relies on, and `native/tests/test_qwen.cpp` checks:
   (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`), and a rewind through a checkpoint reproduces the
   reply. The difference is the price: a checkpoint of this model is **20,201,932 bytes**,
   against 381,700 for Boris-2, because its recurrent layers keep a 128 x 2,048 state each.
+
+### kokoro-82m
+
+`hexgrad/Kokoro-82M` (Apache-2.0, 82M parameters, `purpose: bundled-speech`, 167,691,744 bytes)
+powers on-device 24 kHz mono English text-to-speech readout for assistant replies (`native/speech/`).
+`native/convert/convert_kokoro.py` reads three files from `hexgrad/Kokoro-82M` (`config.json`,
+`kokoro-v1_0.pth` and the default US-English voice style pack `voices/af_heart.pt` of shape
+`(510, 1, 256)`) and two Apache-2.0 US-English lexicon files (`us_gold.json` and
+`us_silver.json`) from `extra_sources.lexicon` (`datasets/hexgrad/misaki`, id `misaki-en`).
+
+**Both PyTorch files are loaded strictly with `torch.load(path, map_location="cpu", weights_only=True)`.**
+The converter folds the 89 WeightNorm (`weight_g`, `weight_v`) pairs into plain float32 weight
+tensors, omits the unused `bert.pooler` tensors, shortens ALBERT layer names to `bert.layer.*` so
+every tensor name fits within `GGML_MAX_NAME`, reorders the two transposed convolutions
+(`decoder.generator.ups.{0,1}.weight`) to `(K, C_out, C_in)` for direct GEMM evaluation, casts
+eligible 2D/3D weights of at least 1,024 elements to IEEE float16 while keeping biases, norms,
+harmonic source projections and `voice.af_heart` in float32, and packs the sorted US-English
+word-to-Kokoro-phoneme dictionary (with part-of-speech homograph forms and acronym flags) into two
+read-only `mmap`'d tensors (`kokoro.lexicon.offsets` and `kokoro.lexicon.blob`) inside the single
+self-contained `kokoro-82m-f16.gguf` file.

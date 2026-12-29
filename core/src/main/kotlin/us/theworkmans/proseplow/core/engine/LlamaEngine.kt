@@ -96,7 +96,7 @@ class GenerationGate(private val pollMillis: Long = 25, private val idle: (() ->
      * Blocks the calling thread while the gate is closed, unless [abandon] says that the caller
      * should end instead. Returns at once when the gate is open, which costs one volatile read.
      */
-    internal fun pass(abandon: () -> Boolean) {
+    fun pass(abandon: () -> Boolean) {
         if (closers == 0) return
         lock.withLock {
             while (closers > 0 && !abandon()) {

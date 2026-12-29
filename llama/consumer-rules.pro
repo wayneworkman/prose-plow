@@ -17,3 +17,4 @@
 -keep interface us.theworkmans.proseplow.core.engine.LoadProgress { *; }
 -keep interface us.theworkmans.proseplow.core.engine.MemorySink { *; }
 -keep interface us.theworkmans.proseplow.core.engine.MemorySource { *; }
+-keep interface us.theworkmans.proseplow.core.speech.SpeechCancelCheck { *; }

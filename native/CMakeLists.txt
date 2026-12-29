@@ -101,6 +101,7 @@ endforeach()
 #
 
 add_subdirectory(lib)
+add_subdirectory(speech)
 
 if (PROSEPLOW_BUILD_TESTS)
     enable_testing()

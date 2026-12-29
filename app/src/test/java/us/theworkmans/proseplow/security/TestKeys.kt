@@ -1,6 +1,7 @@
 package us.theworkmans.proseplow.security
 
 import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
 import java.security.KeyStoreException
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -113,6 +114,53 @@ class SoftwareKeyVault : KeyVault {
 
     override fun biometricDecryptCipher(generation: Int, iv: ByteArray): Cipher =
         Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, biometricKey(generation), GCMParameterSpec(128, iv)) }
+
+    override fun createJobKey(jobId: String) {
+        onUse()
+        aliases[KeyId.jobAlias(jobId)] = aes()
+    }
+
+    override fun sealWithJobKey(jobId: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
+        onUse()
+        val targetAlias = KeyId.jobAlias(jobId)
+        val secret = aliases[targetAlias] ?: throw KeyUnavailableException("no job key $targetAlias")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secret)
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
+        return cipher.iv + cipher.doFinal(plaintext)
+    }
+
+    override fun openWithJobKey(jobId: String, aad: ByteArray, wrapped: ByteArray): ByteArray {
+        onUse()
+        val targetAlias = KeyId.jobAlias(jobId)
+        val secret = aliases[targetAlias] ?: throw KeyUnavailableException("no job key $targetAlias")
+        if (wrapped.size < 12 + 16) throw UndecryptableException("truncated job ciphertext")
+        val iv = wrapped.copyOfRange(0, 12)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
+            if (aad.isNotEmpty()) cipher.updateAAD(aad)
+            cipher.doFinal(wrapped, 12, wrapped.size - 12)
+        } catch (e: GeneralSecurityException) {
+            throw UndecryptableException("job bundle decryption failed", e)
+        }
+    }
+
+    override fun hasJobKey(jobId: String): Boolean {
+        onUse()
+        return KeyId.isValidJobId(jobId) && KeyId.jobAlias(jobId) in aliases
+    }
+
+    override fun deleteJobKey(jobId: String) {
+        onUse()
+        if (!KeyId.isValidJobId(jobId)) return
+        aliases.remove(KeyId.jobAlias(jobId))
+    }
+
+    override fun jobKeyIds(): Set<String> {
+        onUse()
+        return aliases.keys.mapNotNullTo(HashSet()) { KeyId.parseJobId(it) }
+    }
 
     /** As AndroidKeyVault: every alias read back through [KeyId.parse]. */
     override fun keys(): Set<KeyId> {

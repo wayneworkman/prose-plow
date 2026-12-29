@@ -68,16 +68,18 @@ class TermsTextTest {
         )
     }
 
-    /** TERMS-03: the sixth statement names the default of how long messages are kept. */
+    /** TERMS-03: the sixth statement names the default of how long chats are kept. */
     @Test
-    fun theSixthStatementNamesTheDefaultOfHowLongMessagesAreKept() {
-        val days = MessageLifetime.DEFAULT.days
-        assertEquals("By default, my messages are deleted after $days days. I can change this in Settings.", statements[5].text)
+    fun theSixthStatementNamesTheDefaultOfHowLongChatsAreKept() {
+        val hours = checkNotNull(MessageLifetime.DEFAULT.hours)
+        assertEquals(0, hours % 24)
+        val days = hours / 24
+        assertEquals("By default, my chats are deleted $days days after their first message. I can change this in Settings.", statements[5].text)
     }
 
     /**
      * TERMS-15: a digest of everything an agreement covers (the statements, the two lines above
-     * the confirmation field, the states and the default of how long messages are kept) is held
+     * the confirmation field, the states and the default of how long chats are kept) is held
      * to the version of the terms. Changing any of them fails here until the version is raised
      * and the new digest recorded beside it; the digests of earlier versions stay as they were.
      */
@@ -88,7 +90,7 @@ class TermsTextTest {
             add(strings.getValue("terms_build_line").text)
             add(strings.getValue("terms_confirm_line").text)
             add(Terms.BLOCKED_STATES.sorted().joinToString(","))
-            add(MessageLifetime.DEFAULT.days.toString())
+            add(MessageLifetime.DEFAULT.hours.toString())
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(covered.joinToString("\n").toByteArray()).joinToString("") { "%02x".format(it) }
         assertEquals(
@@ -105,6 +107,7 @@ class TermsTextTest {
         val DIGESTS = mapOf(
             1 to "7bbddbc461f039264a8989e69d30fb81bb3c7247bc115909f5312d223dfccdcd",
             2 to "65bd9e355fdb2eae2733a977544c2d757aaa8099fa63bfbffc24fdca8de80acf",
+            3 to "9fe93040dd98548a59ef5bd3860e0d78c249df1b967b9acf8cf2527d2399f2e2",
         )
     }
 }

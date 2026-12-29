@@ -23,12 +23,23 @@ import us.theworkmans.proseplow.security.ScreenOffWatch
 class ScreenSecurity(context: Context) : ScreenOffWatch {
     private val app = context.applicationContext
 
-    /** Main thread only. Not null exactly while [receiver] is registered. */
+    /** Main thread only. Not null while a screenshot allowance watches for screen-off. */
     private var onScreenOff: (() -> Unit)? = null
+
+    /** Main thread only. Not null while voice input watches for screen-off. */
+    private var onVoiceScreenOff: (() -> Unit)? = null
+
+    /** Main thread only. Not null while voice output watches for screen-off. */
+    private var onVoiceOutputScreenOff: (() -> Unit)? = null
+    private var registered = false
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) onScreenOff?.invoke()
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                onScreenOff?.invoke()
+                onVoiceScreenOff?.invoke()
+                onVoiceOutputScreenOff?.invoke()
+            }
         }
     }
 
@@ -66,21 +77,68 @@ class ScreenSecurity(context: Context) : ScreenOffWatch {
      * while the system's own broadcast still arrives.
      */
     override fun start(onScreenOff: () -> Unit) {
-        val watching = this.onScreenOff != null
         this.onScreenOff = onScreenOff
-        if (!watching) {
-            try {
-                ContextCompat.registerReceiver(app, receiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
-            } catch (e: RuntimeException) {
-                this.onScreenOff = null
-                throw e
-            }
+        try {
+            ensureRegistered()
+        } catch (e: RuntimeException) {
+            this.onScreenOff = null
+            throw e
         }
     }
 
     override fun stop() {
         if (onScreenOff == null) return
         onScreenOff = null
-        app.unregisterReceiver(receiver)
+        unregisterIfIdle()
+    }
+
+    /**
+     * Watches `ACTION_SCREEN_OFF` while voice input is active so turning the screen off stops
+     * microphone capture and zeroes PCM buffers immediately. Passing null removes the listener.
+     */
+    fun setVoiceScreenOffListener(listener: (() -> Unit)?) {
+        if (listener == null) {
+            onVoiceScreenOff = null
+            unregisterIfIdle()
+            return
+        }
+        onVoiceScreenOff = listener
+        try {
+            ensureRegistered()
+        } catch (_: RuntimeException) {
+            onVoiceScreenOff = null
+        }
+    }
+
+    /**
+     * Watches `ACTION_SCREEN_OFF` while voice readout is playing so turning the screen off stops
+     * audio playback, cancels synthesis and zeroes PCM buffers immediately. Passing null removes it.
+     */
+    fun setVoiceOutputScreenOffListener(listener: (() -> Unit)?) {
+        if (listener == null) {
+            onVoiceOutputScreenOff = null
+            unregisterIfIdle()
+            return
+        }
+        onVoiceOutputScreenOff = listener
+        try {
+            ensureRegistered()
+        } catch (_: RuntimeException) {
+            onVoiceOutputScreenOff = null
+        }
+    }
+
+    private fun ensureRegistered() {
+        if (!registered) {
+            ContextCompat.registerReceiver(app, receiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+            registered = true
+        }
+    }
+
+    private fun unregisterIfIdle() {
+        if (registered && onScreenOff == null && onVoiceScreenOff == null && onVoiceOutputScreenOff == null) {
+            registered = false
+            app.unregisterReceiver(receiver)
+        }
     }
 }

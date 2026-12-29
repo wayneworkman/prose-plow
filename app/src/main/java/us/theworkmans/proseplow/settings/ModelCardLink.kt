@@ -41,6 +41,18 @@ import us.theworkmans.proseplow.ui.Links
 fun ModelCardLink(model: ModelSpec, modifier: Modifier = Modifier) {
     val address = ModelCard.address(model) ?: return
     val url = ModelCard.url(model) ?: return
+    ModelCardRow(address = address, url = url, modifier = modifier)
+}
+
+@Composable
+fun ModelCardLink(sourceRepository: String, modifier: Modifier = Modifier) {
+    val address = ModelCard.addressOfRepository(sourceRepository) ?: return
+    val url = ModelCard.urlOfRepository(sourceRepository) ?: return
+    ModelCardRow(address = address, url = url, modifier = modifier)
+}
+
+@Composable
+private fun ModelCardRow(address: String, url: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val noApp = stringResource(R.string.link_no_app)
     Column(

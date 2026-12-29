@@ -3,7 +3,7 @@
 # It only changes the current shell.
 #
 # The tools (cmake, ninja, the Python packages of native/requirements.txt) come from a virtualenv,
-# PROSEPLOW_VENV, by default ~/proseplow/venv: the one the README creates and the Gradle build
+# PROSEPLOW_VENV, by default ~/proseplow/venv: the one docs/building.md creates and the Gradle build
 # converts the models with. When neither exists the tools are taken from PATH as it is, which is
 # fine when the right environment is already active; unless a virtualenv is active, a warning
 # names the python3 that will be used.

@@ -135,9 +135,10 @@ endforeach()
 
 add_subdirectory("${_native}/lib" "${CMAKE_BINARY_DIR}/proseplow-native")
 add_subdirectory("${_native}/session" "${CMAKE_BINARY_DIR}/proseplow-session")
+add_subdirectory("${_native}/speech" "${CMAKE_BINARY_DIR}/proseplow-speech")
 
 add_library(proseplow_jni SHARED proseplow_jni.cpp)
-target_link_libraries(proseplow_jni PRIVATE proseplow_session)
+target_link_libraries(proseplow_jni PRIVATE proseplow_session proseplow_speech)
 target_compile_options(proseplow_jni PRIVATE -Wall -Wextra -Wpedantic -fvisibility=hidden)
 # The library's whole interface is JNI_OnLoad, which registers the native methods by table: the
 # C functions of the static libraries linked into it are not exported again.

@@ -145,11 +145,28 @@ private fun SetupScreen(appLock: AppLock<*>) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         ui.problem?.let { passphraseProblemText(it) }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        ui.restoreError?.let { backupRestoreErrorText(it) }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         ui.error?.let { Text(stringResource(R.string.error_detail, it), color = MaterialTheme.colorScheme.error) }
     }
-    if (ui.busy) Working(stringResource(R.string.passphrase_working))
+    if (ui.busy && ui.restorePrompt == null) Working(stringResource(R.string.passphrase_working))
     Button(onClick = submit, enabled = !ui.busy, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.setup_create))
+    }
+    OutlinedButton(
+        onClick = appLock::requestOpenSetupRestoreDocument,
+        enabled = !ui.busy,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(stringResource(R.string.setup_restore_backup))
+    }
+    ui.restorePrompt?.let { prompt ->
+        RestoreBackupDialog(
+            requiresExportKey = prompt.header.requiresExportKey,
+            busy = ui.busy,
+            error = prompt.error,
+            onSubmit = appLock::submitSetupRestore,
+            onDismiss = appLock::cancelSetupRestore,
+        )
     }
 }
 

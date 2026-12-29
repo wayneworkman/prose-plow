@@ -38,7 +38,7 @@ import kotlin.concurrent.thread
 /**
  * The smoke test: the whole app, as a person uses it, on the phone it is about to be installed
  * on, in one run of a few minutes. It is meant to be run by hand before installing one's own
- * build; README.md, "Tests", has the commands.
+ * build; docs/development.md, "Tests", has the commands.
  *
  * It is opt-in (the instrumentation argument [SMOKE_ARGUMENT] must be `true`, otherwise it is
  * skipped) because it is slow, needs the four bundled models in the installed debug app, and
@@ -264,7 +264,7 @@ class SmokeOnDeviceTest {
     @Test
     fun theWholeAppWorksOnThisPhoneWithEveryModel() {
         assumeTrue(
-            "The smoke test resets the debug app's data and is run on purpose only: -e $SMOKE_ARGUMENT true (README.md, \"Tests\")",
+            "The smoke test resets the debug app's data and is run on purpose only: -e $SMOKE_ARGUMENT true (docs/development.md, \"Tests\")",
             InstrumentationRegistry.getArguments().getString(SMOKE_ARGUMENT) == "true",
         )
         DeviceTests.requireDevelopmentPackage()

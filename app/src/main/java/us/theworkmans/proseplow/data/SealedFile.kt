@@ -96,6 +96,36 @@ class SealedFile(
     }
 
     /**
+     * Ensures an exact copy of this file is in [keptDirectory] if it exists on disk and has not
+     * been marked [contentUnderstood]. Used before removing a file that was moved to a sibling
+     * directory so unread content is never lost.
+     */
+    @Synchronized
+    @Throws(IOException::class)
+    fun keepCopyIfNotUnderstood() {
+        if (!understood) keepCopy()
+    }
+
+    /**
+     * Removes [file] and any leftover temporary write file while preserving any copy in
+     * [keptDirectory] (making one first if [file] has not been marked [contentUnderstood]).
+     *
+     * @throws IOException when an unread copy could not be made or [file] could not be deleted.
+     */
+    @Synchronized
+    @Throws(IOException::class)
+    fun removeKeepingUnreadCopy() {
+        if (!understood) keepCopy()
+        val hadAny = file.exists() || tempFileFor(file).exists()
+        deleteOrThrow(tempFileFor(file))
+        deleteOrThrow(file)
+        understood = true
+        if (hadAny) {
+            file.absoluteFile.parentFile?.let(::syncDirectory)
+        }
+    }
+
+    /**
      * Seals [plaintext] and puts it in place of the file, keeping a copy of the present file
      * first unless it is understood (see the class comment).
      *
@@ -118,7 +148,7 @@ class SealedFile(
      * the app is started with it. The copy is still sealed for [purpose] and its name still ends
      * in [AppFiles.ENCRYPTED_SUFFIX]: it remains encrypted data as far as the lock is concerned,
      * and a reset deletes it with everything else. It also keeps the file's date (its
-     * last-modified time), which for a chat is the date of its newest message: the copy then
+     * last-modified time), which for a chat is the date of its first message: the copy then
      * expires by the same rule as the file it is a copy of, without being decrypted. When the
      * date cannot be set the copy has the time it was made, which is later, never earlier.
      *
@@ -210,6 +240,9 @@ class SealedDirectory(
             .toSet()
     }
 
+    /** True when `<id>.enc` exists as a regular file in this directory. */
+    fun hasFile(id: String): Boolean = isValidId(id) && File(directory, id + AppFiles.ENCRYPTED_SUFFIX).isFile
+
     /** The file of [id]. The same object every time, because it remembers what it has read. */
     @Synchronized
     fun file(id: String): SealedFile {
@@ -217,6 +250,24 @@ class SealedDirectory(
         return files.getOrPut(id) {
             SealedFile(File(directory, id + AppFiles.ENCRYPTED_SUFFIX), purposeOf(id), cipher, keptDirectory, "$keptPrefix-$id")
         }
+    }
+
+    /**
+     * Removes `<id>.enc` and any unfinished `<id>.enc.tmp` from this directory without touching
+     * [keptDirectory], and drops the cached [SealedFile] for [id]. Used after a chat has been
+     * durably written into its counterpart directory (`sessions/` vs `pinned-sessions/`).
+     */
+    @Synchronized
+    @Throws(IOException::class)
+    fun removeMovedFile(id: String) {
+        if (!isValidId(id)) return
+        val removed = files.remove(id)
+        val target = removed?.file ?: File(directory, id + AppFiles.ENCRYPTED_SUFFIX)
+        val temp = tempFileFor(target)
+        val existed = target.exists() || temp.exists()
+        deleteOrThrow(temp)
+        deleteOrThrow(target)
+        if (existed) target.absoluteFile.parentFile?.let(::syncDirectory)
     }
 
     /**

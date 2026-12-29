@@ -10,10 +10,12 @@ import kotlinx.serialization.Serializable
  *   its own placeholder.
  * @property updatedAtMillis when the conversation last changed; the list is ordered by this.
  * @property modelId the session's current model.
- * @property oldestMessageAtMillis the date of the session's oldest message, or null when it has
- *   none or it is not known (an index written before this field existed). It lets the expiry of
- *   messages skip a chat in which nothing can have expired without decrypting it
- *   ([MessageExpiry.mayHaveExpired]).
+ * @property oldestMessageAtMillis the date of the session's first (oldest) message, or null when
+ *   it has none or it is not known (an index written before this field existed). It lets the
+ *   expiry of chats skip a chat whose first message is still within the limit without decrypting
+ *   it ([MessageExpiry.mayHaveExpired]).
+ * @property pinned true when this chat is pinned above unpinned chats and exempt from regular
+ *   chat expiry.
  */
 @Serializable
 data class SessionSummary(
@@ -24,4 +26,5 @@ data class SessionSummary(
     val modelId: String = "",
     val messageCount: Int = 0,
     val oldestMessageAtMillis: Long? = null,
+    val pinned: Boolean = false,
 )

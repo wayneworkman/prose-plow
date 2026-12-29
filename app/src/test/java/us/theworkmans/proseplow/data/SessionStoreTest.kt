@@ -356,8 +356,8 @@ class SessionStoreTest {
      * what is authenticated with a blob says what it is (this session, by its id), not which
      * version of it. Someone who can write the app's files, without any key, can therefore put
      * an older copy of a chat back in place of the newer one, and bring back a chat that was
-     * deleted. The store cannot notice either, and the README says so under "What this does
-     * not protect against". Noticing it would need a counter kept where such a person cannot
+     * deleted. The store cannot notice either, and docs/security.md says so under "What this
+     * does not protect against". Noticing it would need a counter kept where such a person cannot
      * write, which this app does not have.
      *
      * What does hold is asserted beside it: only a file that this key sealed as this very

@@ -1,5 +1,6 @@
 package us.theworkmans.proseplow.core.chat
 
+import us.theworkmans.proseplow.core.engine.ContextBudget
 import us.theworkmans.proseplow.core.engine.GenerationRequest
 import us.theworkmans.proseplow.core.model.ModelSpec
 import us.theworkmans.proseplow.core.model.SamplingParams
@@ -108,4 +109,55 @@ fun ChatSession.generationRequest(
         maxNewTokens = maxNewTokens,
         maxContextTokens = maxContextTokens,
     )
+}
+
+/**
+ * Builds a [GenerationRequest] for a background wakeup turn from staged [messages] and the model's
+ * captured settings, without requiring an unlocked [ChatSession].
+ */
+fun wakeupGenerationRequest(
+    model: ModelSpec,
+    messages: List<PromptMessage>,
+    systemPrompt: String?,
+    sampling: SamplingParams? = null,
+    maxNewTokens: Int? = null,
+    maxContextTokens: Int? = null,
+    extraSystemText: String? = null,
+): GenerationRequest = GenerationRequest(
+    modelId = model.id,
+    messages = messages,
+    systemPrompt = systemPrompt,
+    extraSystemText = if (model.supportsTools) extraSystemText else null,
+    continueFinalMessage = false,
+    sampling = sampling,
+    maxNewTokens = maxNewTokens,
+    maxContextTokens = maxContextTokens,
+)
+
+/**
+ * Selects the newest whole user turns of [messages] (cutting strictly at [ContextBudget.startCandidates]
+ * user-message boundaries so tool responses and assistant steps are never orphaned) that fit within
+ * [maxChars] total characters and [maxMessages] entries, for staging recent chat context into a
+ * Keystore-sealed wakeup job bundle.
+ */
+fun stageRecentPromptMessages(
+    messages: List<PromptMessage>,
+    maxChars: Int,
+    maxMessages: Int = 64,
+): List<PromptMessage> {
+    if (messages.isEmpty() || maxChars <= 0 || maxMessages <= 0) return emptyList()
+    val starts = ContextBudget.startCandidates(messages)
+    for (start in starts) {
+        val count = messages.size - start
+        if (count > maxMessages) continue
+        var chars = 0
+        for (index in start until messages.size) {
+            chars += messages[index].content.length
+            if (chars > maxChars) break
+        }
+        if (chars <= maxChars) {
+            return messages.subList(start, messages.size).toList()
+        }
+    }
+    return emptyList()
 }

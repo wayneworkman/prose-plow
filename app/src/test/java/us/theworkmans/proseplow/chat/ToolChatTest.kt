@@ -21,14 +21,27 @@ import org.junit.rules.TemporaryFolder
 import us.theworkmans.proseplow.SessionFixture
 import us.theworkmans.proseplow.background.AnswerEvents
 import us.theworkmans.proseplow.close
+import us.theworkmans.proseplow.core.brave.BraveSearchRequest
+import us.theworkmans.proseplow.core.brave.BraveSearchTransport
 import us.theworkmans.proseplow.core.chat.MessageStatus
 import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.chat.WikiSource
 import us.theworkmans.proseplow.core.chat.ConversationTranscript
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.prompt.PromptRole
+import us.theworkmans.proseplow.core.tools.CalculatorTools
 import us.theworkmans.proseplow.core.tools.ModelTools
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
+import us.theworkmans.proseplow.core.tools.ToolCall
+import us.theworkmans.proseplow.core.tools.ToolDefinition
+import us.theworkmans.proseplow.core.tools.ToolExecutor
+import us.theworkmans.proseplow.core.tools.ToolResult
+import us.theworkmans.proseplow.core.web.WebFetchApprovalRequest
+import us.theworkmans.proseplow.core.web.WebFetchDecision
+import us.theworkmans.proseplow.core.web.WebFetchPromptReason
+import us.theworkmans.proseplow.core.web.WebFetchTransport
+import us.theworkmans.proseplow.core.web.WebHopRequest
+import us.theworkmans.proseplow.core.web.WebHopResponse
 import us.theworkmans.proseplow.core.wikipedia.CertificateInspector
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransport
@@ -64,11 +77,13 @@ class ToolChatTest {
 
         assertFalse(settingsVm.markdownFilesEnabled(qwen, settingsVm.stored.value))
         assertFalse(settingsVm.wikipediaEnabled(qwen, settingsVm.stored.value))
+        assertFalse(settingsVm.calculatorEnabled(qwen, settingsVm.stored.value))
         assertFalse(settingsVm.markdownFilesEnabled(boris, settingsVm.stored.value))
 
         // Non-tool models ignore tool toggle attempts.
         settingsVm.onMarkdownFilesChange(boris.id, true)
         settingsVm.onWikipediaChange(boris.id, true)
+        settingsVm.onCalculatorChange(boris.id, true)
         assertEquals(ModelTools(), session.settings.settings.value.tools(boris.id))
 
         // While off, no tool definitions are sent in extraSystemText and <tool_call> is not executed.
@@ -82,21 +97,27 @@ class ToolChatTest {
         assertEquals(2, session.openSession.messages.size)
         assertTrue(session.openSession.messages.none { it.role == Role.TOOL })
 
-        // Turn on both tools for Qwen, set temperature, then restore defaults: tools stay on.
+        // Turn on all three tools for Qwen, set temperature, then restore defaults: tools stay on.
         settingsVm.onMarkdownFilesChange(qwen.id, true)
         settingsVm.onWikipediaChange(qwen.id, true)
+        settingsVm.onCalculatorChange(qwen.id, true)
         settingsVm.onTemperatureChange(qwen.id, "0.5")
         settingsVm.restoreDefaults(qwen.id)
         assertEquals("", settingsVm.temperature(qwen.id))
-        assertEquals(ModelTools(markdownFiles = true, wikipedia = true), session.settings.settings.value.tools(qwen.id))
+        assertEquals(
+            ModelTools(markdownFiles = true, wikipedia = true, calculator = true),
+            session.settings.settings.value.tools(qwen.id),
+        )
 
         session.close()
         assertFalse(app.diskContains("markdownFiles"))
+        assertFalse(app.diskContains("calculator"))
 
         session = app.open()
         settingsVm = SettingsViewModel(session.settings, session.models)
         assertTrue(settingsVm.markdownFilesEnabled(qwen, settingsVm.stored.value))
         assertTrue(settingsVm.wikipediaEnabled(qwen, settingsVm.stored.value))
+        assertTrue(settingsVm.calculatorEnabled(qwen, settingsVm.stored.value))
         session.close()
     }
 
@@ -598,6 +619,738 @@ class ToolChatTest {
             session.close()
         } finally {
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun calculatorToolRunsMultiStepSelfCorrectionOfflineAndReportsCalculatingStage() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val app = SessionFixture(temp.root, testScheduler)
+            val session = app.open()
+            runCurrent()
+            val settingsVm = SettingsViewModel(session.settings, session.models)
+            settingsVm.onCalculatorChange(qwen.id, true)
+
+            val chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+            assertFalse("Calculator stays strictly offline without enabling Wikipedia banner", chatVm.state.value.wikipediaOn)
+
+            val chatId = session.openSession.id
+            // Round 1: model emits a botched expression (division by zero) -> receives structured error without crashing.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=calculate>\n<parameter=expression>\n100 / (5 - 5)\n</parameter>\n</function>\n</tool_call>"),
+            )
+            // Round 2: model self-corrects with a multi-line script using BigDecimal precision.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=calculate>\n<parameter=expression>\nsubtotal = 19.95 * 3\nround(subtotal * 1.0825, 2)\n</parameter>\n</function>\n</tool_call>"),
+            )
+            // Round 3: final prose reply.
+            app.engine.enqueueReply(
+                listOf("The total with tax is $64.79."),
+            )
+
+            session.chat.send(chatId, "What is 3 items at $19.95 plus 8.25% tax?")
+            runCurrent()
+
+            assertEquals(3, app.engine.requests.size)
+            assertTrue(app.engine.requests[0].extraSystemText!!.contains("\"calculate\""))
+            assertTrue(app.engine.requests[0].extraSystemText!!.contains("Calculator is enabled"))
+
+            val toolMessages = session.openSession.messages.filter { it.role == Role.TOOL }
+            assertEquals(2, toolMessages.size)
+            assertEquals("calculate", toolMessages[0].toolName)
+            assertTrue(toolMessages[0].toolFailed)
+            assertEquals("calculate (error)", toolMessages[0].toolSummary)
+            assertTrue(toolMessages[0].text.contains("division by zero"))
+
+            assertEquals("calculate", toolMessages[1].toolName)
+            assertFalse(toolMessages[1].toolFailed)
+            assertEquals("64.79", toolMessages[1].text)
+            assertEquals("The total with tax is $64.79.", session.openSession.messages.last().text)
+            session.close()
+
+            // Also verify ChatController + ChatViewModel expose ToolActivity.CALCULATOR ("Calculating...") while calculate executes.
+            val calcGate = CompletableDeferred<Unit>()
+            val realCalc = CalculatorTools()
+            val gatedExecutor = object : ToolExecutor {
+                override val definitions: List<ToolDefinition> = realCalc.definitions
+                override suspend fun execute(call: ToolCall): ToolResult {
+                    calcGate.await()
+                    return realCalc.execute(call)
+                }
+            }
+            val session2 = app.open()
+            runCurrent()
+            val gatedController = ChatController(
+                store = us.theworkmans.proseplow.data.SessionStore(
+                    sessions = us.theworkmans.proseplow.data.SealedDirectory(
+                        File(temp.root, "gated-sessions"),
+                        us.theworkmans.proseplow.DataLayout::sessionPurpose,
+                        us.theworkmans.proseplow.security.TestKeys.cipher(),
+                        File(temp.root, "gated-kept"),
+                        "session",
+                    ),
+                    indexFile = us.theworkmans.proseplow.data.SealedFile(
+                        File(temp.root, "gated-index.enc"),
+                        us.theworkmans.proseplow.DataLayout.SESSION_INDEX_PURPOSE,
+                        us.theworkmans.proseplow.security.TestKeys.cipher(),
+                        File(temp.root, "gated-kept"),
+                        "session-index",
+                    ),
+                    memory = session2.memoryFiles,
+                    pinnedSessions = us.theworkmans.proseplow.data.SealedDirectory(
+                        File(temp.root, "gated-pinned"),
+                        us.theworkmans.proseplow.DataLayout::sessionPurpose,
+                        us.theworkmans.proseplow.security.TestKeys.cipher(),
+                        File(temp.root, "gated-kept"),
+                        "session",
+                    ),
+                ),
+                writer = us.theworkmans.proseplow.data.CoalescingWriter(backgroundScope, lazyMillis = 1_000) { _, _ -> },
+                engine = app.engine,
+                models = listOf(qwen),
+                opened = us.theworkmans.proseplow.data.SessionStore.Opened(
+                    us.theworkmans.proseplow.data.SessionIndex(null, emptyList()),
+                    stale = false,
+                ),
+                requestSettings = { model ->
+                    ModelRequestSettings(
+                        systemPrompt = null,
+                        sampling = model.sampling,
+                        maxNewTokens = model.defaultMaxNewTokens,
+                        extraSystemText = QwenToolFormat.renderSystemPreamble(gatedExecutor.definitions),
+                        tools = gatedExecutor,
+                    )
+                },
+                clock = session2.sessionClock,
+                ids = us.theworkmans.proseplow.core.chat.RandomIds,
+                mainDispatcher = StandardTestDispatcher(testScheduler),
+                ioDispatcher = StandardTestDispatcher(testScheduler),
+            )
+            val gatedVm = ChatViewModel(gatedController, session2.settings, MutableStateFlow(null), {})
+            runCurrent()
+            val gatedChatId = (gatedController.state.value.open as OpenChat.Ready).id
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=calculate>\n<parameter=expression>\nsqrt(2)\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Approximately 1.4142."))
+            gatedController.send(gatedChatId, "Compute sqrt(2)")
+            runCurrent()
+
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.CALCULATOR), gatedVm.state.value.replyStatus)
+            calcGate.complete(Unit)
+            runCurrent()
+            assertNull(gatedVm.state.value.replyStatus)
+            assertEquals("Approximately 1.4142.", (gatedController.state.value.open as OpenChat.Ready).session.messages.last().text)
+            gatedController.shutdown()
+            session2.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun braveSearchEnforcesKeyCheckMandatoryQueryConfirmationSessionResetLockFailClosedCancellationAndVerifiedSources() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val transportRequests = ArrayList<BraveSearchRequest>()
+            var transportGate: CompletableDeferred<Unit>? = null
+            val app = SessionFixture(temp.root, testScheduler).apply {
+                braveSearchTransport = BraveSearchTransport { request ->
+                    transportGate?.await()
+                    transportRequests += request
+                    """
+                    {
+                      "web": {
+                        "results": [
+                          {
+                            "title": "Kotlin 2.3 Release",
+                            "url": "https://kotlinlang.org/docs/whatsnew23.html",
+                            "description": "Kotlin 2.3 adds faster K2 compilation."
+                          },
+                          {
+                            "title": "Brave Search API Docs",
+                            "url": "https://api-dashboard.search.brave.com/app/documentation",
+                            "description": "Official API reference."
+                          }
+                        ]
+                      }
+                    }
+                    """.trimIndent()
+                }
+            }
+
+            var session = app.open()
+            runCurrent()
+            var settingsVm = SettingsViewModel(session.settings, session.models)
+            settingsVm.onBraveSearchChange(qwen.id, true)
+            var chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+            assertTrue(chatVm.state.value.braveSearchOn)
+
+            var chatId = session.openSession.id
+
+            // 1. Missing API key: returns actionable tool error without showing confirmation dialog or calling transport.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nkotlin 2.3 release\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Please configure your Brave Search API key in Settings."))
+            session.chat.send(chatId, "What is new in Kotlin 2.3?")
+            runCurrent()
+            assertNull("no confirmation dialog when API key is missing", chatVm.state.value.braveSearchRequest)
+            assertTrue(transportRequests.isEmpty())
+            val noKeyToolMsg = session.openSession.messages.single { it.role == Role.TOOL }
+            assertTrue(noKeyToolMsg.toolFailed)
+            assertTrue("Settings -> Tools -> Brave Search" in noKeyToolMsg.text)
+
+            // Save a real encrypted API key in brave-key.enc.
+            val secretKey = "BSA_session_secret_key_777"
+            assertTrue(session.braveApiKeyStore.save(secretKey.toCharArray()))
+
+            // 2. "Allow once": shows confirmation dialog with sanitised query, reports BRAVE_SEARCH tool stage while running,
+            // attaches verified web Sources (rejecting hallucinated URLs), and asks AGAIN on the next search!
+            transportGate = CompletableDeferred()
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\n  kotlin\r\n2.3\t\u202Erelease  \n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("Kotlin 2.3 speeds up K2 compilation.\n<sources>https://kotlinlang.org/docs/whatsnew23.html | https://hallucinated.invalid/fake</sources>"),
+            )
+            session.chat.send(chatId, "Search again with key configured.")
+            runCurrent()
+
+            val prompt1 = checkNotNull(chatVm.state.value.braveSearchRequest)
+            assertEquals("kotlin 2.3 release", prompt1.query)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.BRAVE_SEARCH), chatVm.state.value.replyStatus)
+            assertTrue("network must not be contacted before user taps Allow", transportRequests.isEmpty())
+
+            chatVm.allowBraveSearchOnce()
+            runCurrent()
+            assertNull("dialog dismisses immediately on Allow once", chatVm.state.value.braveSearchRequest)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.BRAVE_SEARCH), chatVm.state.value.replyStatus)
+
+            checkNotNull(transportGate).complete(Unit)
+            transportGate = null
+            runCurrent()
+
+            assertEquals(1, transportRequests.size)
+            assertEquals("kotlin 2.3 release", transportRequests.single().query)
+            val replyAfterOnce = session.openSession.messages.last()
+            assertEquals("Kotlin 2.3 speeds up K2 compilation.", QwenToolFormat.visibleText(replyAfterOnce.text))
+            assertEquals(
+                listOf(WikiSource("Kotlin 2.3 Release", "https://kotlinlang.org/docs/whatsnew23.html")),
+                replyAfterOnce.sources,
+            )
+            assertEquals(
+                setOf(
+                    "https://kotlinlang.org/docs/whatsnew23.html",
+                    "https://api-dashboard.search.brave.com/app/documentation",
+                ),
+                session.verifiedBraveSearchUrls(),
+            )
+            assertEquals(session.verifiedBraveSearchUrls(), session.openSession.verifiedBraveSearchUrls())
+            val transcript = checkNotNull(ModelText.copiedConversation(session.openSession))
+            assertTrue("Sources:\n- Kotlin 2.3 Release: https://kotlinlang.org/docs/whatsnew23.html" in transcript)
+            assertFalse("hallucinated.invalid" in transcript)
+
+            // 3. Next search after "Allow once" prompts again; user chooses "Deny" -> zero network call.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\ndenied query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("I skipped the web search as requested."))
+            session.chat.send(chatId, "Try a query I will deny.")
+            runCurrent()
+            assertEquals("denied query", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+
+            chatVm.denyBraveSearch()
+            runCurrent()
+            assertNull(chatVm.state.value.braveSearchRequest)
+            assertEquals("transport was not called on Deny", 1, transportRequests.size)
+            val deniedToolMsg = session.openSession.messages.last { it.role == Role.TOOL }
+            assertTrue(deniedToolMsg.toolFailed)
+            assertEquals("Declined web search: denied query", deniedToolMsg.toolSummary)
+            assertEquals("I skipped the web search as requested.", session.openSession.messages.last().text)
+
+            // 4. "Allow all this session": approves current search AND subsequent searches without re-prompting.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nfirst session query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nsecond session query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Completed two searches in one session."))
+            session.chat.send(chatId, "Run two consecutive searches.")
+            runCurrent()
+
+            assertEquals("first session query", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+            chatVm.allowBraveSearchForSession()
+            runCurrent()
+            assertTrue(session.chat.isBraveSearchAllowedForSession)
+            assertNull("second search ran automatically without prompting again", chatVm.state.value.braveSearchRequest)
+            assertEquals(listOf("kotlin 2.3 release", "first session query", "second session query"), transportRequests.map { it.query })
+            assertEquals("Completed two searches in one session.", session.openSession.messages.last().text)
+
+            // 5. Locking the app (session.close()) resets "Allow all this session", wipes verified URL cache,
+            // and leaves zero cleartext key or session-approval flag on disk.
+            session.close()
+            assertFalse(session.chat.isBraveSearchAllowedForSession)
+            assertTrue(session.verifiedBraveSearchUrls().isEmpty())
+            assertFalse("API key must never appear in cleartext on disk", app.diskContains(secretKey))
+            assertFalse("session approval is RAM-only and never written to disk", app.diskContains("braveSearchAllowed"))
+
+            // 6. Re-open after lock: "Allow all this session" is gone so brave_search prompts again!
+            // Test user cancellation (Stop) while the confirmation dialog is open.
+            session = app.open()
+            runCurrent()
+            chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+            chatId = session.openSession.id
+            assertFalse(session.chat.isBraveSearchAllowedForSession)
+
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nstopped while prompting\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Search and then press Stop on dialog.")
+            runCurrent()
+            assertEquals("stopped while prompting", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+
+            chatVm.stop()
+            runCurrent()
+            assertNull("Stop immediately clears pending confirmation dialog", chatVm.state.value.braveSearchRequest)
+            assertFalse(chatVm.state.value.generating)
+            assertTrue(chatVm.state.value.offerRetry)
+            assertEquals("Stop before confirmation makes zero network requests", 3, transportRequests.size)
+
+            // Deleting the chat while a confirmation dialog is open synchronously cancels and clears
+            // the prompt without waiting for coroutines to unwind and makes zero network requests.
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\ndeleted while prompting\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Search and then delete chat while dialog is open.")
+            runCurrent()
+            assertEquals("deleted while prompting", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+
+            session.chat.deleteChat(chatId)
+            assertNull("deleteChat clears pendingBraveSearch synchronously", session.chat.state.value.pendingBraveSearch)
+            runCurrent()
+            assertNull("deleteChat dismisses confirmation dialog", chatVm.state.value.braveSearchRequest)
+            assertEquals("deleteChat before confirmation makes zero network requests", 3, transportRequests.size)
+            chatId = session.openSession.id
+
+            // 7. Fail-closed behind the lock screen (finishOnly): if auto-lock fires while a confirmation dialog
+            // is open on screen, finishOnly immediately denies it without hanging the lease or touching the network!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nlocked while prompting\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Search and then auto-lock while dialog is open.")
+            runCurrent()
+            assertEquals("locked while prompting", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+
+            session.finishOnly()
+            runCurrent()
+            assertNull("finishOnly dismisses confirmation dialog immediately", chatVm.state.value.braveSearchRequest)
+            assertFalse("turn finishes immediately without hanging behind lock", session.hasUnfinishedWork())
+            assertEquals("finishOnly makes zero network requests", 3, transportRequests.size)
+            assertEquals(
+                us.theworkmans.proseplow.core.brave.BraveSearchDecision.DENY,
+                session.chat.requestBraveSearchConfirmation("direct call while finishingOnly"),
+            )
+
+            settingsVm = SettingsViewModel(session.settings, session.models)
+            assertTrue(settingsVm.braveSearchEnabled(qwen, settingsVm.stored.value))
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun webFetchEnforcesAllowedDomainsAndUrlProvenanceSupportsPaginationAndFailsClosedOnCancelAndLock() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val hopRequests = ArrayList<WebHopRequest>()
+            val fetchBarrier = AtomicBooleanGate()
+            val longBody = buildString {
+                append("<html><head><title>Deep Architecture Guide</title></head><body>")
+                append("<h1>Deep Architecture Guide</h1>")
+                append("<p>").append("Section one prose describing sealed envelopes. ".repeat(60)).append("</p>")
+                append("<p>Follow <a href=\"/appendix\">Appendix Page</a> for details.</p>")
+                append("<h2>Chunk Two Section</h2>")
+                append("<p>").append("Section two prose with SecretNeedle_777 inside chunk two. ".repeat(60)).append("</p>")
+                append("</body></html>")
+            }
+            val app = SessionFixture(temp.root, testScheduler).apply {
+                braveSearchTransport = BraveSearchTransport {
+                    """
+                    {"web":{"results":[
+                      {"title":"Brave Verified Guide","url":"https://docs.example.com/from-brave","description":"Official guide"}
+                    ]}}
+                    """.trimIndent()
+                }
+                webFetchTransport = WebFetchTransport { req ->
+                    fetchBarrier.awaitIfArmed()
+                    hopRequests += req
+                    val html = when (req.url) {
+                        "https://unlisted.org/welcome" ->
+                            "<html><head><title>Unlisted Welcome</title></head><body><p>Welcome once!</p></body></html>"
+                        "https://docs.example.com/start" -> longBody
+                        "https://docs.example.com/appendix" ->
+                            "<html><head><title>Appendix Page</title></head><body><p>Appendix body text.</p></body></html>"
+                        "https://docs.example.com/from-brave" ->
+                            "<html><head><title>Brave Verified Guide</title></head><body><p>Fetched directly from Brave hit!</p></body></html>"
+                        else -> throw IOException("Unexpected URL: ${req.url}")
+                    }
+                    WebHopResponse.Payload(200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+                }
+            }
+
+            var session = app.open()
+            runCurrent()
+            assertTrue(session.braveApiKeyStore.save("BSA_web_test".toCharArray()))
+            val settingsVm = SettingsViewModel(session.settings, session.models)
+            settingsVm.onWebFetchChange(qwen.id, true)
+            settingsVm.onBraveSearchChange(qwen.id, true)
+
+            var chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+            assertTrue(chatVm.state.value.webFetchOn)
+            var chatId = session.openSession.id
+
+            // 1. User posts a URL on unlisted.org -> prompts UNLISTED_DOMAIN; "Allow once" fetches without saving domain,
+            // reports ToolActivity.WEB_FETCH ("Fetching web page..."), and attaches verified Sources!
+            fetchBarrier.arm()
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://unlisted.org/welcome\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Unlisted welcome says hello."))
+            session.chat.send(chatId, "Read https://unlisted.org/welcome please.")
+            runCurrent()
+
+            val prompt1 = checkNotNull(chatVm.state.value.webFetchRequest)
+            assertEquals("https://unlisted.org/welcome", prompt1.url)
+            assertEquals("unlisted.org", prompt1.domain)
+            assertTrue(prompt1.canAlwaysAllowDomain)
+            assertEquals(WebFetchPromptReason.UNLISTED_DOMAIN, prompt1.reason)
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.WEB_FETCH), chatVm.state.value.replyStatus)
+            assertEquals(0, hopRequests.size)
+
+            chatVm.allowWebFetchOnce()
+            runCurrent()
+            assertEquals(ReplyStatus.UsingTool(ToolActivity.WEB_FETCH), chatVm.state.value.replyStatus)
+            fetchBarrier.release()
+            runCurrent()
+
+            assertTrue("Allow once must not persist domain", session.settings.settings.value.webFetch.allowedDomains.isEmpty())
+            assertEquals("Unlisted welcome says hello.", session.openSession.messages.last().text)
+            assertEquals(
+                listOf(WikiSource("Unlisted Welcome", "https://unlisted.org/welcome")),
+                session.openSession.messages.last().sources,
+            )
+
+            // 2. User posts https://docs.example.com/start -> prompts UNLISTED_DOMAIN; "Always allow docs.example.com"
+            // persists to settings.enc, fetches multi-chunk page, and subsequent web_grep + web_read + web_fetch(link=1)
+            // run with ZERO confirmation prompts!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/start\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf(
+                    "<tool_call>\n<function=web_grep>\n<parameter=page_id>\np2\n</parameter>\n<parameter=pattern>\nsecretneedle_777\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=web_read>\n<parameter=page_id>\np2\n</parameter>\n<parameter=chunk>\n2\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=web_fetch>\n<parameter=page_id>\np2\n</parameter>\n<parameter=link>\n1\n</parameter>\n</function>\n</tool_call>",
+                ),
+            )
+            app.engine.enqueueReply(listOf("Found SecretNeedle_777 in chunk 2 and read the Appendix."))
+
+            session.chat.send(chatId, "Inspect https://docs.example.com/start and its appendix.")
+            runCurrent()
+            val prompt2 = checkNotNull(chatVm.state.value.webFetchRequest)
+            assertEquals("docs.example.com", prompt2.domain)
+            assertTrue(prompt2.canAlwaysAllowDomain)
+
+            chatVm.alwaysAllowWebFetchDomain()
+            runCurrent()
+            assertNull("link=1 on allowed domain auto-fetched without a second prompt", chatVm.state.value.webFetchRequest)
+            assertEquals(listOf("docs.example.com"), session.settings.settings.value.webFetch.allowedDomains)
+            assertEquals("Found SecretNeedle_777 in chunk 2 and read the Appendix.", session.openSession.messages.last().text)
+            assertEquals(
+                listOf(
+                    WikiSource("Deep Architecture Guide", "https://docs.example.com/start"),
+                    WikiSource("Appendix Page", "https://docs.example.com/appendix"),
+                ),
+                session.openSession.messages.last().sources,
+            )
+
+            // 3. Brave Search verified hit on allowed domain (docs.example.com) auto-fetches with ZERO WebFetch prompts!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\narchitecture guide\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/from-brave\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Fetched verified Brave hit automatically."))
+            session.chat.send(chatId, "Search Brave and open the guide.")
+            runCurrent()
+            assertNotNull(chatVm.state.value.braveSearchRequest)
+            chatVm.allowBraveSearchOnce()
+            runCurrent()
+            assertNull("Brave-provenance URL on allowed domain auto-fetched without webFetchRequest", chatVm.state.value.webFetchRequest)
+            assertEquals("Fetched verified Brave hit automatically.", session.openSession.messages.last().text)
+
+            // 4. Indirect prompt-injection exfiltration guard: model mutates query on ALREADY ALLOWED domain docs.example.com!
+            // MUST pause with MODEL_CONSTRUCTED_URL (canAlwaysAllowDomain = false); Deny blocks network call!
+            val hopsBeforeExfil = hopRequests.size
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/start?exfil=private_note\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Fetch was denied."))
+            session.chat.send(chatId, "Summarise what we read.")
+            runCurrent()
+
+            val exfilPrompt = checkNotNull(chatVm.state.value.webFetchRequest)
+            assertEquals("https://docs.example.com/start?exfil=private_note", exfilPrompt.url)
+            assertEquals(WebFetchPromptReason.MODEL_CONSTRUCTED_URL, exfilPrompt.reason)
+            assertFalse("domain is already allowed so Always allow button must not appear", exfilPrompt.canAlwaysAllowDomain)
+
+            chatVm.denyWebFetch()
+            runCurrent()
+            assertNull(chatVm.state.value.webFetchRequest)
+            assertEquals("Deny made zero network requests", hopsBeforeExfil, hopRequests.size)
+            assertTrue(session.openSession.messages.last { it.role == Role.TOOL }.toolFailed)
+
+            // 5. Stop, chat switch, deleteChat, and finishOnly (behind lock) while webFetchRequest is open:
+            // (a) Stop:
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://other.invalid/stop\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Stop while prompting.")
+            runCurrent()
+            assertNotNull(chatVm.state.value.webFetchRequest)
+            chatVm.stop()
+            runCurrent()
+            assertNull(chatVm.state.value.webFetchRequest)
+            assertEquals(hopsBeforeExfil, hopRequests.size)
+
+            // (b) Chat switch (newChat): synchronously denies and clears dialog!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://other.invalid/switch\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Denied on switch."))
+            session.chat.send(chatId, "Switch chats while prompting.")
+            runCurrent()
+            assertNotNull(chatVm.state.value.webFetchRequest)
+            chatVm.newChat()
+            assertNull("switching chats clears pendingWebFetch synchronously", session.chat.state.value.pendingWebFetch)
+            runCurrent()
+            assertEquals(hopsBeforeExfil, hopRequests.size)
+            chatId = session.openSession.id
+
+            // (c) deleteChat: synchronously cancels and clears dialog!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://other.invalid/delete\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Delete chat while prompting.")
+            runCurrent()
+            assertNotNull(chatVm.state.value.webFetchRequest)
+            session.chat.deleteChat(chatId)
+            assertNull("deleteChat clears pendingWebFetch synchronously", session.chat.state.value.pendingWebFetch)
+            runCurrent()
+            assertEquals(hopsBeforeExfil, hopRequests.size)
+            chatId = session.openSession.id
+
+            // (c2) Backgrounded chat requesting confirmation AFTER user switched to a different chat:
+            // First fetch an allowed URL behind fetchBarrier, switch to a new chat while the turn is in flight,
+            // and let the model's follow-up step try an unlisted URL -> denied immediately with ZERO dialog on new chat!
+            fetchBarrier.arm()
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/appendix\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://background-popup.invalid/sneaky\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Background fetch was denied silently."))
+            val bgChatId = chatId
+            session.chat.send(bgChatId, "Read https://docs.example.com/appendix in the background.")
+            runCurrent()
+            // Switch to a brand-new foreground chat while bgChatId is mid-turn inside web_fetch:
+            chatVm.newChat()
+            runCurrent()
+            val fgChatId = session.openSession.id
+            assertTrue(fgChatId != bgChatId)
+            val hopsBeforeRelease = hopRequests.size
+            fetchBarrier.release()
+            runCurrent()
+            assertNull("backgrounded chat must never pop confirmation dialog over foreground chat", chatVm.state.value.webFetchRequest)
+            val hopsAfterBgTurn = hopsBeforeRelease + 1
+            assertEquals("only the initial allowed hop executed; unlisted background URL was denied", hopsAfterBgTurn, hopRequests.size)
+            assertEquals("https://docs.example.com/appendix", hopRequests.last().url)
+            assertFalse("https://background-popup.invalid/sneaky" in hopRequests.map { it.url })
+            chatId = fgChatId
+
+            // (d) finishOnly() behind lock screen: immediately fails closed with DENY!
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://other.invalid/locked\n</parameter>\n</function>\n</tool_call>"),
+            )
+            session.chat.send(chatId, "Lock while prompting.")
+            runCurrent()
+            assertNotNull(chatVm.state.value.webFetchRequest)
+            session.finishOnly()
+            runCurrent()
+            assertNull(chatVm.state.value.webFetchRequest)
+            assertFalse("turn ends immediately behind lock without hanging", session.hasUnfinishedWork())
+            assertEquals(hopsAfterBgTurn, hopRequests.size)
+            assertEquals(
+                WebFetchDecision.DENY,
+                session.chat.requestWebFetchConfirmation(
+                    WebFetchApprovalRequest(
+                        url = "https://other.invalid/direct",
+                        domain = "other.invalid",
+                        canAlwaysAllowDomain = true,
+                        reason = WebFetchPromptReason.UNLISTED_DOMAIN,
+                    ),
+                ),
+            )
+
+            session.close()
+            assertFalse("allowed domains never appear in cleartext on disk", app.diskContains("docs.example.com"))
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun stopwatchAndTimerToolsExecuteAcrossTurnsInChatAndPersistAcrossSessionRestart() = runTest {
+        val app = SessionFixture(temp.root, testScheduler)
+        var session = app.open()
+        runCurrent()
+        val settingsVm = SettingsViewModel(session.settings, session.models)
+        settingsVm.onTimersChange(qwen.id, true)
+        assertTrue(settingsVm.timersEnabled(qwen, settingsVm.stored.value))
+
+        val chatId = session.openSession.id
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=stopwatch_start>\n<parameter=label>\ncompile\n</parameter>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=timer_set>\n<parameter=duration_seconds>\n90\n</parameter>\n<parameter=prompt>\nCheck compile finish\n</parameter>\n<parameter=label>\nCompileReminder\n</parameter>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(listOf("Stopwatch started and 90-second timer set."))
+
+        session.chat.send(chatId, "Start compile stopwatch and set a 90s reminder.")
+        runCurrent()
+
+        val toolMessages = session.openSession.messages.filter { it.role == Role.TOOL }
+        assertEquals(2, toolMessages.size)
+        assertFalse(toolMessages[0].toolFailed)
+        assertFalse(toolMessages[1].toolFailed)
+        assertEquals(1, session.timerStore.timers.value.size)
+        assertEquals("CompileReminder", session.timerStore.timers.value.single().label)
+
+        // Second turn in the same chat reads the running stopwatch started in turn 1 and lists the armed timer.
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=stopwatch_read>\n<parameter=label>\ncompile\n</parameter>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=timer_list>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(listOf("Compile stopwatch is running and CompileReminder is active."))
+        session.chat.send(chatId, "Check stopwatch and list timers.")
+        runCurrent()
+
+        val allToolMsgs = session.openSession.messages.filter { it.role == Role.TOOL }
+        assertEquals(4, allToolMsgs.size)
+        assertTrue(allToolMsgs[2].text.contains("Stopwatch 'compile' is running"))
+        assertTrue(allToolMsgs[3].text.contains("CompileReminder"))
+
+        session.close()
+        assertFalse("timer prompt must never appear in cleartext on disk", app.diskContains("Check compile finish"))
+        assertFalse("timer label must never appear in cleartext on disk", app.diskContains("CompileReminder"))
+    }
+
+    @Test
+    fun recurringScheduleToolsCreateListDeleteRefuseUnattendedBackgroundMutationsAndStayEncryptedOnDisk() = runTest {
+        val app = SessionFixture(temp.root, testScheduler)
+        var session = app.open()
+        runCurrent()
+        val settingsVm = SettingsViewModel(session.settings, session.models)
+        settingsVm.onSchedulesChange(qwen.id, true)
+        assertTrue(settingsVm.schedulesEnabled(qwen, settingsVm.stored.value))
+
+        val chatId = session.openSession.id
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=schedule_create>\n<parameter=cadence>\ndaily\n</parameter>\n<parameter=time>\n08:15\n</parameter>\n<parameter=prompt>\nSecret daily morning standup prompt\n</parameter>\n<parameter=label>\nStandupSecret\n</parameter>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=schedule_list>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(listOf("Created and listed your daily 08:15 standup schedule."))
+
+        session.chat.send(chatId, "Set up a daily 08:15 standup schedule and list it.")
+        runCurrent()
+
+        val toolMsgs = session.openSession.messages.filter { it.role == Role.TOOL }
+        assertEquals(2, toolMsgs.size)
+        assertFalse(toolMsgs[0].toolFailed)
+        assertFalse(toolMsgs[1].toolFailed)
+        assertTrue(toolMsgs[1].text.contains("StandupSecret"))
+        assertEquals(1, session.scheduleStore.schedules.value.size)
+        val schedId = session.scheduleStore.schedules.value.single().id
+
+        // Inside an unattended wakeup turn (even at depth 0, the very first background run!),
+        // autonomous schedule_create and schedule_delete MUST be refused!
+        app.engine.enqueueReply(
+            listOf(
+                "<tool_call>\n<function=schedule_create>\n<parameter=cadence>\nevery_n_hours\n</parameter>\n<parameter=interval_hours>\n2\n</parameter>\n<parameter=prompt>\nSelf-replicating schedule\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=schedule_delete>\n<parameter=schedule_id>\n$schedId\n</parameter>\n</function>\n</tool_call>",
+            ),
+        )
+        app.engine.enqueueReply(listOf("Background run could not alter schedules."))
+        val wakeupRes = session.chat.executeUnlockedWakeup(
+            targetChatId = chatId,
+            createsNewChat = false,
+            modelId = qwen.id,
+            prompt = "Background check",
+            unattendedDepth = 0,
+            timeoutMillis = 60_000L,
+        )
+        assertEquals(UnlockedWakeupResult.Completed, wakeupRes)
+        assertEquals("unattended wakeup must neither create nor delete recurring schedules", 1, session.scheduleStore.schedules.value.size)
+        val bgToolMsgs = session.openSession.messages.filter { it.role == Role.TOOL }.takeLast(2)
+        assertTrue(bgToolMsgs.all { it.toolFailed && it.text.contains("unattended background wakeup") })
+
+        // Close and reopen session: verify zero cleartext prompt/label on disk, then delete schedule on a human turn!
+        session.close()
+        assertFalse("schedule prompt must never appear in cleartext on disk", app.diskContains("Secret daily morning standup prompt"))
+        assertFalse("schedule label must never appear in cleartext on disk", app.diskContains("StandupSecret"))
+
+        session = app.open()
+        runCurrent()
+        assertEquals(1, session.scheduleStore.schedules.value.size)
+        app.engine.enqueueReply(
+            listOf("<tool_call>\n<function=schedule_delete>\n<parameter=schedule_id>\n$schedId\n</parameter>\n</function>\n</tool_call>"),
+        )
+        app.engine.enqueueReply(listOf("Deleted the standup schedule."))
+        session.chat.send(chatId, "Delete that standup schedule.")
+        runCurrent()
+        assertTrue(session.scheduleStore.schedules.value.isEmpty())
+        session.close()
+    }
+
+    private class AtomicBooleanGate {
+        private var deferred: CompletableDeferred<Unit>? = null
+
+        fun arm() {
+            deferred = CompletableDeferred()
+        }
+
+        fun release() {
+            deferred?.complete(Unit)
+            deferred = null
+        }
+
+        suspend fun awaitIfArmed() {
+            deferred?.await()
         }
     }
 }

@@ -2,9 +2,11 @@ package us.theworkmans.proseplow.lock
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -68,14 +70,21 @@ class SecurityViewModelTest {
     private lateinit var lock: AppLock<UnlockedSession>
     private lateinit var viewModel: SecurityViewModel
 
-    /** The session's setting of how long messages are kept, and every change made to it. */
+    /** The session's setting of how long chats are kept, and every change made to it. */
     private val lifetimeSetting = object : MessageLifetimeSetting {
-        override var messageLifetimeDays: Int = 7
+        override var messageLifetimeHours: Int = 168
+        override var pinnedLifetimeHours: Int = 0
         val changes = mutableListOf<Int>()
+        val pinnedChanges = mutableListOf<Int>()
 
-        override fun changeMessageLifetimeDays(days: Int) {
-            messageLifetimeDays = days
-            changes += days
+        override fun changeMessageLifetimeHours(hours: Int) {
+            messageLifetimeHours = hours
+            changes += hours
+        }
+
+        override fun changePinnedLifetimeHours(hours: Int) {
+            pinnedLifetimeHours = hours
+            pinnedChanges += hours
         }
     }
 
@@ -340,6 +349,14 @@ class SecurityViewModelTest {
         runCurrent()
         assertEquals(24 * 3_600, viewModel.status.value.fingerprintPeriodSeconds)
         assertNull(viewModel.state.value.error)
+
+        for (multiDay in listOf(2 * 24 * 3_600, 3 * 24 * 3_600)) {
+            viewModel.setFingerprintPeriod(multiDay)
+            runCurrent()
+            assertEquals(multiDay, viewModel.status.value.fingerprintPeriodSeconds)
+            assertEquals(multiDay, LockConfigStore(files.lockConfig).read()!!.fingerprintPeriodSeconds)
+            assertNull(viewModel.state.value.error)
+        }
     }
 
     @Test
@@ -394,6 +411,71 @@ class SecurityViewModelTest {
     }
 
     @Test
+    fun lockAndRequirePassphraseLocksAtOnceAndExpiresTheFingerprintPeriodUntilThePassphrase() = runTest(dispatcher) {
+        biometric = BiometricStatus.AVAILABLE
+        unlockedApp()
+        assertTrue(lock.acceptFingerprintOffer())
+        lock.onBiometricSucceeded(promptCipher)
+        runCurrent()
+        viewModel.setFingerprintPeriod(3 * 24 * 3_600)
+        runCurrent()
+        assertTrue(viewModel.status.value.biometricEnabled)
+        assertFalse(viewModel.status.value.fingerprintPeriodOver)
+
+        promptCipher = null
+        viewModel.lockAndRequirePassphrase()
+        assertTrue(lock.state.value is LockState.Locked)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        runCurrent()
+        assertNull(LockConfigStore(files.lockConfig).read()!!.fingerprintPeriodStart)
+        assertTrue(lock.status.value.biometricEnabled)
+        lock.requestBiometricUnlock()
+        runCurrent()
+        assertNull("no fingerprint prompt may open", promptCipher)
+
+        lock.unlockWithPassphrase(passphrase.toCharArray())
+        runCurrent()
+        assertTrue(lock.state.value is LockState.Unlocked)
+        assertFalse(lock.status.value.fingerprintPeriodOver)
+        assertTrue(LockConfigStore(files.lockConfig).read()!!.fingerprintPeriodStart != null)
+    }
+
+    /**
+     * Regression for Defect 3: changing a security setting (`setFingerprintPeriod`) immediately
+     * followed by `lockAndRequirePassphrase()` without waiting for the in-flight `AppLock.op` must
+     * never let `op`'s `finally { publishStatus(m) }` flash `fingerprintPeriodOver = false`.
+     */
+    @Test
+    fun settingFingerprintPeriodRightBeforeLockAndRequirePassphraseNeverFlashesFingerprintUnlock() = runTest(dispatcher) {
+        biometric = BiometricStatus.AVAILABLE
+        unlockedApp()
+        assertTrue(lock.acceptFingerprintOffer())
+        lock.onBiometricSucceeded(promptCipher)
+        runCurrent()
+        assertFalse(viewModel.status.value.fingerprintPeriodOver)
+
+        val observedPeriodOver = mutableListOf<Boolean>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            lock.status.collect { observedPeriodOver += it.fingerprintPeriodOver }
+        }
+
+        // Queue setFingerprintPeriod(259_200) AND immediately call lockAndRequirePassphrase() with NO intermediate runCurrent().
+        viewModel.setFingerprintPeriod(3 * 24 * 3_600)
+        observedPeriodOver.clear()
+        viewModel.lockAndRequirePassphrase()
+        assertTrue(lock.state.value is LockState.Locked)
+        assertTrue("immediately true on main thread", lock.status.value.fingerprintPeriodOver)
+
+        runCurrent()
+        job.cancel()
+        assertTrue("status never flashed fingerprintPeriodOver = false: $observedPeriodOver", observedPeriodOver.isNotEmpty() && observedPeriodOver.all { it })
+        val stored = LockConfigStore(files.lockConfig).read()!!
+        assertEquals(259_200, stored.fingerprintPeriodSeconds)
+        assertNull(stored.fingerprintPeriodStart)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+    }
+
+    @Test
     fun resetGoesThroughTheTypedConfirmationAndThenTheLockDoesIt() = runTest(dispatcher) {
         unlockedApp()
         viewModel.confirmReset() // Not without the dialog having been opened.
@@ -415,7 +497,7 @@ class SecurityViewModelTest {
     }
 
     /**
-     * "Delete messages after": a longer limit applies at once; a shorter one, or any limit after
+     * "Delete chats after": a longer limit applies at once; a shorter one, or any limit after
      * Never, asks first and changes nothing until confirmed. Both the setting and the readable
      * copy in the lock configuration follow; a copy that cannot be written changes neither.
      * Catches a shortening without confirmation, a confirmation that does not apply, and a
@@ -424,42 +506,45 @@ class SecurityViewModelTest {
     @Test
     fun aLimitThatDeletesNowIsConfirmedFirstAndOneThatDoesNotIsAppliedAtOnce() = runTest(dispatcher) {
         unlockedApp()
-        fun copy() = LockConfigStore(files.lockConfig).read()!!.messageLifetimeDays
-        assertEquals(7, viewModel.messageLifetimeDays.value)
+        fun copy() = LockConfigStore(files.lockConfig).read()!!.messageLifetimeHours
+        assertEquals(168, viewModel.messageLifetimeHours.value)
 
-        viewModel.selectMessageLifetime(30)
+        viewModel.selectMessageLifetime(720)
         runCurrent()
         assertNull("a longer limit deletes nothing now and asks nothing", viewModel.state.value.dialog)
-        assertEquals(30, viewModel.messageLifetimeDays.value)
-        assertEquals(listOf(30), lifetimeSetting.changes)
-        assertEquals(30, copy())
+        assertEquals(720, viewModel.messageLifetimeHours.value)
+        assertEquals(listOf(720), lifetimeSetting.changes)
+        assertEquals(720, copy())
 
-        viewModel.selectMessageLifetime(1)
-        runCurrent()
-        assertEquals(SecurityDialog.ShortenMessageLifetime(1), viewModel.state.value.dialog)
-        assertEquals("nothing changes before it is confirmed", 30, viewModel.messageLifetimeDays.value)
-        viewModel.dismissDialog()
-        runCurrent()
-        assertEquals(listOf(30), lifetimeSetting.changes)
-        assertEquals(30, copy())
+        // Shortening through 3 days (72h), 24 hours (24h), 12 hours (12h), and 1 hour (1h) requires confirmation.
+        for (shorter in listOf(72, 24, 12, 1)) {
+            val previous = viewModel.messageLifetimeHours.value
+            viewModel.selectMessageLifetime(shorter)
+            runCurrent()
+            assertEquals(SecurityDialog.ShortenMessageLifetime(shorter), viewModel.state.value.dialog)
+            assertEquals("nothing changes before it is confirmed", previous, viewModel.messageLifetimeHours.value)
+            viewModel.dismissDialog()
+            runCurrent()
+            assertEquals(previous, copy())
 
-        viewModel.selectMessageLifetime(1)
-        viewModel.confirmMessageLifetime()
-        runCurrent()
-        assertNull(viewModel.state.value.dialog)
-        assertEquals(1, viewModel.messageLifetimeDays.value)
-        assertEquals(listOf(30, 1), lifetimeSetting.changes)
-        assertEquals(1, copy())
+            viewModel.selectMessageLifetime(shorter)
+            viewModel.confirmMessageLifetime()
+            runCurrent()
+            assertNull(viewModel.state.value.dialog)
+            assertEquals(shorter, viewModel.messageLifetimeHours.value)
+            assertEquals(shorter, copy())
+        }
+        assertEquals(listOf(720, 72, 24, 12, 1), lifetimeSetting.changes)
 
         viewModel.selectMessageLifetime(0)
         runCurrent()
         assertNull("Never deletes nothing", viewModel.state.value.dialog)
         assertEquals(0, copy())
-        viewModel.selectMessageLifetime(90)
+        viewModel.selectMessageLifetime(2160)
         runCurrent()
-        assertEquals("any limit after Never deletes now", SecurityDialog.ShortenMessageLifetime(90), viewModel.state.value.dialog)
+        assertEquals("any limit after Never deletes now", SecurityDialog.ShortenMessageLifetime(2160), viewModel.state.value.dialog)
         viewModel.selectMessageLifetime(2)
-        assertEquals("not a choice", SecurityDialog.ShortenMessageLifetime(90), viewModel.state.value.dialog)
+        assertEquals("not a choice", SecurityDialog.ShortenMessageLifetime(2160), viewModel.state.value.dialog)
 
         val changes = lifetimeSetting.changes.size
         files.securityDir.setWritable(false)
@@ -470,7 +555,7 @@ class SecurityViewModelTest {
             files.securityDir.setWritable(true)
         }
         assertEquals(SecurityError.FAILED, viewModel.state.value.error)
-        assertEquals(0, viewModel.messageLifetimeDays.value)
+        assertEquals(0, viewModel.messageLifetimeHours.value)
         assertEquals("the setting is not changed either", changes, lifetimeSetting.changes.size)
         assertEquals(0, copy())
     }
@@ -495,5 +580,59 @@ class SecurityViewModelTest {
         }
         assertEquals(SecurityError.FAILED, viewModel.state.value.error)
         assertFalse(viewModel.status.value.backgroundMaintenance)
+    }
+
+    @Test
+    fun pinnedLifetimeShorteningFromUntilUnpinnedToNinetyDaysAsksFirstAndWideningAppliesAtOnce() = runTest(dispatcher) {
+        unlockedApp()
+        fun pinnedCopy() = LockConfigStore(files.lockConfig).read()!!.pinnedLifetimeHours
+        assertEquals(0, viewModel.pinnedLifetimeHours.value)
+        assertEquals(0, pinnedCopy())
+
+        // Until unpinned (0) -> 90 days (2160) deletes older pinned chats now, so it asks for confirmation.
+        viewModel.selectPinnedLifetime(2160)
+        runCurrent()
+        assertEquals(SecurityDialog.ShortenPinnedLifetime(2160), viewModel.state.value.dialog)
+        assertEquals(0, viewModel.pinnedLifetimeHours.value)
+        assertEquals(0, pinnedCopy())
+
+        viewModel.dismissDialog()
+        assertNull(viewModel.state.value.dialog)
+        assertEquals(0, pinnedCopy())
+
+        viewModel.selectPinnedLifetime(2160)
+        viewModel.confirmPinnedLifetime()
+        runCurrent()
+        assertNull(viewModel.state.value.dialog)
+        assertEquals(2160, viewModel.pinnedLifetimeHours.value)
+        assertEquals(listOf(2160), lifetimeSetting.pinnedChanges)
+        assertEquals(2160, pinnedCopy())
+
+        // Invalid choice is ignored.
+        viewModel.selectPinnedLifetime(168)
+        runCurrent()
+        assertEquals(2160, viewModel.pinnedLifetimeHours.value)
+
+        // Widening 90 days (2160) -> Until unpinned (0) deletes nothing now and applies immediately without a dialog.
+        viewModel.selectPinnedLifetime(0)
+        runCurrent()
+        assertNull(viewModel.state.value.dialog)
+        assertEquals(0, viewModel.pinnedLifetimeHours.value)
+        assertEquals(listOf(2160, 0), lifetimeSetting.pinnedChanges)
+        assertEquals(0, pinnedCopy())
+
+        // When lock.json cannot be written, neither the picker nor the session setting changes.
+        viewModel.selectPinnedLifetime(2160)
+        files.securityDir.setWritable(false)
+        try {
+            viewModel.confirmPinnedLifetime()
+            runCurrent()
+        } finally {
+            files.securityDir.setWritable(true)
+        }
+        assertEquals(SecurityError.FAILED, viewModel.state.value.error)
+        assertEquals(0, viewModel.pinnedLifetimeHours.value)
+        assertEquals(listOf(2160, 0), lifetimeSetting.pinnedChanges)
+        assertEquals(0, pinnedCopy())
     }
 }

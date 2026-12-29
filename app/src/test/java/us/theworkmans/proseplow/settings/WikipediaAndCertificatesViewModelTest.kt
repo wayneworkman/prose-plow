@@ -360,4 +360,103 @@ class WikipediaAndCertificatesViewModelTest {
         assertEquals(2, probedUrls.size)
         assertEquals(WikipediaProbeStatus.Passed(e3, "Alphabet", "Alphabet"), probeVm.status.value)
     }
+
+    @Test
+    fun `Wikipedia panel coordinates per-model toggles, empty-model builds, Trusted certificates count and Settings summary`() = runTest {
+        val writer = makeWriter()
+        val settingsStore = SettingsStore.open(
+            SealedFile(layout.settings, DataLayout.SETTINGS_PURPOSE, cipher, layout.kept, "settings"),
+            writer,
+        )
+        val certStore = TrustedCertificateStore.open(
+            SealedFile(layout.trustedCertificates, DataLayout.TRUSTED_CERTIFICATES_PURPOSE, cipher, layout.kept, "trusted-certs"),
+            writer,
+        )
+        val certDer = generateCert("CN=192.168.1.99", "ip:192.168.1.99", "-1d", 30)
+
+        val qwen = ModelCatalog.QWEN35_0_8B
+        val secondToolModel = qwen.copy(id = "qwen3.5-extra", displayName = "Qwen3.5 Extra")
+        val peacebell = ModelCatalog.PEACEBELL_V1_291M
+        val offeredModels = listOf(qwen, peacebell, secondToolModel)
+
+        val settingsVm = SettingsViewModel(settingsStore, offeredModels)
+        val wikipediaVm = SettingsViewModel(settingsStore, offeredModels)
+        val noModelsVm = SettingsViewModel(settingsStore, emptyList())
+        assertEquals(listOf(qwen, secondToolModel), wikipediaVm.toolCapableModels)
+        assertTrue(noModelsVm.toolCapableModels.isEmpty())
+
+        val factory = WikipediaTransportFactory { target ->
+            WikipediaTransport { params ->
+                val pinned = certStore.certificates.value.any { it.host == target.host && it.port == target.effectivePort }
+                if (target.isHttps && !pinned) {
+                    throw javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found.")
+                }
+                when (params["action"]) {
+                    "query" -> """{"query":{"search":[{"title":"Alphabet","snippet":"Letters"}]}}"""
+                    "parse" -> """{"parse":{"title":"Alphabet","displaytitle":"Alphabet","revid":1,"text":"<div class=\"mw-parser-output\"><p>Letters.</p></div>"}}"""
+                    else -> error("unexpected")
+                }
+            }
+        }
+        val probeVm = WikipediaEndpointProbeViewModel(
+            settings = settingsStore,
+            trustedCertificates = certStore,
+            transportFactory = factory,
+            probeQuery = "Alphabet",
+            probeSearchLimit = 1,
+            debounceMillis = 0L,
+        )
+        val now = 1_700_000_000_000L
+        val certsVm = TrustedCertificatesViewModel(certStore, CertificateFetcher { certDer }, Clock { now })
+        advanceUntilIdle()
+
+        // Configure custom HTTPS endpoint in the Wikipedia panel before trusting its certificate.
+        wikipediaVm.onWikipediaEndpointChange("https://192.168.1.99:8443")
+        advanceUntilIdle()
+        assertEquals(0, certStore.certificates.value.size)
+        assertEquals(
+            SettingsViewModel.WikipediaSummary(
+                endpointUrl = "https://192.168.1.99:8443",
+                enabledModelCount = 0,
+                probe = SettingsViewModel.WikipediaProbeSummary.FAILED,
+            ),
+            settingsVm.wikipediaSummary(settingsVm.stored.value, probeVm.status.value),
+        )
+
+        // Toggle both tool-capable models on from the Wikipedia panel (non-tool models are ignored).
+        wikipediaVm.onWikipediaSwitchTap(peacebell.id, true)
+        assertFalse(settingsVm.stored.value.tools(peacebell.id).wikipedia)
+
+        wikipediaVm.onWikipediaSwitchTap(qwen.id, true)
+        assertEquals(1, settingsVm.wikipediaSummary(settingsVm.stored.value, probeVm.status.value).enabledModelCount)
+        assertEquals(0, noModelsVm.wikipediaSummary(noModelsVm.stored.value, probeVm.status.value).enabledModelCount)
+
+        wikipediaVm.onWikipediaSwitchTap(secondToolModel.id, true)
+        assertEquals(2, settingsVm.wikipediaSummary(settingsVm.stored.value, probeVm.status.value).enabledModelCount)
+
+        // Navigate to Trusted certificates, fetch and trust the self-signed certificate -> count becomes 1 and probe turns CONNECTED.
+        certsVm.onAddressChange("https://192.168.1.99:8443")
+        certsVm.fetchCertificate()
+        advanceUntilIdle()
+        assertNotNull(certsVm.state.value.inspected)
+        certsVm.trustInspected()
+        advanceUntilIdle()
+
+        assertEquals(1, certStore.certificates.value.size)
+        assertEquals(
+            SettingsViewModel.WikipediaSummary(
+                endpointUrl = "https://192.168.1.99:8443",
+                enabledModelCount = 2,
+                probe = SettingsViewModel.WikipediaProbeSummary.CONNECTED,
+            ),
+            settingsVm.wikipediaSummary(settingsVm.stored.value, probeVm.status.value),
+        )
+
+        // Editing contact email from the Wikipedia panel opens Editing mode and stores history.
+        wikipediaVm.openWikipediaEmailEditor()
+        assertEquals(SettingsViewModel.WikipediaEmailPrompt.Editing, wikipediaVm.wikipediaEmailPrompt.value)
+        assertTrue(wikipediaVm.saveWikipediaEmail("Wiki@Example.com"))
+        assertNull(wikipediaVm.wikipediaEmailPrompt.value)
+        assertEquals("Wiki@Example.com", settingsVm.stored.value.wikipediaEmail)
+    }
 }

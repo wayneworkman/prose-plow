@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import us.theworkmans.proseplow.core.model.ModelCatalog
+import us.theworkmans.proseplow.core.speech.SpeechModels
 import us.theworkmans.proseplow.settings.ThirdPartyNoticesText
 import java.io.File
 
@@ -27,7 +28,7 @@ import java.io.File
  *
  * A test of this class that fails after a version was changed is not asking for the number in
  * the list to be changed with it. It is asking for the notices of the new version to be read
- * first: README.md, "Licence and third-party notices", says where.
+ * first: docs/development.md, "Licence and third-party notices", says where.
  */
 class ThirdPartyNoticesTest {
 
@@ -94,12 +95,15 @@ class ThirdPartyNoticesTest {
     fun theModelsOfTheNoticesAreExactlyTheModelsABuildCanContain() {
         val manifest = Json.parseToJsonElement(File(repository, "models/manifest.json").readText()).jsonObject
         val bundled = manifest.getValue("models").jsonArray.map { it.jsonObject }
-            .filter { it.string("status") == "ready" && it.string("purpose") == "bundled" }
+            .filter { it.string("status") == "ready" && it.string("purpose") in setOf("bundled", "bundled-speech") }
         assertTrue("the manifest lists bundled models", bundled.isNotEmpty())
         val listed = components.filter { it.string("kind") == "model" }
 
         assertEquals(bundled.map { it.string("id") }.sorted(), listed.map { it.string("model_id") }.sorted())
-        assertEquals(ModelCatalog.bundled.map { it.id }.sorted(), listed.map { it.string("model_id") }.sorted())
+        assertEquals(
+            (ModelCatalog.bundled.map { it.id } + SpeechModels.all.map { it.id }).sorted(),
+            listed.map { it.string("model_id") }.sorted(),
+        )
 
         for (model in bundled) {
             val id = model.string("id")
@@ -107,8 +111,14 @@ class ThirdPartyNoticesTest {
             assertEquals(id, model.string("repository"), entry.string("repository"))
             assertEquals(id, model.string("revision"), entry.string("revision"))
             assertTrue("$id: the version names the repository and the revision", entry.string("version").let { model.string("repository") in it && model.string("revision") in it })
-            assertEquals("$id: the licence the About screen shows", checkNotNull(ModelCatalog.find(id)).licence, entry.string("licence"))
-            assertEquals("$id: the repository the About screen shows", checkNotNull(ModelCatalog.find(id)).sourceRepository, entry.string("repository"))
+            if (model.string("purpose") == "bundled-speech") {
+                val speechSpec = checkNotNull(SpeechModels.find(id)) { "$id is missing from SpeechModels" }
+                assertEquals("$id: the licence the About screen shows", speechSpec.licence, entry.string("licence"))
+                assertEquals("$id: the repository the About screen shows", speechSpec.sourceRepository, entry.string("repository"))
+            } else {
+                assertEquals("$id: the licence the About screen shows", checkNotNull(ModelCatalog.find(id)).licence, entry.string("licence"))
+                assertEquals("$id: the repository the About screen shows", checkNotNull(ModelCatalog.find(id)).sourceRepository, entry.string("repository"))
+            }
             // A converted file is a changed file, and both licences of the models ask for that to be said.
             assertTrue("$id: the statement of changes names the pinned conversion", model.string("output_sha256") in entry.string("changes"))
             assertTrue("$id: the statement of changes is in the text", words(entry.string("changes")) in shown)

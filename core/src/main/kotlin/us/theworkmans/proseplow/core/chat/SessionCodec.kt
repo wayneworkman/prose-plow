@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
 
 /**
@@ -114,6 +115,7 @@ object SessionCodec {
             draft = stored.string("draft").orEmpty(),
             messages = messages,
             error = error,
+            pinned = stored.boolean("pinned") ?: false,
         )
         return Decoded.Readable(session, version, skippedMessages = skipped, errorDropped = storedError != null && error == null)
     }
@@ -128,4 +130,6 @@ object SessionCodec {
     private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+
+    private fun JsonObject.boolean(key: String): Boolean? = (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
 }

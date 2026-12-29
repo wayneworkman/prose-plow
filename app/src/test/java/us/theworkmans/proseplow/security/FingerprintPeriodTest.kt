@@ -39,12 +39,32 @@ class FingerprintPeriodTest {
     /** Catches a period measured in the wrong unit, or one that ignores the chosen length. */
     @Test
     fun everyChoiceEndsExactlyAtItsOwnLength() {
-        assertEquals(listOf(900, 3_600, 28_800, 86_400), LockConfig.FINGERPRINT_PERIOD_CHOICES_SECONDS)
+        assertEquals(listOf(900, 3_600, 28_800, 86_400, 172_800, 259_200), LockConfig.FINGERPRINT_PERIOD_CHOICES_SECONDS)
         assertEquals("one hour by default", 3_600, LockConfig.DEFAULT_FINGERPRINT_PERIOD_SECONDS)
         for (seconds in LockConfig.FINGERPRINT_PERIOD_CHOICES_SECONDS) {
             assertTrue("$seconds s, last millisecond", allows(start.elapsedMillis + seconds * 1000L - 1, periodSeconds = seconds))
             assertFalse("$seconds s, at the end", allows(start.elapsedMillis + seconds * 1000L, periodSeconds = seconds))
         }
+    }
+
+    /** Catches integer overflow or reboot bypass across the 2-day (48 h) and 3-day (72 h) options. */
+    @Test
+    fun twoDayAndThreeDayPeriodsSpanMultiDayBoundariesAndEndOnReboot() {
+        val twoDaysSeconds = 172_800
+        val twoDaysMillis = 172_800_000L
+        assertTrue(allows(start.elapsedMillis + 86_400_000L, periodSeconds = twoDaysSeconds))
+        assertTrue(allows(start.elapsedMillis + twoDaysMillis - 1, periodSeconds = twoDaysSeconds))
+        assertFalse(allows(start.elapsedMillis + twoDaysMillis, periodSeconds = twoDaysSeconds))
+        assertFalse(allows(start.elapsedMillis + 1_000L, bootCount = 13, periodSeconds = twoDaysSeconds))
+        assertFalse(allows(5_000L, bootCount = 13, periodSeconds = twoDaysSeconds))
+
+        val threeDaysSeconds = 259_200
+        val threeDaysMillis = 259_200_000L
+        assertTrue(allows(start.elapsedMillis + twoDaysMillis, periodSeconds = threeDaysSeconds))
+        assertTrue(allows(start.elapsedMillis + threeDaysMillis - 1, periodSeconds = threeDaysSeconds))
+        assertFalse(allows(start.elapsedMillis + threeDaysMillis, periodSeconds = threeDaysSeconds))
+        assertFalse(allows(start.elapsedMillis + 1_000L, bootCount = 13, periodSeconds = threeDaysSeconds))
+        assertFalse(allows(5_000L, bootCount = 13, periodSeconds = threeDaysSeconds))
     }
 
     /**

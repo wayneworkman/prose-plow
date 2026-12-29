@@ -65,8 +65,8 @@ android {
         //   versionCode = major * 10000 + minor * 100 + patch   (0.1.0 is 100, 1.2.3 is 10203)
         // with minor and patch at most 99. Change both together: the check below the android block
         // fails the build when they disagree.
-        versionCode = 300
-        versionName = "0.3.0"
+        versionCode = 400
+        versionName = "0.4.0"
 
         // The app is arm64 only. This also drops the other ABIs of the native libraries that
         // AndroidX bundles (libandroidx.graphics.path.so), which would otherwise be packaged.
@@ -167,13 +167,18 @@ kotlin {
  * Fails when a variant's merged manifest requests or declares a permission that is not in
  * [allowed]; the permissions it found are written to [report].
  *
- * The app's own manifest asks for seven permissions: four for finishing an answer out of sight (a
- * foreground service of the special-use type, notifications and a wake lock), one that keeps the
- * background maintenance job across restarts of the phone, `INTERNET` for the optional Wikipedia
- * tool and user-initiated TLS certificate inspection, and `ACCESS_LOCAL_NETWORK` so Android 17 can
- * reach a user-configured LAN MediaWiki endpoint when granted; the allow-list is those seven, the
- * two the fingerprint library adds and the one the support library declares for the app's own
- * receivers: ten entries. The attribute
+ * The app's own manifest asks for nine permissions: four for finishing an answer or
+ * countdown/scheduled wakeup out of sight (a foreground service of the special-use type,
+ * notifications and a wake lock), one that keeps the background maintenance job and re-registers
+ * armed countdown timer and recurring schedule alarms across restarts of the phone,
+ * `SCHEDULE_EXACT_ALARM` for punctual countdown timer and recurring schedule wakeups (with
+ * clean fallback to inexact `setAndAllowWhileIdle` alarms when unavailable or blocked), `INTERNET`
+ * for the optional Wikipedia, Brave Search and Web fetch tools and user-initiated TLS certificate
+ * inspection, `ACCESS_LOCAL_NETWORK` so Android 17 can reach a user-configured LAN MediaWiki,
+ * certificate or Web fetch endpoint when granted, and `RECORD_AUDIO` confined to in-memory
+ * on-device voice input in `VoiceInputController`; the allow-list is those nine, the two the
+ * fingerprint library adds and the one the support library declares for the app's own receivers:
+ * twelve entries. The attribute
  * `android:permission` of a component is not checked here: it is what the app requires of others
  * (the job service requires the system's `BIND_JOB_SERVICE`), not what it asks for. Every dependency's manifest is merged into the app's and can add one unnoticed, so it
  * is the merged result, the manifest that is packaged, that is checked.
@@ -319,7 +324,7 @@ abstract class GenerateThirdPartyNotices : DefaultTask() {
                     "   licence. A licence the app does not have yet also needs its text in app/notices/licences/ and in part 2.\n" +
                     "3. An artifact that is only in the second list is gone. Remove its entry and its mention in part 1.\n" +
                     "Then run ./gradlew :app:testDebugUnitTest --tests \"*ThirdPartyNoticesTest\", which holds the text to the list.\n" +
-                    "README.md, \"Licence and third-party notices\", says more.",
+                    "docs/development.md, \"Licence and third-party notices\", says more.",
             )
         }
         raw.mkdirs()
@@ -334,16 +339,21 @@ abstract class GenerateThirdPartyNotices : DefaultTask() {
 
 androidComponents {
     // Every permission a merged manifest may contain. The app itself declares the four that let an
-    // answer be finished while it is not on screen: the foreground service and its type, the
-    // notifications, and the wake lock; RECEIVE_BOOT_COMPLETED, which keeps the background
-    // maintenance job scheduled across restarts; INTERNET, used solely by WikipediaHttpClient
-    // when a model's Wikipedia tool is turned on (confined to the configured MediaWiki endpoint,
-    // defaulting to https://en.wikipedia.org) or when inspecting a TLS certificate in Settings;
-    // and ACCESS_LOCAL_NETWORK, requested at run time on Android 17 only when reaching a LAN
-    // MediaWiki endpoint or certificate. USE_BIOMETRIC and USE_FINGERPRINT are merged in by
-    // androidx.biometric. androidx.core declares and requests the app's own signature-level
-    // DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION, added per variant below because it carries the
-    // application id. Anything else fails the build.
+    // answer or countdown/scheduled wakeup be finished while it is not on screen: the foreground
+    // service and its type, the notifications, and the wake lock; RECEIVE_BOOT_COMPLETED, which
+    // keeps the background maintenance job and armed countdown timer and recurring schedule wakeup
+    // alarms scheduled across restarts; SCHEDULE_EXACT_ALARM, which wakes countdown timers and
+    // recurring schedules on time with graceful inexact fallback;
+    // INTERNET, used solely by WikipediaHttpClient (when a model's Wikipedia tool is turned on or
+    // when inspecting a TLS certificate), BraveSearchHttpClient (pinned to
+    // https://api.search.brave.com when Brave Search is turned on and approved by the user, or when
+    // testing the API key in Settings) and WebFetchHttpClient (when Web fetch is turned on and the
+    // URL is permitted or approved); ACCESS_LOCAL_NETWORK, requested at run time on Android 17 only
+    // when reaching a LAN MediaWiki, certificate or Web fetch server; and RECORD_AUDIO, requested
+    // only for in-memory voice input in VoiceInputController. USE_BIOMETRIC and USE_FINGERPRINT are
+    // merged in by androidx.biometric. androidx.core declares and requests the app's own
+    // signature-level DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION, added per variant below because it
+    // carries the application id. Anything else fails the build.
     val allowedPermissions = setOf(
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
@@ -352,6 +362,8 @@ androidComponents {
         "android.permission.RECEIVE_BOOT_COMPLETED",
         "android.permission.INTERNET",
         "android.permission.ACCESS_LOCAL_NETWORK",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.SCHEDULE_EXACT_ALARM",
         "android.permission.USE_BIOMETRIC",
         "android.permission.USE_FINGERPRINT",
     )
@@ -469,7 +481,7 @@ abstract class SignApk @Inject constructor(private val exec: ExecOperations) : D
             throw GradleException(
                 "No signing key at $keystore. A release APK is signed with your own key; create it once with\n\n" +
                     "    tools/signing-key.sh\n\n" +
-                    "and back it up together with its password (README.md, \"Create your signing key\"). A key kept elsewhere is " +
+                    "and back it up together with its password (docs/building.md, \"Create your signing key\"). A key kept elsewhere is " +
                     "named with -Pproseplow.keystore=<file> or PROSEPLOW_KEYSTORE (a relative path is taken from the repository's root).",
             )
         }
@@ -568,7 +580,7 @@ abstract class SignApk @Inject constructor(private val exec: ExecOperations) : D
             "No password for the signing key $keystore: $PASSWORD_VARIABLE is not set, and the login keyring holds none " +
                 "(or there is no keyring here). Give it for this build without leaving it in your shell's history:\n\n" +
                 "    read -rs $PASSWORD_VARIABLE && export $PASSWORD_VARIABLE\n\n" +
-                "and run the build again (README.md, \"Build a release APK\").",
+                "and run the build again (docs/building.md, \"Build a release APK\").",
         )
     }
 

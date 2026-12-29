@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Creates your APK signing key, once, and afterwards only shows its fingerprint.
+# Creates your APK signing key, once, and afterwards only shows its fingerprint
+# (see docs/building.md, "Create your signing key").
 #
 # The key is a PKCS12 keystore outside the repository (mode 600), by default
 # ~/.config/proseplow/proseplow-release.p12; PROSEPLOW_KEYSTORE names another file (a relative

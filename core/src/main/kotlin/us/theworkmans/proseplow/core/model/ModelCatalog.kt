@@ -194,7 +194,8 @@ object ModelCatalog {
     )
 
     /**
-     * Glint-Research Shard-2: a 49.4M-parameter base model that continues text and can take back
+     * Shard-2 (originally Glint-Research/Shard-2, preserved at CompactAI/Shard2): a 49.4M-parameter
+     * base model that continues text and can take back
      * what it has just written. It is not a chat model: it has no template, no roles and no
      * system prompt.
      * - Sampling: the defaults of the model's reference script `infer.py`, `--temperature 0.9`
@@ -215,8 +216,8 @@ object ModelCatalog {
      *   nowhere else: the model's repository has no licence file and no copyright notice. The
      *   model was left out of the bundle for that reason until the card's declaration was
      *   accepted as its licence (FEATURES.md, DEC-57); the third-party
-     *   notices carry the MIT text attributed to the publisher, Glint-Research, and name the
-     *   revision where the declaration is made.
+     *   notices carry the MIT text attributed to the original publisher, Glint-Research
+     *   (preserved by CompactAI), and name the revision where the declaration is made.
      * - Reading times: not measured, so the context does not grow by itself (it starts at its
      *   largest anyway) and a memory is saved only once the engine has seen how fast this
      *   phone reads the model (see the engine's `readingTimes`).
@@ -233,7 +234,7 @@ object ModelCatalog {
         stopTokenIds = listOf(1, 2),
         deletionTokenId = 4096,
         supportsSystemPrompt = false,
-        sourceRepository = "Glint-Research/Shard-2",
+        sourceRepository = "CompactAI/Shard2",
         // Its card calls 4,096 the trained context; the file itself would allow 8,192. The smaller counts.
         maxContextLength = 4096,
         contextBytesPerToken = 40_960,

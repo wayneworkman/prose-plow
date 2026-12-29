@@ -1,6 +1,7 @@
 package us.theworkmans.proseplow.security
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -28,7 +29,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.ArrayDeque
 import javax.crypto.Cipher
+import kotlin.coroutines.CoroutineContext
 
 /**
  * The lock as the app sees it, on virtual time: one test dispatcher stands for both the main
@@ -62,13 +65,13 @@ class AppLockTest {
     /** Every run of the locked clean-up: the readable limit and the trusted time it was given. */
     private val sweeps = mutableListOf<Pair<Int, Long>>()
 
-    /** What the lock told the job scheduler, in order: true to schedule, false to cancel. */
-    private val scheduled = mutableListOf<Boolean>()
+    /** What the lock told the job scheduler, in order: (enabled, lifetimeHours). */
+    private val scheduled = mutableListOf<Pair<Boolean, Int>>()
 
-    /** The readable copy of how long messages are kept that the lock handed to each session it opened. */
+    /** The readable copy of how long chats are kept that the lock handed to each session it opened. */
     private val copiesHandedIn = mutableListOf<Int>()
 
-    /** What the sessions opened from now on say their setting of how long messages are kept is. */
+    /** What the sessions opened from now on say their setting of how long chats are kept is. */
     private var sessionLifetime: Int? = null
 
     /** The readable copy of the switch that keeps the model's memory that the lock handed to each session it opened. */
@@ -118,7 +121,7 @@ class AppLockTest {
     private class FakeSession(
         val cipher: BlobCipher,
         private val log: MutableList<String>,
-        override val messageLifetimeDays: Int? = null,
+        override val messageLifetimeHours: Int? = null,
         override val keepModelMemorySetting: Boolean? = null,
     ) : UnlockedSession {
         var screensCleared = 0
@@ -216,7 +219,12 @@ class AppLockTest {
      * with it and reaches the screen, as the app really starts; without one, nothing is ever on
      * screen for this lock. [termsVersion]: the version of the terms the lock asks for (0: none).
      */
-    private fun TestScope.startApp(visible: Boolean = false, termsVersion: Int = 0, beforeAnythingRuns: () -> Unit = {}): AppLock<FakeSession> {
+    private fun TestScope.startApp(
+        visible: Boolean = false,
+        termsVersion: Int = 0,
+        io: CoroutineDispatcher = dispatcher,
+        beforeAnythingRuns: () -> Unit = {},
+    ): AppLock<FakeSession> {
         processEnds = 0
         logAtProcessEnd = null
         vault.onUse = ::insideTheManager
@@ -259,7 +267,7 @@ class AppLockTest {
             clock = clock,
             openSession = { cipher, copies ->
                 openFails?.let { throw it }
-                copiesHandedIn += copies.messageLifetimeDays
+                copiesHandedIn += copies.messageLifetimeHours
                 keepCopiesHandedIn += copies.keepModelMemory
                 FakeSession(cipher, log, sessionLifetime, sessionKeep).also {
                     it.keepsWhenUnattended = sessionKeepsWhenUnattended
@@ -269,7 +277,7 @@ class AppLockTest {
             biometricStatus = { biometric },
             screenshots = ScreenshotAllowance(clock, screenWatch, dispatcher),
             mainDispatcher = dispatcher,
-            ioDispatcher = dispatcher,
+            ioDispatcher = io,
             processEnder = {
                 if (processEnds++ == 0) logAtProcessEnd = log.toList()
             },
@@ -285,7 +293,7 @@ class AppLockTest {
                 }
             },
             canFinishOutOfSight = { keepAliveRunning },
-            maintenanceScheduling = { enabled -> scheduled += enabled },
+            maintenanceScheduling = { enabled, lifetimeHours -> scheduled += enabled to lifetimeHours },
             expiredData = { lifetime, now ->
                 insideTheManager()
                 log += "expired data swept"
@@ -1206,6 +1214,311 @@ class AppLockTest {
         assertFalse(lock.status.value.fingerprintPeriodOver)
         unlockByFingerprint(launcher)
         assertTrue(lock.state.value is LockState.Unlocked)
+    }
+
+    /**
+     * The 2-day (48 h) and 3-day (72 h) choices keep fingerprint unlock working across timed
+     * auto-lock up to their exact limits, and still require the passphrase at the limit or after a
+     * restart.
+     */
+    @Test
+    fun twoDayAndThreeDayFingerprintPeriodsPreserveTimedAutoLockAndEndOnReboot() = runTest(dispatcher) {
+        val launcher = FakeLauncher()
+        setUpWithFingerprint(launcher)
+
+        for (seconds in listOf(172_800, 259_200)) {
+            lock.setFingerprintPeriod(seconds)
+            assertEquals(seconds, lock.status.value.fingerprintPeriodSeconds)
+            lock.onBackground()
+            pass(60_000)
+            assertTrue(lock.state.value is LockState.Locked)
+            val lockedAt = clock.elapsed
+            assertEquals(FingerprintPeriodStart(lockedAt, 1), storedStart())
+
+            pass(seconds * 1000L - 1)
+            lock.onForeground()
+            runCurrent()
+            assertFalse("$seconds s: still active a millisecond before the limit", lock.status.value.fingerprintPeriodOver)
+            unlockByFingerprint(launcher)
+            assertTrue(lock.state.value is LockState.Unlocked)
+        }
+
+        // At the exact 3-day limit, fingerprint unlock is over until the passphrase is entered.
+        lock.onBackground()
+        pass(60_000)
+        pass(259_200_000L)
+        startApp()
+        lock.attach(launcher)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        val shownBefore = launcher.shown
+        lock.autoPromptBiometric((lock.state.value as LockState.Locked).generation)
+        runCurrent()
+        assertEquals(shownBefore, launcher.shown)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+        enter(passphrase)
+        assertTrue(lock.state.value is LockState.Unlocked)
+
+        // And a restart ends a 3-day period at once, however little time has passed.
+        lock.lock()
+        runCurrent()
+        clock.reboot(upMillis = clock.elapsed + 1_000)
+        startApp()
+        lock.attach(launcher)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+    }
+
+    /**
+     * "Lock & require passphrase" locks immediately as "Lock now" does (stopping any active reply,
+     * starting no lease, skipping model-memory save and wiping the data key) and clears the
+     * recorded start of the fingerprint period (even when a 3-day period had just begun, or while
+     * a lease was running), so the lock screen requires the passphrase at once; a subsequent
+     * passphrase unlock starts a fresh period and restores fingerprint unlock.
+     */
+    @Test
+    fun lockAndRequirePassphraseStopsWorkWipesTheKeyAndExpiresEvenAThreeDayPeriodUntilThePassphrase() = runTest(dispatcher) {
+        val launcher = FakeLauncher()
+        val session = setUpWithFingerprint(launcher)
+        lock.setFingerprintPeriod(259_200)
+        assertEquals(259_200, lock.status.value.fingerprintPeriodSeconds)
+        assertTrue(lock.status.value.finishAnswerAfterLocking)
+        assertNotNull(storedStart())
+        session.answer = CompletableDeferred()
+
+        val writes = mutableListOf<String>()
+        onConfigWrite = {
+            val key = try {
+                session.cipher.seal("p", plaintext)
+                "the key in memory"
+            } catch (_: KeyDestroyedException) {
+                "the key gone"
+            }
+            writes += "$key, ${if (session.closed) "closed" else "open"}, $processEnds process ends"
+        }
+        log.clear()
+
+        lock.lockAndRequirePassphrase()
+        // Before the background close runs: screens are already cleared and fingerprintPeriodOver is true on frame 1.
+        assertTrue(lock.state.value is LockState.Locked)
+        assertEquals(1, session.screensCleared)
+        assertTrue("the lock screen knows on its very first frame", lock.status.value.fingerprintPeriodOver)
+
+        runCurrent()
+        onConfigWrite = {}
+        assertEquals("no lease started", 0, session.finishOnly)
+        assertEquals(SessionClose.IMMEDIATE, session.closedAs)
+        assertTrue(session.closed)
+        assertDestroyed(session.cipher)
+        assertNull("recorded start cleared in lock.json", storedStart())
+        assertTrue(writes.isNotEmpty())
+        assertEquals(listOf("the key gone, closed, 0 process ends"), writes.distinct())
+        assertEquals(1, processEnds)
+        assertFingerprintStillSetUp()
+
+        val shown = launcher.shown
+        lock.autoPromptBiometric((lock.state.value as LockState.Locked).generation)
+        lock.requestBiometricUnlock()
+        runCurrent()
+        assertEquals("neither automatic prompt nor button opens a prompt", shown, launcher.shown)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+
+        // Survives a cold restart too.
+        startApp()
+        lock.attach(launcher)
+        assertTrue(lock.status.value.biometricEnabled)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+
+        // Unlocking with the passphrase starts a fresh 3-day period; ordinary "Lock now" preserves it.
+        enter(passphrase)
+        assertTrue(lock.state.value is LockState.Unlocked)
+        assertFalse(lock.status.value.fingerprintPeriodOver)
+        assertNull(lock.fingerprintOffer.value)
+        assertEquals(FingerprintPeriodStart(clock.elapsed, 1), storedStart())
+
+        lock.lock()
+        runCurrent()
+        pass(2 * 86_400_000L)
+        assertFalse("2 days later, inside the 3-day window", lock.status.value.fingerprintPeriodOver)
+        unlockByFingerprint(launcher)
+        assertTrue(lock.state.value is LockState.Unlocked)
+
+        // Also stops a lease that was already running behind the lock, cancels any open prompt, and expires the period.
+        val leased = session()
+        lockItselfDuringAnAnswer(leased)
+        lock.onForeground()
+        lock.requestBiometricUnlock()
+        runCurrent()
+        assertTrue(lock.unlockUi.value.biometricPromptShowing)
+        val cancelledBefore = launcher.cancelled
+
+        lock.lockAndRequirePassphrase()
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertFalse(lock.unlockUi.value.biometricPromptShowing)
+        assertEquals(cancelledBefore + 1, launcher.cancelled)
+        runCurrent()
+        assertEquals(SessionClose.IMMEDIATE, leased.closedAs)
+        assertTrue(leased.closed)
+        assertDestroyed(leased.cipher)
+        assertNull(storedStart())
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+    }
+
+    /**
+     * Regression for races when [AppLock.lockAndRequirePassphrase] is called in [LockState.Locked]
+     * while [AppLock.requestBiometricUnlock] is preparing a cipher (2a) or right after
+     * [AppLock.onBiometricSucceeded] queued an unlock on the main thread (2b).
+     */
+    @Test
+    fun inFlightBiometricPrepareOrSuccessCannotOpenAPromptOrUnlockAfterLockAndRequirePassphrase() = runTest(dispatcher) {
+        class HoldableDispatcher(private val backing: CoroutineDispatcher) : CoroutineDispatcher() {
+            var hold = false
+            val held = ArrayDeque<Runnable>()
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (hold) held.addLast(block) else backing.dispatch(context, block)
+            }
+
+            fun drainAll() {
+                while (held.isNotEmpty()) held.removeFirst().run()
+            }
+        }
+
+        val io = HoldableDispatcher(dispatcher)
+        biometric = BiometricStatus.AVAILABLE
+        val launcher = FakeLauncher()
+        startApp(io = io)
+        lock.attach(launcher)
+        createPassphrase()
+        assertTrue(lock.acceptFingerprintOffer())
+        runCurrent()
+        lock.onBiometricSucceeded(launcher.cipher)
+        runCurrent()
+        lock.setFingerprintPeriod(259_200)
+        lock.lock()
+        runCurrent()
+
+        // 2a (queued): requestBiometricUnlock() is preparing when lockAndRequirePassphrase() runs before runCurrent().
+        val shownBeforePrepare = launcher.shown
+        lock.requestBiometricUnlock()
+        lock.lockAndRequirePassphrase()
+        runCurrent()
+        assertEquals("preparing prompt must never be shown", shownBeforePrepare, launcher.shown)
+        assertFalse(lock.unlockUi.value.biometricPromptShowing)
+        assertTrue(lock.state.value is LockState.Locked)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertNull(storedStart())
+
+        // Restore period via passphrase, then test 2a where IO already obtained Ready(cipher) before main handles launchPrompt.
+        enter(passphrase)
+        assertTrue(lock.state.value is LockState.Unlocked)
+        lock.lock()
+        runCurrent()
+        val shownBeforeLaunch = launcher.shown
+        io.hold = true
+        lock.requestBiometricUnlock()
+        io.drainAll() // Runs withManager on IO (obtaining Ready(cipher)) and suspends at withContext(mainDispatcher) in launchPrompt.
+        assertEquals(shownBeforeLaunch, launcher.shown)
+        io.hold = false
+        lock.lockAndRequirePassphrase()
+        runCurrent()
+        assertEquals("launchPrompt on main thread must refuse Ready(cipher) once passphraseRequired is set", shownBeforeLaunch, launcher.shown)
+        assertFalse(lock.unlockUi.value.biometricPromptShowing)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertNull(storedStart())
+
+        // Restore period via passphrase, then test 2b (onBiometricSucceeded queued before runCurrent()).
+        enter(passphrase)
+        lock.lock()
+        runCurrent()
+        lock.requestBiometricUnlock()
+        runCurrent()
+        assertTrue(lock.unlockUi.value.biometricPromptShowing)
+        val sessionsBefore = sessions.size
+
+        // 2b: onBiometricSucceeded runs on main thread, and before runCurrent() runs its IO work, lockAndRequirePassphrase() runs!
+        lock.onBiometricSucceeded(launcher.cipher)
+        lock.lockAndRequirePassphrase()
+        assertFalse("unlock busy flag cleared for the new lock generation", lock.unlockUi.value.busy)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        runCurrent()
+        assertTrue("queued biometric success must not unlock", lock.state.value is LockState.Locked)
+        assertEquals("no new session opened", sessionsBefore, sessions.size)
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertNull(storedStart())
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+
+        // Subsequent passphrase unlock works cleanly and restores fingerprint unlock.
+        enter(passphrase)
+        assertTrue(lock.state.value is LockState.Unlocked)
+        assertFalse(lock.status.value.fingerprintPeriodOver)
+        assertNotNull(storedStart())
+    }
+
+    /**
+     * Regression for multi-threaded IO reordering (Defect 1): when a normal lock or lease end
+     * dispatches Coroutine A (`startFingerprintPeriod`) and an immediate
+     * [AppLock.lockAndRequirePassphrase] dispatches Coroutine B (`expireFingerprintPeriod`),
+     * Coroutine B completing before Coroutine A must never let Coroutine A write a start back to
+     * `lock.json`.
+     */
+    @Test
+    fun outOfOrderIoExecutionCannotReEnableFingerprintUnlockAfterLockAndRequirePassphrase() = runTest(dispatcher) {
+        class ReorderingDispatcher(private val backing: CoroutineDispatcher) : CoroutineDispatcher() {
+            var hold = false
+            val held = ArrayDeque<Runnable>()
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (hold) held.addLast(block) else backing.dispatch(context, block)
+            }
+
+            fun drainInReverseOrder() {
+                hold = false
+                while (held.isNotEmpty()) held.removeLast().run()
+            }
+        }
+
+        val io = ReorderingDispatcher(dispatcher)
+        biometric = BiometricStatus.AVAILABLE
+        val launcher = FakeLauncher()
+        startApp(io = io)
+        lock.attach(launcher)
+        createPassphrase()
+        assertTrue(lock.acceptFingerprintOffer())
+        runCurrent()
+        lock.onBiometricSucceeded(launcher.cipher)
+        runCurrent()
+        lock.setFingerprintPeriod(259_200)
+        runCurrent()
+
+        // 1. Timed auto-lock dispatches Coroutine A, then lockAndRequirePassphrase() dispatches Coroutine B; run B before A.
+        io.hold = true
+        lock.onBackground()
+        pass(60_000)
+        assertTrue(lock.state.value is LockState.Locked)
+        lock.lockAndRequirePassphrase()
+        assertTrue("two IO coroutines queued (A then B)", io.held.size >= 2)
+        io.drainInReverseOrder()
+        runCurrent()
+        assertNull("trailing startFingerprintPeriod must not re-enable biometric window", storedStart())
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
+
+        // 2. Restore with passphrase, then test endLease Coroutine A racing out-of-order after lockAndRequirePassphrase() Coroutine B.
+        lock.onForeground()
+        enter(passphrase)
+        val leased = session()
+        val answer = lockItselfDuringAnAnswer(leased)
+        io.hold = true
+        answer.complete(Unit)
+        runCurrent() // Watcher runs endLease on main thread -> queues Coroutine A on io.
+        lock.lockAndRequirePassphrase() // Queues Coroutine B on io.
+        assertTrue("endLease A and lockAndRequirePassphrase B both queued", io.held.size >= 2)
+        io.drainInReverseOrder()
+        runCurrent()
+        assertNull("trailing endLease must not re-enable biometric window", storedStart())
+        assertTrue(lock.status.value.fingerprintPeriodOver)
+        assertEquals(BiometricCipherResult.PeriodOver, cipherResult())
     }
 
     // A lock that runs late counts from when it was due --------------------------------------------
@@ -3205,7 +3518,7 @@ class AppLockTest {
         clock.elapsed += 1_000
         log.clear()
         startApp()
-        assertEquals(listOf(7 to lockedAt + 1_000), sweeps)
+        assertEquals(listOf(168 to lockedAt + 1_000), sweeps)
         assertTrue(lock.state.value is LockState.Locked)
         assertEquals(TimeMark(lockedAt + 1_000, clock.elapsed, 1), LockConfigStore(files.lockConfig).read()!!.trustedTime)
         enter(passphrase)
@@ -3250,21 +3563,21 @@ class AppLockTest {
     @Test
     fun everyUnlockOverwritesTheReadableCopyFromTheRealSetting() = runTest(dispatcher) {
         startApp()
-        sessionLifetime = 1
+        sessionLifetime = 24
         createPassphrase()
-        assertEquals(1, LockConfigStore(files.lockConfig).read()!!.messageLifetimeDays)
+        assertEquals(24, LockConfigStore(files.lockConfig).read()!!.messageLifetimeHours)
 
         lock.lock()
         runCurrent()
         // Changed behind the session's back, as a failed write of the copy would leave it.
         val store = LockConfigStore(files.lockConfig)
-        store.write(store.read()!!.copy(messageLifetimeDays = 90))
+        store.write(store.read()!!.copy(messageLifetimeHours = 2160))
         startApp()
-        assertEquals(90, sweeps.single().first)
+        assertEquals(2160, sweeps.single().first)
         sessionLifetime = LockConfig.MESSAGE_LIFETIME_NEVER
         enter(passphrase)
-        assertEquals("the session was handed the copy as it stood, to fall back on", 90, copiesHandedIn.last())
-        assertEquals(0, LockConfigStore(files.lockConfig).read()!!.messageLifetimeDays)
+        assertEquals("the session was handed the copy as it stood, to fall back on", 2160, copiesHandedIn.last())
+        assertEquals(0, LockConfigStore(files.lockConfig).read()!!.messageLifetimeHours)
     }
 
     /**
@@ -3311,14 +3624,19 @@ class AppLockTest {
     @Test
     fun theJobIsScheduledWhileTheSwitchIsOnAndCancelledWhenItIsOff() = runTest(dispatcher) {
         startApp()
-        assertEquals("nothing is set up", listOf(false), scheduled)
+        assertEquals("nothing is set up", listOf(false to 0), scheduled)
         createPassphrase()
-        assertEquals(listOf(false, true), scheduled)
+        assertEquals(listOf(false to 0, true to 168), scheduled)
         assertTrue(lock.status.value.backgroundMaintenance)
+
+        // Changing the chat lifetime updates the scheduler at once too.
+        lock.setMessageLifetimeHours(1)
+        runCurrent()
+        assertEquals(listOf(false to 0, true to 168, true to 1), scheduled)
 
         lock.setBackgroundMaintenance(false)
         runCurrent()
-        assertEquals(listOf(false, true, false), scheduled)
+        assertEquals(listOf(false to 0, true to 168, true to 1, false to 1), scheduled)
         assertFalse(lock.status.value.backgroundMaintenance)
         assertFalse(LockConfigStore(files.lockConfig).read()!!.backgroundMaintenance)
 
@@ -3326,10 +3644,10 @@ class AppLockTest {
         runCurrent()
         scheduled.clear()
         startApp()
-        assertEquals("off stays off at the next start", listOf(false), scheduled)
+        assertEquals("off stays off at the next start", listOf(false to 1), scheduled)
         lock.setBackgroundMaintenance(true)
         runCurrent()
-        assertEquals(listOf(false, true), scheduled)
+        assertEquals(listOf(false to 1, true to 1), scheduled)
     }
 
     /**
@@ -3781,5 +4099,84 @@ class AppLockTest {
         lock.onActivityCreatedStopped(a3)
         runCurrent()
         assertTrue("an activity created straight into STOPPED still triggers auto-lock", lock.state.value is LockState.Locked)
+    }
+
+    @Test
+    fun pinnedLifetimeCopyIsStoredPassedToSweepAndSchedulerAndMirroredFromSession() = runTest(dispatcher) {
+        val threeArgSweeps = mutableListOf<Triple<Int, Long, Int>>()
+        val threeArgSchedules = mutableListOf<Triple<Boolean, Int, Int>>()
+        val receivedPinnedCopies = mutableListOf<Int>()
+        var nextSessionPinnedHours: Int? = null
+
+        fun buildLock(): AppLock<UnlockedSession> {
+            val m = LockManager(
+                store = LockConfigStore(files.lockConfig),
+                vault = vault,
+                clock = clock,
+                iterations = 1_000,
+                minIterations = 1,
+                encryptedDataExists = files::encryptedDataExists,
+            )
+            return AppLock(
+                manager = m,
+                files = files,
+                clock = clock,
+                openSession = { _, copies ->
+                    receivedPinnedCopies += copies.pinnedLifetimeHours
+                    object : UnlockedSession {
+                        override val pinnedLifetimeHours: Int? = nextSessionPinnedHours
+                        override fun clearScreens() = Unit
+                        override suspend fun close(how: SessionClose) = Unit
+                    }
+                },
+                biometricStatus = { BiometricStatus.NONE_ENROLLED },
+                screenshots = ScreenshotAllowance(clock, screenWatch, dispatcher),
+                mainDispatcher = dispatcher,
+                ioDispatcher = dispatcher,
+                expiredData = object : ExpiredDataSweep {
+                    override fun sweep(lifetimeHours: Int, nowMillis: Long) {
+                        threeArgSweeps += Triple(lifetimeHours, nowMillis, -1)
+                    }
+
+                    override fun sweep(lifetimeHours: Int, nowMillis: Long, pinnedLifetimeHours: Int) {
+                        threeArgSweeps += Triple(lifetimeHours, nowMillis, pinnedLifetimeHours)
+                    }
+                },
+                maintenanceScheduling = object : MaintenanceScheduling {
+                    override fun apply(enabled: Boolean, lifetimeHours: Int) {
+                        threeArgSchedules += Triple(enabled, lifetimeHours, -1)
+                    }
+
+                    override fun apply(enabled: Boolean, lifetimeHours: Int, pinnedLifetimeHours: Int) {
+                        threeArgSchedules += Triple(enabled, lifetimeHours, pinnedLifetimeHours)
+                    }
+                },
+            )
+        }
+
+        var customLock = buildLock()
+        runCurrent()
+        customLock.setUp(passphrase.toCharArray(), passphrase.toCharArray())
+        runCurrent()
+        assertEquals(listOf(0), receivedPinnedCopies)
+        customLock.setPinnedLifetimeHours(2160)
+        assertEquals(2160, LockConfigStore(files.lockConfig).read()!!.pinnedLifetimeHours)
+        assertEquals(Triple(true, 168, 2160), threeArgSchedules.last())
+
+        customLock.lock()
+        runCurrent()
+
+        // Cold start passes 2160 to both maintenance scheduling and locked expired-data sweep, then hands 2160 to openSession.
+        nextSessionPinnedHours = 0
+        customLock = buildLock()
+        runCurrent()
+        assertEquals(2160, threeArgSweeps.last().third)
+        assertEquals(Triple(true, 168, 2160), threeArgSchedules.last())
+
+        customLock.unlockWithPassphrase(passphrase.toCharArray())
+        runCurrent()
+        assertEquals(listOf(0, 2160), receivedPinnedCopies)
+        assertEquals("session's own setting overwrites the readable copy on unlock", 0, LockConfigStore(files.lockConfig).read()!!.pinnedLifetimeHours)
+        assertEquals(Triple(true, 168, 0), threeArgSchedules.last())
     }
 }

@@ -4,6 +4,7 @@ import us.theworkmans.proseplow.core.chat.ChatMessage
 import us.theworkmans.proseplow.core.chat.Clock
 import us.theworkmans.proseplow.core.chat.MessageExpiry
 import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.PinnedChatLifetime
 import us.theworkmans.proseplow.core.engine.MemoryReader
 import us.theworkmans.proseplow.core.engine.MemoryVault
 import us.theworkmans.proseplow.core.engine.MemoryVaultUnavailableException
@@ -74,6 +75,7 @@ data class MemoryConversation(
     val oldestMessageMillis: Long,
     val requestText: RequestText,
     val readRequestText: RequestText? = null,
+    val pinned: Boolean = false,
 )
 
 /**
@@ -180,6 +182,7 @@ class MemoryStore internal constructor(
     private val freeSpace: (directory: File) -> FreeSpace,
     private val setFileDate: (File, Long) -> Boolean,
     private val beforeAppend: (sealed: ByteBuffer) -> Unit,
+    private val pinnedLifetime: () -> PinnedChatLifetime = { PinnedChatLifetime.DEFAULT },
 ) : MemoryVault {
 
     /**
@@ -197,12 +200,14 @@ class MemoryStore internal constructor(
         lifetime: () -> MessageLifetime,
         clock: Clock,
         freeSpace: (directory: File) -> FreeSpace,
+        pinnedLifetime: () -> PinnedChatLifetime = { PinnedChatLifetime.DEFAULT },
     ) : this(
         files, conversations, build, modelFileLength, lifetime, clock,
         streamFile = { file, purpose -> SealedStreamFile(file, purpose, cipher) },
         freeSpace = freeSpace,
         setFileDate = { file, millis -> file.setLastModified(millis) },
         beforeAppend = {},
+        pinnedLifetime = pinnedLifetime,
     )
 
     /** One file object per chat, because it is what excludes two writes of the same file. */
@@ -259,7 +264,9 @@ class MemoryStore internal constructor(
         val now = clock.nowMillis()
         if (messages.any { it.createdAtMillis <= 0 || it.createdAtMillis > now }) throw IOException("A message has no usable date")
         val oldest = minOf(conversation.oldestMessageMillis, messages.minOf { it.createdAtMillis })
-        if (oldest <= 0 || MessageExpiry.fileExpired(oldest, lifetime(), now)) throw IOException("The oldest message has no usable date, or has expired")
+        if (oldest <= 0 || MessageExpiry.fileExpired(oldest, effectiveLifetime(conversation), now)) {
+            throw IOException("The oldest message has no usable date, or has expired")
+        }
         val modelLength = modelFileLength(memory.modelId) ?: throw IOException("The model is not part of this build")
         if (memory.imageBytes < 0 || memory.imageBytes > Long.MAX_VALUE - MemoryHeader.MAX_SIZE) throw IOException("An image cannot have a negative or overflowing size")
         val header = try {
@@ -426,10 +433,13 @@ class MemoryStore internal constructor(
         // The date that decides is the header's, which the chunk has just proven; the file's
         // date is only what the file says.
         if (oldestMillis <= 0 || builtFrom.any { it.createdAtMillis < oldestMillis }) throw RefusedMemory()
-        if (MessageExpiry.fileExpired(oldestMillis, lifetime(), clock.nowMillis())) throw RefusedMemory()
+        if (MessageExpiry.fileExpired(oldestMillis, effectiveLifetime(conversation), clock.nowMillis())) throw RefusedMemory()
         val fileDate = files.fileFor(chatId).lastModified()
         if (fileDate <= 0 || fileDate > oldestMillis) throw RefusedMemory()
     }
+
+    private fun effectiveLifetime(conversation: MemoryConversation): MessageLifetime =
+        if (conversation.pinned || files.isPinnedChat(conversation.chatId)) pinnedLifetime().asMessageLifetime else lifetime()
 
     private fun deleteQuietly() {
         try {

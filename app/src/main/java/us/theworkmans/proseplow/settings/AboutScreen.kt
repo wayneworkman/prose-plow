@@ -27,6 +27,7 @@ import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.chat.modelDescription
 import us.theworkmans.proseplow.chat.modelName
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.speech.SpeechModelSpec
 import us.theworkmans.proseplow.ui.SectionTitle
 
 /**
@@ -43,7 +44,14 @@ import us.theworkmans.proseplow.ui.SectionTitle
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutScreen(models: List<ModelSpec>, onBack: () -> Unit, onOpenNotices: () -> Unit, onOpenTerms: () -> Unit) {
+fun AboutScreen(
+    models: List<ModelSpec>,
+    speechModels: List<SpeechModelSpec> = emptyList(),
+    onBack: () -> Unit,
+    onOpenNotices: () -> Unit,
+    onOpenTerms: () -> Unit,
+    onOpenUsbShare: () -> Unit = {},
+) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -71,6 +79,9 @@ fun AboutScreen(models: List<ModelSpec>, onBack: () -> Unit, onOpenNotices: () -
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(stringResource(R.string.about_summary), style = MaterialTheme.typography.bodyMedium)
+                DisableSelection {
+                    OutlinedButton(onClick = onOpenUsbShare) { Text(stringResource(R.string.usb_share_title)) }
+                }
 
                 SectionTitle(stringResource(R.string.about_models))
                 if (models.isEmpty()) {
@@ -90,6 +101,22 @@ fun AboutScreen(models: List<ModelSpec>, onBack: () -> Unit, onOpenNotices: () -
                     }
                 }
 
+                if (speechModels.isNotEmpty()) {
+                    SectionTitle(stringResource(R.string.about_speech_models))
+                    for (speech in speechModels) {
+                        Column {
+                            Text(speechModelName(speech.id), style = MaterialTheme.typography.bodyLarge)
+                            speechModelDescription(speech.id)?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            ModelCardLink(speech.sourceRepository)
+                            Text(
+                                stringResource(R.string.about_model_licence, speech.licence),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
                 SectionTitle(stringResource(R.string.about_third_party))
                 Text(stringResource(R.string.about_third_party_summary), style = MaterialTheme.typography.bodyMedium)
                 // The label of a button is not text to select: a long press on it would start a
@@ -101,4 +128,20 @@ fun AboutScreen(models: List<ModelSpec>, onBack: () -> Unit, onOpenNotices: () -
             }
         }
     }
+}
+
+@Composable
+private fun speechModelName(id: String): String = when (id) {
+    "whisper-base.en" -> stringResource(R.string.speech_model_name_whisper_base_en)
+    "silero-vad" -> stringResource(R.string.speech_model_name_silero_vad)
+    "kokoro-82m" -> stringResource(R.string.speech_model_name_kokoro_82m)
+    else -> id
+}
+
+@Composable
+private fun speechModelDescription(id: String): String? = when (id) {
+    "whisper-base.en" -> stringResource(R.string.speech_model_description_whisper_base_en)
+    "silero-vad" -> stringResource(R.string.speech_model_description_silero_vad)
+    "kokoro-82m" -> stringResource(R.string.speech_model_description_kokoro_82m)
+    else -> null
 }

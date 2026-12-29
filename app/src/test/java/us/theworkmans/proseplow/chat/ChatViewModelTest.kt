@@ -22,6 +22,8 @@ import us.theworkmans.proseplow.AppSession
 import us.theworkmans.proseplow.SessionFixture
 import us.theworkmans.proseplow.close
 import us.theworkmans.proseplow.core.chat.ChatSession
+import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.MessageLifetime.Companion.DAY_MILLIS
 import us.theworkmans.proseplow.core.engine.EngineError
 import us.theworkmans.proseplow.core.engine.FakeInferenceEngine.Step
 import us.theworkmans.proseplow.core.engine.FinishReason
@@ -541,4 +543,127 @@ class ChatViewModelTest {
         viewModel.incompleteNoticeShown()
         assertNull((state.chat.open as OpenChat.Ready).incomplete)
     }
+
+    // --- Pinning and full-text search ----------------------------------------------------------
+
+    @Test
+    fun pinningUpdatesPinnedCountAndUnpinningAnAlreadyExpiredChatAsksBeforeDeleting() = runTest(StandardTestDispatcher(scheduler)) {
+        unlocked()
+        exchange("Important tax notes", "Saved.")
+        val pinnedId = state.chat.open.id
+        assertEquals(0, state.pinnedCount)
+
+        viewModel.requestTogglePin(pinnedId)
+        runCurrent()
+        assertEquals(1, state.pinnedCount)
+        assertTrue(state.chat.chats.single().pinned)
+
+        // Unpinning while still within the 7-day limit happens immediately without a dialog.
+        viewModel.requestTogglePin(pinnedId)
+        runCurrent()
+        assertNull(state.unpinExpiredRequest)
+        assertEquals(0, state.pinnedCount)
+        assertFalse(state.chat.chats.single().pinned)
+
+        // Pin again and advance 10 days (past the 7-day regular limit): unpinning now asks first!
+        viewModel.requestTogglePin(pinnedId)
+        runCurrent()
+        app.clock.advance(10 * DAY_MILLIS)
+
+        viewModel.requestTogglePin(pinnedId)
+        assertEquals(
+            UnpinExpiredRequest(pinnedId, "Important tax notes", MessageLifetime.SEVEN_DAYS),
+            state.unpinExpiredRequest,
+        )
+        assertEquals("still pinned until confirmed", 1, state.pinnedCount)
+
+        viewModel.dismissUnpinExpired()
+        assertNull(state.unpinExpiredRequest)
+        assertEquals(1, state.pinnedCount)
+
+        viewModel.requestTogglePin(pinnedId)
+        viewModel.confirmUnpinExpired()
+        runCurrent()
+        assertNull(state.unpinExpiredRequest)
+        assertEquals(0, state.pinnedCount)
+        assertTrue(state.chat.chats.isEmpty())
+        assertNull(app.stored(pinnedId))
+    }
+
+    @Test
+    fun fullTextSearchMatchesTitlesUnloadedEncryptedBodiesDraftsAndUnicodeWithoutDiskIndexAndClearsOnLock() =
+        runTest(StandardTestDispatcher(scheduler)) {
+            unlocked()
+            exchange("Garden Journal", "Plant heirloom tomatoes in May.")
+            val gardenId = state.chat.open.id
+
+            viewModel.newChat()
+            app.clock.advance(1_000)
+            exchange("Baking Log", "Use Caf\u00E9 \u03A9\u03BC\u03AD\u03B3\u03B1 starter and dark rye flour.")
+            val bakingId = state.chat.open.id
+            viewModel.requestTogglePin(bakingId)
+
+            viewModel.newChat()
+            app.clock.advance(1_000)
+            viewModel.onInputChange("Unsent draft about quantum entanglement")
+            val draftId = state.chat.open.id
+            session.flushWrites()
+            runCurrent()
+            session.close()
+
+            // Unlock afresh: draftId is the active loaded chat; gardenId and pinned bakingId are unloaded .enc files on disk!
+            unlocked()
+            assertFalse(session.chat.isLoaded(gardenId))
+            assertFalse(session.chat.isLoaded(bakingId))
+            assertTrue(session.chat.isLoaded(draftId))
+
+            // 1. Title match is immediate.
+            viewModel.onSearchQueryChange("garden")
+            assertTrue(state.searchActive)
+            assertEquals(listOf(gardenId), state.searchResults.map { it.summary.id })
+            runCurrent()
+            assertFalse(state.searchScanning)
+            assertEquals(listOf(gardenId), state.searchResults.map { it.summary.id })
+
+            // 2. Unloaded pinned chat body match with Unicode case-folding.
+            viewModel.onSearchQueryChange("CAF\u00C9 \u03C9\u03BC\u03AD\u03B3\u03B1")
+            runCurrent()
+            assertFalse(state.searchScanning)
+            assertEquals(listOf(bakingId), state.searchResults.map { it.summary.id })
+            assertTrue(state.searchResults.single().snippet!!.contains("Caf\u00E9"))
+
+            // 3. Unloaded unpinned chat body match.
+            viewModel.onSearchQueryChange("heirloom tomatoes")
+            runCurrent()
+            assertEquals(listOf(gardenId), state.searchResults.map { it.summary.id })
+            assertTrue(state.searchResults.single().snippet!!.contains("heirloom tomatoes"))
+
+            // 4. In-memory unsent draft match.
+            viewModel.onSearchQueryChange("quantum entanglement")
+            runCurrent()
+            assertEquals(listOf(draftId), state.searchResults.map { it.summary.id })
+            assertTrue(state.searchResults.single().snippet!!.contains("quantum entanglement"))
+
+            // 5. No search index or plaintext ever written to disk.
+            assertFalse(app.diskContains("heirloom"))
+            assertFalse(app.diskContains("quantum"))
+            assertEquals(
+                listOf("inbox-priv.enc", "pinned-sessions/$bakingId.enc", "session-index.enc", "sessions/$gardenId.enc", "sessions/$draftId.enc").sorted(),
+                app.fileNames(),
+            )
+
+            // 6. Clear search resets query and results; locking clears screens and ViewModels.
+            viewModel.clearSearch()
+            assertFalse(state.searchActive)
+            assertEquals("", state.searchQuery)
+            assertTrue(state.searchResults.isEmpty())
+
+            viewModel.onSearchQueryChange("tomatoes")
+            runCurrent()
+            assertEquals(1, state.searchResults.size)
+            session.clearScreens()
+            viewModel = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            assertEquals("locking clears ViewModel search state", "", state.searchQuery)
+            assertFalse(state.searchActive)
+        }
 }

@@ -2,6 +2,7 @@ package us.theworkmans.proseplow.lock
 
 import android.os.Build
 import android.text.format.DateFormat
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,13 +41,18 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.security.AppLock
+import us.theworkmans.proseplow.security.BackupRestoreError
+import us.theworkmans.proseplow.security.ExportBackupOutcome
 import us.theworkmans.proseplow.security.LockConfig
 import us.theworkmans.proseplow.security.PassphraseCheck
 import us.theworkmans.proseplow.security.PassphraseProblem
@@ -62,10 +68,14 @@ import us.theworkmans.proseplow.security.WindowSecurity
 import us.theworkmans.proseplow.security.wipe
 import us.theworkmans.proseplow.ui.ProtectWindow
 import us.theworkmans.proseplow.ui.discardObscuredTouches
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.time.LocalDate
 import java.util.Date
 
 /** What a passphrase check in Settings is for. */
-enum class ProtectedAction { CHANGE, FINGERPRINT_ON, FINGERPRINT_OFF }
+enum class ProtectedAction { CHANGE, FINGERPRINT_ON, FINGERPRINT_OFF, EXPORT_BACKUP, RESTORE_BACKUP }
 
 sealed interface SecurityDialog {
     /** The current passphrase, before [action]. */
@@ -74,28 +84,54 @@ sealed interface SecurityDialog {
     /** The new passphrase (twice) after the current one was confirmed. */
     class ChangePassphrase(val proof: PassphraseProof) : SecurityDialog
 
+    /** Options before exporting a portable `.proseplow` backup bundle. */
+    data class ExportBackupOptions(val requireExportKey: Boolean = true) : SecurityDialog
+
+    /** Newly generated 10-word export key displayed once before picking where to save the backup. */
+    data class ExportBackupKey(val words: List<String>) : SecurityDialog
+
+    /** Backup passphrase (and optional 10-word export key) for restoring a chosen `.proseplow` file. */
+    data class RestoreBackupCredentials(
+        val requiresExportKey: Boolean,
+        val restoreError: BackupRestoreError? = null,
+    ) : SecurityDialog
+
     /** "Reset app data": the typed confirmation. */
     data object Reset : SecurityDialog
 
     /**
-     * A limit for messages, of [toDays] days, that deletes some now
+     * A limit for chats, of [toHours] hours, that deletes some now
      * ([LockConfig.messageLifetimeDeletesNow]): asked before it applies.
      */
-    data class ShortenMessageLifetime(val toDays: Int) : SecurityDialog
+    data class ShortenMessageLifetime(val toHours: Int) : SecurityDialog
+
+    /**
+     * A limit for pinned chats, of [toHours] hours, that deletes some now
+     * ([LockConfig.pinnedLifetimeDeletesNow]): asked before it applies.
+     */
+    data class ShortenPinnedLifetime(val toHours: Int) : SecurityDialog
 }
 
 /**
- * The setting of how long messages are kept, as the unlocked session holds it (encrypted), in
- * days as [LockConfig.messageLifetimeDays] counts them. The security settings read it and change
- * it through this; the readable copy in the lock configuration is written beside it
- * ([AppLock.setMessageLifetimeDays]).
+ * The settings of how long chats and pinned chats are kept, as the unlocked session holds them
+ * (encrypted), in hours as [LockConfig.messageLifetimeHours] and
+ * [LockConfig.pinnedLifetimeHours] count them. The security settings read and change them through
+ * this; the readable copies in the lock configuration are written beside them
+ * ([AppLock.setMessageLifetimeHours], [AppLock.setPinnedLifetimeHours]).
  */
 interface MessageLifetimeSetting {
-    /** How long messages are kept now; one of [LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS]. */
-    val messageLifetimeDays: Int
+    /** How long chats are kept now; one of [LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS]. */
+    val messageLifetimeHours: Int
 
-    /** Makes [days] the setting and deletes at once what has expired under it. Main thread. */
-    fun changeMessageLifetimeDays(days: Int)
+    /** Makes [hours] the setting and deletes at once what has expired under it. Main thread. */
+    fun changeMessageLifetimeHours(hours: Int)
+
+    /** How long pinned chats are kept now; one of [LockConfig.PINNED_LIFETIME_CHOICES_HOURS]. */
+    val pinnedLifetimeHours: Int
+        get() = LockConfig.DEFAULT_PINNED_LIFETIME_HOURS
+
+    /** Makes [hours] the pinned-chat setting and deletes at once what has expired under it. Main thread. */
+    fun changePinnedLifetimeHours(hours: Int) = Unit
 }
 
 /**
@@ -131,6 +167,14 @@ data class SecurityUiState(
     val error: SecurityError? = null,
     /** The passphrase was just changed; said once, below the section. */
     val passphraseChanged: Boolean = false,
+    /** An encrypted `.proseplow` backup bundle was just saved; said once, below the section. */
+    val backupExported: Boolean = false,
+    /** Failure inspecting or saving a backup bundle outside a dialog. */
+    val backupError: BackupRestoreError? = null,
+    /** Monotonic trigger id asking the UI to launch SAF `CreateDocument` for a sealed backup. */
+    val pendingSaveExportRequestId: Int = 0,
+    /** Monotonic trigger id asking the UI to launch SAF `OpenDocument` after confirming the current passphrase. */
+    val pendingOpenRestoreRequestId: Int = 0,
 )
 
 /**
@@ -145,6 +189,7 @@ class SecurityViewModel(
     private val appLock: AppLock<*>,
     private val lifetimeSetting: MessageLifetimeSetting,
     private val memorySetting: ModelMemorySetting,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     val status: StateFlow<SecurityStatus> = appLock.status
 
@@ -179,16 +224,69 @@ class SecurityViewModel(
         }
     }
 
-    private val _messageLifetimeDays = MutableStateFlow(lifetimeSetting.messageLifetimeDays)
+    private val _messageLifetimeHours = MutableStateFlow(lifetimeSetting.messageLifetimeHours)
 
-    /** How long messages are kept, in days, as stored; what "Delete messages after" shows. */
-    val messageLifetimeDays: StateFlow<Int> = _messageLifetimeDays.asStateFlow()
+    /** How long chats are kept, in hours, as stored; what "Delete chats after" shows. */
+    val messageLifetimeHours: StateFlow<Int> = _messageLifetimeHours.asStateFlow()
+
+    private val _pinnedLifetimeHours = MutableStateFlow(lifetimeSetting.pinnedLifetimeHours)
+
+    /** How long pinned chats are kept, in hours, as stored; what "Keep pinned chats" shows. */
+    val pinnedLifetimeHours: StateFlow<Int> = _pinnedLifetimeHours.asStateFlow()
 
     /** The screenshot allowance that is running, or null. It ends by itself, and the switch follows. */
     val screenshots: StateFlow<ScreenshotsAllowed?> = appLock.screenshots.allowed
 
     private val _state = MutableStateFlow(SecurityUiState())
     val state: StateFlow<SecurityUiState> = _state.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            combine(
+                appLock.pendingExportSaveRequest,
+                appLock.pendingSettingsRestoreOpenRequest,
+                appLock.settingsRestorePrompt,
+                appLock.settingsBackupExported,
+                appLock.settingsBackupError,
+            ) { exportReq, openReqId, restorePrompt, exported, backupErr ->
+                BackupMirror(exportReq?.id ?: 0, openReqId, restorePrompt, exported, backupErr)
+            }.collect { mirror ->
+                _state.update { current ->
+                    val nextDialog = when {
+                        mirror.restorePrompt != null -> SecurityDialog.RestoreBackupCredentials(
+                            requiresExportKey = mirror.restorePrompt.header.requiresExportKey,
+                            restoreError = mirror.restorePrompt.error,
+                        )
+                        current.dialog is SecurityDialog.RestoreBackupCredentials -> null
+                        else -> current.dialog
+                    }
+                    val nextBusy = if (mirror.restorePrompt != null) {
+                        mirror.restorePrompt.busy
+                    } else if (current.dialog is SecurityDialog.RestoreBackupCredentials) {
+                        false
+                    } else {
+                        current.busy
+                    }
+                    current.copy(
+                        dialog = nextDialog,
+                        busy = nextBusy,
+                        backupExported = mirror.exported,
+                        backupError = mirror.backupError,
+                        pendingSaveExportRequestId = mirror.exportSaveRequestId,
+                        pendingOpenRestoreRequestId = mirror.openRestoreRequestId,
+                    )
+                }
+            }
+        }
+    }
+
+    private data class BackupMirror(
+        val exportSaveRequestId: Int,
+        val openRestoreRequestId: Int,
+        val restorePrompt: us.theworkmans.proseplow.security.SettingsRestorePrompt?,
+        val exported: Boolean,
+        val backupError: BackupRestoreError?,
+    )
 
     /**
      * The lock's own state of attempts: [UnlockUi.retryAtElapsed] is when the next passphrase
@@ -206,18 +304,114 @@ class SecurityViewModel(
     fun onFingerprintSwitch(on: Boolean) =
         open(SecurityDialog.Confirm(if (on) ProtectedAction.FINGERPRINT_ON else ProtectedAction.FINGERPRINT_OFF))
 
+    fun onExportBackup() = open(SecurityDialog.ExportBackupOptions(requireExportKey = true))
+
+    fun setExportRequireKey(require: Boolean) {
+        val current = _state.value.dialog as? SecurityDialog.ExportBackupOptions ?: return
+        _state.update { it.copy(dialog = current.copy(requireExportKey = require)) }
+    }
+
+    fun continueExportBackup() {
+        val current = _state.value.dialog as? SecurityDialog.ExportBackupOptions ?: return
+        pendingExportRequireKey = current.requireExportKey
+        open(SecurityDialog.Confirm(ProtectedAction.EXPORT_BACKUP))
+    }
+
+    fun chooseExportSaveLocation() {
+        val file = pendingExportFile ?: return
+        if (_state.value.dialog !is SecurityDialog.ExportBackupKey) return
+        pendingExportFile = null
+        appLock.requestSaveExportedBackup(file, suggestedBackupFileName())
+        _state.value = SecurityUiState(
+            pendingSaveExportRequestId = appLock.pendingExportSaveRequest.value?.id ?: 0,
+        )
+    }
+
+    fun onExportSaveLaunched() {
+        val reqId = appLock.pendingExportSaveRequest.value?.id ?: return
+        appLock.onExportSavePickerLaunched(reqId)
+    }
+
+    fun saveExportedBackupTo(openOutput: (() -> OutputStream?)?) {
+        appLock.completeSaveExportedBackup(openOutput)
+    }
+
+    fun onRestoreBackup() = open(SecurityDialog.Confirm(ProtectedAction.RESTORE_BACKUP))
+
+    fun onRestorePickerLaunched() {
+        appLock.onSettingsRestorePickerLaunched()
+    }
+
+    fun onRestoreDocumentChosen(openInput: (() -> InputStream?)?) {
+        try {
+            appLock.onSettingsRestoreDocumentChosen(openInput)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _state.update { it.copy(busy = false, backupError = BackupRestoreError.IO_FAILED) }
+        }
+    }
+
+    fun submitRestoreCredentials(backupPassphrase: CharArray, exportKey: CharArray?) {
+        try {
+            appLock.submitSettingsRestore(backupPassphrase, exportKey)
+        } catch (e: CancellationException) {
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+            throw e
+        } catch (_: Exception) {
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+            _state.update { it.copy(busy = false, backupError = BackupRestoreError.IO_FAILED) }
+        }
+    }
+
     fun onReset() = open(SecurityDialog.Reset)
 
+    private var pendingExportRequireKey: Boolean = true
+    private var pendingExportFile: File? = null
+
+    private fun suggestedBackupFileName(): String =
+        "prose-plow-backup-${LocalDate.now()}.proseplow"
+
     fun dismissDialog() {
-        if (!_state.value.busy) _state.value = SecurityUiState()
+        if (_state.value.busy) return
+        val currentDialog = _state.value.dialog
+        if (currentDialog is SecurityDialog.ExportBackupKey) {
+            pendingExportFile?.delete()
+            pendingExportFile = null
+        }
+        if (currentDialog is SecurityDialog.RestoreBackupCredentials) {
+            appLock.cancelSettingsRestorePrompt()
+            return
+        }
+        _state.value = SecurityUiState()
+    }
+
+    override fun onCleared() {
+        pendingExportFile?.delete()
+        pendingExportFile = null
+        super.onCleared()
     }
 
     private fun open(dialog: SecurityDialog) {
+        pendingExportFile?.delete()
+        pendingExportFile = null
+        appLock.clearSettingsBackupFeedback()
+        if (appLock.settingsRestorePrompt.value != null) {
+            appLock.cancelSettingsRestorePrompt()
+        }
         _state.value = SecurityUiState(dialog = dialog)
     }
 
     /** "Lock now". The lock clears this ViewModel with the rest of the session's screens. */
     fun lockNow() = appLock.lock()
+
+    /**
+     * "Lock & require passphrase". Locks at once like [lockNow] and expires the active fingerprint
+     * period so the next unlock requires the passphrase.
+     */
+    fun lockAndRequirePassphrase() = appLock.lockAndRequirePassphrase()
 
     /**
      * The confirmation word was typed in [SecurityDialog.Reset]. The lock closes the unlocked
@@ -268,13 +462,47 @@ class SecurityViewModel(
         _state.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
-                when (val check = appLock.checkPassphrase(passphrase)) {
-                    is PassphraseCheck.Ok -> perform(dialog.action, check.proof)
-                    is PassphraseCheck.Wrong -> _state.update { it.copy(busy = false, error = SecurityError.WRONG) }
-                    // The wait is counted down under the field (unlockUi); there is nothing else to say.
-                    is PassphraseCheck.Throttled -> _state.update { it.copy(busy = false, error = null) }
-                    is PassphraseCheck.Rejected -> _state.update { it.copy(busy = false, error = check.problem.toSecurityError()) }
-                    PassphraseCheck.Failed -> _state.update { it.copy(busy = false, error = SecurityError.FAILED) }
+                when (dialog.action) {
+                    ProtectedAction.EXPORT_BACKUP -> {
+                        when (val outcome = appLock.exportBackupToCache(passphrase, pendingExportRequireKey)) {
+                            is ExportBackupOutcome.Ready -> {
+                                if (outcome.exportKeyWords != null) {
+                                    pendingExportFile = outcome.tempFile
+                                    _state.update { it.copy(busy = false, error = null, dialog = SecurityDialog.ExportBackupKey(outcome.exportKeyWords)) }
+                                } else {
+                                    _state.update { it.copy(busy = false, error = null, dialog = null) }
+                                    appLock.requestSaveExportedBackup(outcome.tempFile, suggestedBackupFileName())
+                                }
+                            }
+                            is ExportBackupOutcome.WrongPassphrase -> _state.update { it.copy(busy = false, error = SecurityError.WRONG) }
+                            is ExportBackupOutcome.Throttled -> _state.update { it.copy(busy = false, error = null) }
+                            is ExportBackupOutcome.Rejected -> _state.update { it.copy(busy = false, error = outcome.problem.toSecurityError()) }
+                            ExportBackupOutcome.Locked, ExportBackupOutcome.Failed ->
+                                _state.update { it.copy(busy = false, error = SecurityError.FAILED) }
+                        }
+                    }
+                    ProtectedAction.RESTORE_BACKUP -> {
+                        when (val check = appLock.prepareRestoreFromSettings(passphrase)) {
+                            is PassphraseCheck.Ok -> {
+                                _state.update { it.copy(busy = false, error = null, dialog = null) }
+                                appLock.requestOpenSettingsRestoreDocument()
+                            }
+                            is PassphraseCheck.Wrong -> _state.update { it.copy(busy = false, error = SecurityError.WRONG) }
+                            is PassphraseCheck.Throttled -> _state.update { it.copy(busy = false, error = null) }
+                            is PassphraseCheck.Rejected -> _state.update { it.copy(busy = false, error = check.problem.toSecurityError()) }
+                            PassphraseCheck.Failed -> _state.update { it.copy(busy = false, error = SecurityError.FAILED) }
+                        }
+                    }
+                    else -> {
+                        when (val check = appLock.checkPassphrase(passphrase)) {
+                            is PassphraseCheck.Ok -> perform(dialog.action, check.proof)
+                            is PassphraseCheck.Wrong -> _state.update { it.copy(busy = false, error = SecurityError.WRONG) }
+                            // The wait is counted down under the field (unlockUi); there is nothing else to say.
+                            is PassphraseCheck.Throttled -> _state.update { it.copy(busy = false, error = null) }
+                            is PassphraseCheck.Rejected -> _state.update { it.copy(busy = false, error = check.problem.toSecurityError()) }
+                            PassphraseCheck.Failed -> _state.update { it.copy(busy = false, error = SecurityError.FAILED) }
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -296,6 +524,7 @@ class SecurityViewModel(
             }
             ProtectedAction.FINGERPRINT_ON -> appLock.startBiometricEnrollment(proof)
             ProtectedAction.FINGERPRINT_OFF -> appLock.disableBiometric(proof)
+            ProtectedAction.EXPORT_BACKUP, ProtectedAction.RESTORE_BACKUP -> Unit
         }
         _state.value = SecurityUiState()
     }
@@ -347,21 +576,21 @@ class SecurityViewModel(
     }
 
     /**
-     * "Delete messages after". A choice that deletes messages now (a shorter limit, or any limit
-     * after Never) is only applied once the user has confirmed it ([confirmMessageLifetime]);
-     * any other is applied at once. Choosing what is set already does nothing.
+     * "Delete chats after". A choice that deletes chats now (a shorter limit, or any limit after
+     * Never) is only applied once the user has confirmed it ([confirmMessageLifetime]); any other
+     * is applied at once. Choosing what is set already does nothing.
      */
-    fun selectMessageLifetime(days: Int) {
-        val current = _messageLifetimeDays.value
-        if (days == current || days !in LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS || _state.value.busy) return
-        if (LockConfig.messageLifetimeDeletesNow(days, current)) open(SecurityDialog.ShortenMessageLifetime(days)) else applyMessageLifetime(days)
+    fun selectMessageLifetime(hours: Int) {
+        val current = _messageLifetimeHours.value
+        if (hours == current || hours !in LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS || _state.value.busy) return
+        if (LockConfig.messageLifetimeDeletesNow(hours, current)) open(SecurityDialog.ShortenMessageLifetime(hours)) else applyMessageLifetime(hours)
     }
 
     /** The user confirmed [SecurityDialog.ShortenMessageLifetime]. */
     fun confirmMessageLifetime() {
         val dialog = _state.value.dialog as? SecurityDialog.ShortenMessageLifetime ?: return
         _state.value = SecurityUiState()
-        applyMessageLifetime(dialog.toDays)
+        applyMessageLifetime(dialog.toHours)
     }
 
     /**
@@ -370,18 +599,56 @@ class SecurityViewModel(
      * the picker keeps showing the stored value, as the other choices do. (Should the setting
      * then fail to reach the disk, the next unlock writes the copy back from it.)
      */
-    private fun applyMessageLifetime(days: Int) {
+    private fun applyMessageLifetime(hours: Int) {
         viewModelScope.launch {
             try {
-                appLock.setMessageLifetimeDays(days)
+                appLock.setMessageLifetimeHours(hours)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 _state.update { it.copy(error = SecurityError.FAILED) }
                 return@launch
             }
-            lifetimeSetting.changeMessageLifetimeDays(days)
-            _messageLifetimeDays.value = days
+            lifetimeSetting.changeMessageLifetimeHours(hours)
+            _messageLifetimeHours.value = hours
+            _state.update { it.copy(error = null) }
+        }
+    }
+
+    /**
+     * "Keep pinned chats". A choice that deletes pinned chats now (from Until unpinned to 90 days)
+     * is only applied once the user has confirmed it ([confirmPinnedLifetime]); any other is
+     * applied at once. Choosing what is set already does nothing.
+     */
+    fun selectPinnedLifetime(hours: Int) {
+        val current = _pinnedLifetimeHours.value
+        if (hours == current || hours !in LockConfig.PINNED_LIFETIME_CHOICES_HOURS || _state.value.busy) return
+        if (LockConfig.pinnedLifetimeDeletesNow(hours, current)) {
+            open(SecurityDialog.ShortenPinnedLifetime(hours))
+        } else {
+            applyPinnedLifetime(hours)
+        }
+    }
+
+    /** The user confirmed [SecurityDialog.ShortenPinnedLifetime]. */
+    fun confirmPinnedLifetime() {
+        val dialog = _state.value.dialog as? SecurityDialog.ShortenPinnedLifetime ?: return
+        _state.value = SecurityUiState()
+        applyPinnedLifetime(dialog.toHours)
+    }
+
+    private fun applyPinnedLifetime(hours: Int) {
+        viewModelScope.launch {
+            try {
+                appLock.setPinnedLifetimeHours(hours)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.update { it.copy(error = SecurityError.FAILED) }
+                return@launch
+            }
+            lifetimeSetting.changePinnedLifetimeHours(hours)
+            _pinnedLifetimeHours.value = hours
             _state.update { it.copy(error = null) }
         }
     }
@@ -422,7 +689,8 @@ class SecurityViewModel(
  * The rows of the Security section: change passphrase, fingerprint unlock and how long the
  * fingerprint works, the background timeout, how long messages are kept and the background
  * maintenance that deletes them while the app is not used, finishing an answer and keeping the
- * model's memory across a lock, "Lock now", the
+ * model's memory across a lock, "Lock now" (and "Lock & require passphrase" while fingerprint
+ * unlock is on), the
  * temporary screenshot allowance and "Reset app data", with their dialogs. It emits its rows into the column of the Settings screen it is placed in (which
  * supplies the section title and the spacing), and needs nothing but its ViewModel.
  *
@@ -433,7 +701,10 @@ class SecurityViewModel(
  * shows it happening.
  */
 @Composable
-fun SecuritySettingsSection(viewModel: SecurityViewModel) {
+fun SecuritySettingsSection(
+    viewModel: SecurityViewModel,
+    onOpenUsbShare: () -> Unit = {},
+) {
     val status by viewModel.status.collectAsStateWithLifecycle()
     val state by viewModel.state.collectAsStateWithLifecycle()
     // Asked again on every resume, so enrolling a fingerprint in the system settings and coming
@@ -457,8 +728,10 @@ fun SecuritySettingsSection(viewModel: SecurityViewModel) {
     )
     FingerprintPeriodPicker(status.fingerprintPeriodSeconds, viewModel::setFingerprintPeriod)
     TimeoutPicker(status.lockTimeoutSeconds, viewModel::setLockTimeout)
-    val messageLifetimeDays by viewModel.messageLifetimeDays.collectAsStateWithLifecycle()
-    MessageLifetimePicker(messageLifetimeDays, viewModel::selectMessageLifetime)
+    val messageLifetimeHours by viewModel.messageLifetimeHours.collectAsStateWithLifecycle()
+    MessageLifetimePicker(messageLifetimeHours, viewModel::selectMessageLifetime)
+    val pinnedLifetimeHours by viewModel.pinnedLifetimeHours.collectAsStateWithLifecycle()
+    PinnedLifetimePicker(pinnedLifetimeHours, viewModel::selectPinnedLifetime)
     SwitchRow(
         title = stringResource(R.string.security_background_maintenance),
         support = stringResource(R.string.security_background_maintenance_support),
@@ -492,6 +765,20 @@ fun SecuritySettingsSection(viewModel: SecurityViewModel) {
         onCheckedChange = viewModel::setKeepModelMemory,
     )
     OutlinedButton(onClick = viewModel::lockNow) { Text(stringResource(R.string.security_lock_now)) }
+    if (status.biometricEnabled) {
+        OutlinedButton(onClick = viewModel::lockAndRequirePassphrase) {
+            Text(stringResource(R.string.security_lock_require_passphrase))
+        }
+    }
+    OutlinedButton(onClick = viewModel::onExportBackup, enabled = !state.busy) {
+        Text(stringResource(R.string.security_export_backup))
+    }
+    OutlinedButton(onClick = viewModel::onRestoreBackup, enabled = !state.busy) {
+        Text(stringResource(R.string.security_restore_backup))
+    }
+    OutlinedButton(onClick = onOpenUsbShare, enabled = !state.busy) {
+        Text(stringResource(R.string.usb_share_title))
+    }
     ScreenshotsRow(viewModel)
     Text(
         stringResource(R.string.security_always_on),
@@ -502,8 +789,16 @@ fun SecuritySettingsSection(viewModel: SecurityViewModel) {
         if (state.dialog == null && state.error != null) {
             Text(errorText(state.error), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
+        if (state.dialog == null) {
+            state.backupError?.let { err ->
+                Text(backupRestoreErrorText(err), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
         if (state.passphraseChanged) {
             Text(stringResource(R.string.security_passphrase_changed), style = MaterialTheme.typography.bodySmall)
+        }
+        if (state.backupExported) {
+            Text(stringResource(R.string.security_backup_exported), style = MaterialTheme.typography.bodySmall)
         }
     }
     TextButton(
@@ -528,6 +823,8 @@ fun SecuritySettingsSection(viewModel: SecurityViewModel) {
                     ProtectedAction.CHANGE -> R.string.confirm_change
                     ProtectedAction.FINGERPRINT_ON -> R.string.confirm_fingerprint_on
                     ProtectedAction.FINGERPRINT_OFF -> R.string.confirm_fingerprint_off
+                    ProtectedAction.EXPORT_BACKUP -> R.string.confirm_export_backup
+                    ProtectedAction.RESTORE_BACKUP -> R.string.confirm_restore_backup
                 },
             ),
             state = state,
@@ -535,11 +832,34 @@ fun SecuritySettingsSection(viewModel: SecurityViewModel) {
             elapsedNow = viewModel::elapsedNow,
             onSubmit = viewModel::submitCurrentPassphrase,
             onDismiss = viewModel::dismissDialog,
+            workingText = if (dialog.action == ProtectedAction.EXPORT_BACKUP) {
+                stringResource(R.string.backup_export_working)
+            } else {
+                null
+            },
         )
+        is SecurityDialog.ExportBackupOptions -> ExportBackupOptionsDialog(
+            requireExportKey = dialog.requireExportKey,
+            onToggleRequireKey = viewModel::setExportRequireKey,
+            onContinue = viewModel::continueExportBackup,
+            onDismiss = viewModel::dismissDialog,
+        )
+        is SecurityDialog.ExportBackupKey -> ExportKeyDialog(
+            words = dialog.words,
+            onChooseSaveLocation = viewModel::chooseExportSaveLocation,
+            onDismiss = viewModel::dismissDialog,
+        )
+        // Rendered at AppRoot in MainActivity so it survives navigation and deferred immediate-lock resumes.
+        is SecurityDialog.RestoreBackupCredentials -> Unit
         SecurityDialog.Reset -> ResetDataDialog(onConfirm = viewModel::confirmReset, onDismiss = viewModel::dismissDialog)
         is SecurityDialog.ShortenMessageLifetime -> ShortenMessageLifetimeDialog(
-            toDays = dialog.toDays,
+            toHours = dialog.toHours,
             onConfirm = viewModel::confirmMessageLifetime,
+            onDismiss = viewModel::dismissDialog,
+        )
+        is SecurityDialog.ShortenPinnedLifetime -> ShortenPinnedLifetimeDialog(
+            toHours = dialog.toHours,
+            onConfirm = viewModel::confirmPinnedLifetime,
             onDismiss = viewModel::dismissDialog,
         )
         null -> Unit
@@ -596,43 +916,46 @@ private fun SwitchRow(title: String, support: String, checked: Boolean, onChecke
     }
 }
 
-/** What each choice of how long messages are kept ([LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS]) is called. */
+/** What each choice of how long chats are kept ([LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS]) is called. */
 @Composable
-private fun messageLifetimeLabel(days: Int): String = stringResource(
-    when (days) {
-        1 -> R.string.message_lifetime_1_day
-        7 -> R.string.message_lifetime_7_days
-        30 -> R.string.message_lifetime_30_days
-        90 -> R.string.message_lifetime_90_days
+private fun messageLifetimeLabel(hours: Int): String = stringResource(
+    when (hours) {
+        1 -> R.string.message_lifetime_1_hour
+        12 -> R.string.message_lifetime_12_hours
+        24 -> R.string.message_lifetime_24_hours
+        3 * 24 -> R.string.message_lifetime_3_days
+        7 * 24 -> R.string.message_lifetime_7_days
+        30 * 24 -> R.string.message_lifetime_30_days
+        90 * 24 -> R.string.message_lifetime_90_days
         else -> R.string.message_lifetime_never
     },
 )
 
 @Composable
-private fun MessageLifetimePicker(days: Int, onSelect: (Int) -> Unit) {
-    val choices = LockConfig.MESSAGE_LIFETIME_CHOICES_DAYS
+private fun MessageLifetimePicker(hours: Int, onSelect: (Int) -> Unit) {
+    val choices = LockConfig.MESSAGE_LIFETIME_CHOICES_HOURS
     ChoicePicker(
         label = stringResource(R.string.security_message_lifetime),
         support = stringResource(R.string.security_message_lifetime_support),
         labels = choices.associateWith { messageLifetimeLabel(it) },
         choices = choices,
-        value = days,
+        value = hours,
         onSelect = onSelect,
     )
 }
 
 /**
- * Asked before a limit that deletes messages now. The text names the new limit; nothing is
- * deleted until "Delete" is pressed, and Cancel leaves the setting as it was.
+ * Asked before a limit that deletes chats now. The text names the new limit; nothing is deleted
+ * until "Delete" is pressed, and Cancel leaves the setting as it was.
  */
 @Composable
-private fun ShortenMessageLifetimeDialog(toDays: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun ShortenMessageLifetimeDialog(toHours: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.message_lifetime_confirm_title)) },
         text = {
             ProtectWindow()
-            Text(stringResource(R.string.message_lifetime_confirm_text, messageLifetimeLabel(toDays)))
+            Text(stringResource(R.string.message_lifetime_confirm_text, messageLifetimeLabel(toHours)))
         },
         confirmButton = {
             TextButton(
@@ -640,6 +963,82 @@ private fun ShortenMessageLifetimeDialog(toDays: Int, onConfirm: () -> Unit, onD
                 colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) { Text(stringResource(R.string.delete)) }
         },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/** What each choice of how long pinned chats are kept ([LockConfig.PINNED_LIFETIME_CHOICES_HOURS]) is called. */
+@Composable
+private fun pinnedLifetimeLabel(hours: Int): String = stringResource(
+    when (hours) {
+        90 * 24 -> R.string.message_lifetime_90_days
+        else -> R.string.pinned_lifetime_until_unpinned
+    },
+)
+
+@Composable
+private fun PinnedLifetimePicker(hours: Int, onSelect: (Int) -> Unit) {
+    val choices = LockConfig.PINNED_LIFETIME_CHOICES_HOURS
+    ChoicePicker(
+        label = stringResource(R.string.security_pinned_lifetime),
+        support = stringResource(R.string.security_pinned_lifetime_support),
+        labels = choices.associateWith { pinnedLifetimeLabel(it) },
+        choices = choices,
+        value = hours,
+        onSelect = onSelect,
+    )
+}
+
+/**
+ * Asked before a pinned-chat limit that deletes pinned chats now. Nothing is deleted until
+ * "Delete" is pressed, and Cancel leaves the setting as it was.
+ */
+@Composable
+private fun ShortenPinnedLifetimeDialog(toHours: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.pinned_lifetime_confirm_title)) },
+        text = {
+            ProtectWindow()
+            Text(stringResource(R.string.pinned_lifetime_confirm_text, pinnedLifetimeLabel(toHours)))
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { Text(stringResource(R.string.delete)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+/**
+ * Explains portable `.proseplow` backup encryption before asking for the current passphrase,
+ * letting the user keep the 10-word 128-bit export key on (the default) or switch it off.
+ */
+@Composable
+private fun ExportBackupOptionsDialog(
+    requireExportKey: Boolean,
+    onToggleRequireKey: (Boolean) -> Unit,
+    onContinue: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.backup_export_title)) },
+        text = {
+            ProtectWindow()
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.backup_export_message), style = MaterialTheme.typography.bodyMedium)
+                SwitchRow(
+                    title = stringResource(R.string.backup_export_require_key),
+                    support = stringResource(R.string.backup_export_require_key_support),
+                    checked = requireExportKey,
+                    onCheckedChange = onToggleRequireKey,
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onContinue) { Text(stringResource(R.string.passphrase_continue)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
@@ -671,6 +1070,8 @@ private fun FingerprintPeriodPicker(seconds: Int, onSelect: (Int) -> Unit) {
             60 * 60 to stringResource(R.string.fingerprint_period_1_hour),
             8 * 60 * 60 to stringResource(R.string.fingerprint_period_8_hours),
             24 * 60 * 60 to stringResource(R.string.fingerprint_period_24_hours),
+            2 * 24 * 60 * 60 to stringResource(R.string.fingerprint_period_2_days),
+            3 * 24 * 60 * 60 to stringResource(R.string.fingerprint_period_3_days),
         ),
         choices = LockConfig.FINGERPRINT_PERIOD_CHOICES_SECONDS,
         value = seconds,

@@ -213,7 +213,7 @@ class AppSessionTest {
         session.close()
 
         assertEquals("The last thing typed", app.stored(id)!!.draft)
-        assertEquals(listOf("session-index.enc", "sessions/$id.enc", "settings.enc"), app.fileNames())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$id.enc", "settings.enc"), app.fileNames())
         val after = app.files.filesDir.walkTopDown().filter { it.isFile }.associate { it.name to it.readBytes().toList() }
 
         session.settings.update(urgent = true) { it.withSystemPrompt(ModelCatalog.default.id, "Too late") }
@@ -665,7 +665,7 @@ class AppSessionTest {
         app.lock.lock()
         runCurrent()
 
-        assertEquals(listOf("session-index.enc", "sessions/$id.enc", "settings.enc"), app.encryptedFiles())
+        assertEquals(listOf("inbox-priv.enc", "session-index.enc", "sessions/$id.enc", "settings.enc"), app.encryptedFiles())
         val disk = app.files.filesDir.walkTopDown().filter { it.isFile }.joinToString("") { String(it.readBytes(), Charsets.ISO_8859_1) }
         assertFalse(disk.contains("unsent"))
         assertFalse(disk.contains("plainly"))

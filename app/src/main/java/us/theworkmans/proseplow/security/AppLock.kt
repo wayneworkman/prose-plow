@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -19,8 +20,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentLinkedQueue
 import javax.crypto.Cipher
 
@@ -52,9 +59,15 @@ sealed interface LockState<out S : UnlockedSession> {
 /**
  * The readable copies that the lock configuration keeps of settings which live, encrypted, in
  * the session: handed to a session when it is opened, which uses them whenever its own settings
- * cannot say ([LockConfig.messageLifetimeDays], [LockConfig.keepModelMemory]).
+ * cannot say ([LockConfig.messageLifetimeHours], [LockConfig.keepModelMemory],
+ * [LockConfig.pinnedLifetimeHours]).
  */
-data class ReadableCopies(val messageLifetimeDays: Int, val keepModelMemory: Boolean)
+data class ReadableCopies(
+    val messageLifetimeHours: Int,
+    val keepModelMemory: Boolean,
+    val pinnedLifetimeHours: Int = LockConfig.DEFAULT_PINNED_LIFETIME_HOURS,
+    val inboxPublicKey: String? = null,
+)
 
 /** The security settings, readable while locked. */
 data class SecurityStatus(
@@ -145,10 +158,18 @@ interface MakesWay {
  */
 fun interface ExpiredDataSweep {
     /**
-     * Deletes what has expired at [nowMillis] (trusted time) when messages are kept for
-     * [lifetimeDays] ([LockConfig.messageLifetimeDays]). Blocking; best effort.
+     * Deletes what has expired at [nowMillis] (trusted time) when chats are kept for
+     * [lifetimeHours] ([LockConfig.messageLifetimeHours]). Blocking; best effort.
      */
-    fun sweep(lifetimeDays: Int, nowMillis: Long)
+    fun sweep(lifetimeHours: Int, nowMillis: Long)
+
+    /**
+     * Deletes what has expired at [nowMillis] (trusted time) when unpinned chats are kept for
+     * [lifetimeHours] and pinned chats for [pinnedLifetimeHours]
+     * ([LockConfig.pinnedLifetimeHours]). Blocking; best effort.
+     */
+    fun sweep(lifetimeHours: Int, nowMillis: Long, pinnedLifetimeHours: Int) =
+        sweep(lifetimeHours, nowMillis)
 
     companion object {
         /** For a lock beside which nothing is stored. */
@@ -157,17 +178,20 @@ fun interface ExpiredDataSweep {
 }
 
 /**
- * Schedules or cancels the background maintenance job, as the setting says; implemented over the
- * platform's job scheduler outside this package. [apply] keeps a job that is scheduled already
- * as it is, so that applying the setting again at every start does not put its next run off.
- * Blocking; called off the main thread, under the lock's mutex; never throws.
+ * Schedules or cancels the background maintenance job, as the setting and lifetimes say;
+ * implemented over the platform's job scheduler outside this package. [apply] keeps a job that
+ * is scheduled already as it is, so that applying the setting again at every start does not put
+ * its next run off. Blocking; called off the main thread, under the lock's mutex; never throws.
  */
 fun interface MaintenanceScheduling {
-    fun apply(enabled: Boolean)
+    fun apply(enabled: Boolean, lifetimeHours: Int)
+
+    fun apply(enabled: Boolean, lifetimeHours: Int, pinnedLifetimeHours: Int) =
+        apply(enabled, lifetimeHours)
 
     companion object {
         /** For a lock without a job. */
-        val None = MaintenanceScheduling { }
+        val None = MaintenanceScheduling { _, _ -> }
     }
 }
 
@@ -208,14 +232,79 @@ data class UnlockUi(
     val biometricPromptShowing: Boolean = false,
 )
 
+/** Why inspecting or restoring a `.proseplow` backup bundle failed. */
+enum class BackupRestoreError {
+    INVALID_FILE,
+    WRONG_CREDENTIALS,
+    EXPORT_KEY_EMPTY,
+    EXPORT_KEY_WORD_COUNT,
+    EXPORT_KEY_UNKNOWN_WORD,
+    EXPORT_KEY_CHECKSUM,
+    PASSPHRASE_EMPTY,
+    PASSPHRASE_TOO_SHORT,
+    PASSPHRASE_TOO_LONG,
+    PASSPHRASE_DIGITS_ONLY,
+    IO_FAILED,
+}
+
+/** Pending first-run backup bundle awaiting the backup's passphrase (and optional 10-word export key). */
+data class SetupRestorePrompt(
+    val file: File,
+    val header: BackupHeader,
+    val error: BackupRestoreError? = null,
+)
+
+/** Activity-level request to launch the system `CreateDocument` saver for an already-sealed `.proseplow` file. */
+data class PendingExportSaveRequest(
+    val id: Int,
+    val suggestedFileName: String,
+)
+
+/** Pending unlocked backup bundle awaiting the backup's passphrase (and optional 10-word export key). */
+data class SettingsRestorePrompt(
+    val file: File,
+    val header: BackupHeader,
+    val busy: Boolean = false,
+    val error: BackupRestoreError? = null,
+)
+
+/** Outcome of inspecting the 33-byte outer header of a selected `.proseplow` file and caching its ciphertext. */
+sealed interface BackupInspection {
+    data class Ready(val file: File, val header: BackupHeader) : BackupInspection
+    data object Invalid : BackupInspection
+    data object IoFailed : BackupInspection
+}
+
+/** Outcome of exporting an encrypted `.proseplow` backup to the private cache before launching the document saver. */
+sealed interface ExportBackupOutcome {
+    class Ready(val tempFile: File, val exportKeyWords: List<String>?) : ExportBackupOutcome
+    data class WrongPassphrase(val retryInMillis: Long) : ExportBackupOutcome
+    data class Throttled(val retryInMillis: Long) : ExportBackupOutcome
+    data class Rejected(val problem: PassphraseProblem) : ExportBackupOutcome
+    data object Locked : ExportBackupOutcome
+    data object Failed : ExportBackupOutcome
+}
+
+/** Outcome of verifying and committing a `.proseplow` backup restore from Security Settings. */
+sealed interface SettingsRestoreOutcome {
+    data object Restored : SettingsRestoreOutcome
+    data class Failed(val error: BackupRestoreError) : SettingsRestoreOutcome
+    data object Expired : SettingsRestoreOutcome
+    data object Locked : SettingsRestoreOutcome
+}
+
 /** The first-run screen's transient state (kept here so it survives rotation). */
 data class SetupUi(
-    /** The key is being derived and stored. */
+    /** The key is being derived and stored, or a backup is being verified and restored. */
     val busy: Boolean = false,
     /** Why the entered passphrase was not accepted. */
     val problem: PassphraseProblem? = null,
     /** What went wrong unexpectedly, as a technical detail (an exception's name). */
     val error: String? = null,
+    /** Active backup credentials dialog after a valid `.proseplow` header was chosen on first run. */
+    val restorePrompt: SetupRestorePrompt? = null,
+    /** Why a file picked with "Restore from backup" on first run could not be opened. */
+    val restoreError: BackupRestoreError? = null,
 )
 
 /** The terms flow's transient state as far as the lock is concerned: recording the agreement before the lock screen. */
@@ -360,6 +449,20 @@ class AppLock<S : UnlockedSession>(
      * shown (the unit tests of everything else).
      */
     private val termsVersion: Int = 0,
+    /**
+     * Stops any background wakeup work outside the session before a reset or Settings restore
+     * deletes keys and replaces files, so no wakeup run writes to disk after [DataReset] begins.
+     */
+    private val onBeforeReset: suspend () -> Unit = {},
+    /**
+     * Resumes external background wakeup handling once a reset or Settings restore critical
+     * section has finished.
+     */
+    private val onAfterReset: () -> Unit = {},
+    /** Exports and stages `.proseplow` encrypted backup bundles across all stores. */
+    private val backupArchive: BackupArchive = BackupArchive.Unsupported,
+    /** Numeric version code of this build recorded in exported backup metadata. */
+    private val appVersionCode: Long = 0L,
 ) {
     private val mutex = Mutex()
     private val main = CoroutineScope(SupervisorJob() + mainDispatcher)
@@ -412,6 +515,88 @@ class AppLock<S : UnlockedSession>(
     /** What the last reset could not delete, until the user has been told ([resetFailureShown]). */
     private val _resetFailure = MutableStateFlow<ResetReport?>(null)
     val resetFailure: StateFlow<ResetReport?> = _resetFailure.asStateFlow()
+
+    /** Set once after a backup restore replaces the unlocked session so the UI can confirm it. */
+    private val _backupRestored = MutableStateFlow(false)
+    val backupRestored: StateFlow<Boolean> = _backupRestored.asStateFlow()
+
+    /** Set once when a sealed backup export finishes saving after the app locked during the picker. */
+    private val _backupExportedToast = MutableStateFlow(false)
+    val backupExportedToast: StateFlow<Boolean> = _backupExportedToast.asStateFlow()
+
+    /** Set once when a backup picker or save fails after the app locked during the picker. */
+    private val _backupErrorToast = MutableStateFlow<BackupRestoreError?>(null)
+    val backupErrorToast: StateFlow<BackupRestoreError?> = _backupErrorToast.asStateFlow()
+
+    private val _pendingExportSaveRequest = MutableStateFlow<PendingExportSaveRequest?>(null)
+    val pendingExportSaveRequest: StateFlow<PendingExportSaveRequest?> = _pendingExportSaveRequest.asStateFlow()
+
+    private val _pendingSetupRestoreOpenRequest = MutableStateFlow(0)
+    val pendingSetupRestoreOpenRequest: StateFlow<Int> = _pendingSetupRestoreOpenRequest.asStateFlow()
+
+    private val _pendingSettingsRestoreOpenRequest = MutableStateFlow(0)
+    val pendingSettingsRestoreOpenRequest: StateFlow<Int> = _pendingSettingsRestoreOpenRequest.asStateFlow()
+
+    private val _pendingUsbShareBackupOpenRequest = MutableStateFlow(0)
+    val pendingUsbShareBackupOpenRequest: StateFlow<Int> = _pendingUsbShareBackupOpenRequest.asStateFlow()
+
+    private val _openUsbShareRequested = MutableStateFlow(false)
+    val openUsbShareRequested: StateFlow<Boolean> = _openUsbShareRequested.asStateFlow()
+
+    private val _settingsRestorePrompt = MutableStateFlow<SettingsRestorePrompt?>(null)
+    val settingsRestorePrompt: StateFlow<SettingsRestorePrompt?> = _settingsRestorePrompt.asStateFlow()
+
+    private val _settingsBackupExported = MutableStateFlow(false)
+    val settingsBackupExported: StateFlow<Boolean> = _settingsBackupExported.asStateFlow()
+
+    private val _settingsBackupError = MutableStateFlow<BackupRestoreError?>(null)
+    val settingsBackupError: StateFlow<BackupRestoreError?> = _settingsBackupError.asStateFlow()
+
+    /**
+     * Encrypted `.proseplow` ciphertext file picked when `"Lock after: Immediately"` (or a
+     * background lock timeout) locked the app while `DocumentsUI` was open; promoted to
+     * [settingsRestorePrompt] upon passphrase unlock within [LockManager.PROOF_VALIDITY_MILLIS].
+     */
+    private class DeferredLockedRestore(val file: File, val header: BackupHeader, val pickedAtElapsedMillis: Long)
+
+    /**
+     * Validated `.proseplow` ciphertext file picked on "Share app over USB" when `"Lock after:
+     * Immediately"` (or a background lock timeout) locked the app while `DocumentsUI` was open;
+     * adopted into the unlocked session's USB share coordinator on unlock within
+     * [LockManager.PROOF_VALIDITY_MILLIS].
+     */
+    private class DeferredUsbShareBackup(
+        val displayName: String?,
+        val file: File,
+        val pickedAtElapsedMillis: Long,
+    )
+
+    private inner class BackgroundHold {
+        private var active = true
+
+        init {
+            backgroundWorkHolds++
+        }
+
+        fun release(checkEnd: Boolean = true) {
+            if (active) {
+                active = false
+                backgroundWorkHolds--
+                if (checkEnd) considerEndingProcess()
+            }
+        }
+    }
+
+    private var pendingExportSaveFile: File? = null
+    private var pendingExportSaveHold: BackgroundHold? = null
+    private var setupRestorePickerHold: BackgroundHold? = null
+    private var settingsRestorePickerHold: BackgroundHold? = null
+    private var usbShareBackupPickerHold: BackgroundHold? = null
+    private var deferredLockedRestore: DeferredLockedRestore? = null
+    private var deferredUsbShareBackup: DeferredUsbShareBackup? = null
+    private var inspectingLockedRestore: Boolean = false
+    private var inspectingLockedRestoreStartedAtElapsed: Long = 0L
+    private var nextBackupDocumentRequestId: Int = 0
 
     /**
      * Changes whenever previously saved screen state must not come back: at every lock, every
@@ -529,16 +714,30 @@ class AppLock<S : UnlockedSession>(
      */
     private var maintenanceRuns = 0
 
+    /**
+     * Holds taken for background wakeup or boot-reschedule runs ([acquireBackgroundHold]).
+     * While positive, [considerEndingProcess] does not end the process. Main thread only.
+     */
+    private var backgroundWorkHolds = 0
+
     /** The lock's latest start ([start]); a maintenance run that started the process waits for it. */
     private var starting: Job? = null
 
     /** Main thread only. */
     private var lockGeneration = 0
+    private var activeUnlockAttempt = 0
     private var autoPromptedGeneration = -1
     private var unlockPromptPreparing = false
     private var launcher: BiometricLauncher? = null
     private val backgroundPolicy = BackgroundLockPolicy()
     private var lockTimer: Job? = null
+
+    /**
+     * True from "Lock & require passphrase" until a passphrase check succeeds (or the lock starts
+     * afresh or resets): keeps every concurrent work item from starting, offering or completing a
+     * fingerprint unlock before or after [LockManager.expireFingerprintPeriod] has run.
+     */
+    @Volatile private var passphraseRequired = false
 
     /** MainActivity instances alive (created and not destroyed). Main thread only. */
     private var activities = 0
@@ -595,19 +794,28 @@ class AppLock<S : UnlockedSession>(
         starting = launchWork {
             withManager { m ->
                 closeRetired()
+                backupArchive.cleanTemporaryFiles()
                 var waitMillis = 0L
                 var termsOnRecord = 0
                 val next: LockState<Nothing> = try {
                     when (val result = m.start()) {
                         StartResult.SetupRequired -> {
                             // Nothing is stored, and nothing will be until a passphrase is: no job.
-                            maintenanceScheduling.apply(false)
+                            maintenanceScheduling.apply(
+                                false,
+                                LockConfig.MESSAGE_LIFETIME_NEVER,
+                                LockConfig.PINNED_LIFETIME_UNTIL_UNPINNED,
+                            )
                             LockState.SetupRequired
                         }
                         StartResult.Locked -> {
                             dropBiometricIfGone(m)
                             // At every start, so that an update or a schedule that was lost is put right.
-                            maintenanceScheduling.apply(m.config?.backgroundMaintenance != false)
+                            maintenanceScheduling.apply(
+                                m.config?.backgroundMaintenance != false,
+                                m.messageLifetimeHours,
+                                m.pinnedLifetimeHours,
+                            )
                             cleanUpWhileLocked(m)
                             waitMillis = m.backoffRemainingMillis()
                             termsOnRecord = m.config?.acceptedTermsVersion ?: 0
@@ -621,12 +829,17 @@ class AppLock<S : UnlockedSession>(
                     // For example a key store that is not ready, or files that cannot be read; Try again starts over.
                     LockState.Failed(describe(e))
                 }
+                if (passphraseRequired) {
+                    if (m.config != null) m.expireFingerprintPeriod()
+                    passphraseRequired = false
+                }
                 publishStatus(m)
                 withContext(mainDispatcher) {
                     _setupUi.value = SetupUi()
                     _termsUi.value = TermsUi()
                     // Every start asks again for an agreement that was only held in memory.
                     pendingTerms = null
+                    inspectingLockedRestore = false
                     when {
                         next == LockState.SetupRequired && termsVersion > 0 -> _state.value = LockState.TermsRequired(beforeSetup = true)
                         next is LockState.Locked && termsOnRecord < termsVersion -> _state.value = LockState.TermsRequired(beforeSetup = false)
@@ -650,11 +863,13 @@ class AppLock<S : UnlockedSession>(
      * deleted. A failure deletes less, never stops the lock.
      */
     private suspend fun cleanUpWhileLocked(m: LockManager) {
-        val sessionAlive = withContext(mainDispatcher) { live != null || lease != null || unfinished != 0 }
+        val sessionOrWakeupAlive = withContext(mainDispatcher) {
+            live != null || lease != null || unfinished != 0 || backgroundWorkHolds > 0
+        }
         val now = m.recordTrustedTime()
-        if (sessionAlive) return
+        if (sessionOrWakeupAlive) return
         try {
-            expiredData.sweep(m.messageLifetimeDays, now)
+            expiredData.sweep(m.messageLifetimeHours, now, m.pinnedLifetimeHours)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -663,15 +878,19 @@ class AppLock<S : UnlockedSession>(
     }
 
     /**
-     * Under the mutex, at an unlock: writes the readable copies of how long messages are kept and
-     * of whether the model's memory is kept from [session]'s own settings, which are the truth.
-     * Best effort: a copy that cannot be written stays as it was until the next unlock; only what
-     * is deleted while locked, and a session whose settings cannot be read, follow it.
+     * Under the mutex, at an unlock: writes the readable copies of how long messages and pinned
+     * chats are kept and of whether the model's memory is kept from [session]'s own settings,
+     * which are the truth. Best effort: a copy that cannot be written stays as it was until the
+     * next unlock; only what is deleted while locked, and a session whose settings cannot be read,
+     * follow it.
      */
     private fun copySettings(m: LockManager, session: S) {
-        session.messageLifetimeDays?.let { days ->
+        var scheduleNeedsUpdate = false
+        session.messageLifetimeHours?.let { hours ->
+            val before = m.messageLifetimeHours
             try {
-                m.setMessageLifetimeDays(days)
+                m.setMessageLifetimeHours(hours)
+                if (m.messageLifetimeHours != before) scheduleNeedsUpdate = true
             } catch (_: IOException) {
                 // See above.
             } catch (_: IllegalStateException) {
@@ -679,6 +898,26 @@ class AppLock<S : UnlockedSession>(
             } catch (_: IllegalArgumentException) {
                 // Not one of the choices: the copy keeps what it had.
             }
+        }
+        session.pinnedLifetimeHours?.let { hours ->
+            val before = m.pinnedLifetimeHours
+            try {
+                m.setPinnedLifetimeHours(hours)
+                if (m.pinnedLifetimeHours != before) scheduleNeedsUpdate = true
+            } catch (_: IOException) {
+                // See above.
+            } catch (_: IllegalStateException) {
+                // No configuration (a reset began meanwhile): nothing to copy into.
+            } catch (_: IllegalArgumentException) {
+                // Not one of the choices: the copy keeps what it had.
+            }
+        }
+        if (scheduleNeedsUpdate) {
+            maintenanceScheduling.apply(
+                m.config?.backgroundMaintenance != false,
+                m.messageLifetimeHours,
+                m.pinnedLifetimeHours,
+            )
         }
         session.keepModelMemorySetting?.let { keep ->
             try {
@@ -689,11 +928,23 @@ class AppLock<S : UnlockedSession>(
                 // No configuration (a reset began meanwhile): nothing to copy into.
             }
         }
+        session.inboxPublicKeyBase64?.let { publicKey ->
+            try {
+                m.setInboxPublicKey(publicKey)
+            } catch (_: IOException) {
+                // Retried on the next unlock.
+            } catch (_: IllegalStateException) {
+                // No configuration (a reset began meanwhile): nothing to copy into.
+            } catch (_: IllegalArgumentException) {
+                // Not a valid P-256 SPKI key: leave the stored value untouched.
+            }
+        }
     }
 
     /** Main thread. */
     private fun enterLocked(waitMillis: Long) {
         lockGeneration++
+        activeUnlockAttempt++
         _unlockUi.value = UnlockUi(retryAtElapsed = retryAt(waitMillis))
         _state.value = LockState.Locked(lockGeneration)
     }
@@ -706,7 +957,7 @@ class AppLock<S : UnlockedSession>(
             fingerprintInvalidated = config?.fingerprintInvalidated == true,
             finishAnswerAfterLocking = config?.finishAnswerAfterLocking != false,
             fingerprintPeriodSeconds = config?.fingerprintPeriodSeconds ?: LockConfig.DEFAULT_FINGERPRINT_PERIOD_SECONDS,
-            fingerprintPeriodOver = config?.biometric != null && !m.fingerprintPeriodRunning(),
+            fingerprintPeriodOver = config?.biometric != null && (passphraseRequired || !m.fingerprintPeriodRunning()),
             backgroundMaintenance = config?.backgroundMaintenance != false,
             termsAgreement = config?.acceptedTerms,
         )
@@ -883,10 +1134,11 @@ class AppLock<S : UnlockedSession>(
     /**
      * Main thread: ends [parked] if it is still the lease. Its session is closed, and its key
      * destroyed, from here. The end of a lease is a lock, so the period of fingerprint unlock
-     * starts again; that is stored after the key is gone (see [lockAs]). It starts at the moment
-     * the lease was due to end at the latest, never later: every caller may run late (a timer
-     * that could not run, the check when the app comes to the front, an unlock), and a late end
-     * must not count as recent use. See [Lease.latestPeriodStart] for a lease that began late.
+     * starts again unless [passphraseRequired] expires it instead; that is stored after the key is
+     * gone (see [lockAs]). It starts at the moment the lease was due to end at the latest, never
+     * later: every caller may run late (a timer that could not run, the check when the app comes
+     * to the front, an unlock), and a late end must not count as recent use. See
+     * [Lease.latestPeriodStart] for a lease that began late.
      *
      * The session is closed as [how]: [SessionClose.UNATTENDED] for every end but "Lock now",
      * which passes [SessionClose.IMMEDIATE]; and as [SessionClose.IMMEDIATE] in any case when no
@@ -895,11 +1147,18 @@ class AppLock<S : UnlockedSession>(
     private fun endLease(parked: Lease<S>, how: SessionClose = SessionClose.UNATTENDED) {
         if (!release(parked)) return
         retire(parked.live, if (how == SessionClose.UNATTENDED && canFinishOutOfSight()) SessionClose.UNATTENDED else SessionClose.IMMEDIATE)
+        if (passphraseRequired) {
+            _status.update { if (it.biometricEnabled) it.copy(fingerprintPeriodOver = true) else it }
+        }
         val endedAt = minOf(clock.elapsedMillis(), parked.untilElapsed, parked.latestPeriodStart)
         launchWork {
             withManager { m ->
                 closeRetired()
-                m.startFingerprintPeriod(endedAt)
+                if (passphraseRequired) {
+                    if (live == null) m.expireFingerprintPeriod()
+                } else {
+                    m.startFingerprintPeriod(endedAt)
+                }
                 m.recordTrustedTime()
                 publishStatus(m)
             }
@@ -943,13 +1202,20 @@ class AppLock<S : UnlockedSession>(
         if (onScreen.isNotEmpty() || arriving.isNotEmpty() || successors > 0) return
         if (live != null || lease != null || unfinished != 0) return
         if (mutex.isLocked || _unlockUi.value.busy || _setupUi.value.busy || _termsUi.value.busy || pendingPurpose != null) return
-        if (maintenanceRuns > 0) return
+        if (maintenanceRuns > 0 || backgroundWorkHolds > 0) return
         val settled = when (_state.value) {
             is LockState.Locked -> true
             LockState.SetupRequired, is LockState.Unrecoverable, is LockState.Failed -> everOpened
             // As the set-up; and once the person has left with "I do not agree".
             is LockState.TermsRequired -> everOpened || termsDeclined
             LockState.Starting, is LockState.Unlocked -> false
+        }
+        if (settled) {
+            deferredLockedRestore?.file?.delete()
+            deferredLockedRestore = null
+            inspectingLockedRestore = false
+            deferredUsbShareBackup?.file?.delete()
+            deferredUsbShareBackup = null
         }
         if (settled) processEnder.end()
     }
@@ -1052,7 +1318,7 @@ class AppLock<S : UnlockedSession>(
         }
         val crypto = DataCrypto(key)
         val session = try {
-            openSession(crypto, ReadableCopies(m.messageLifetimeDays, m.keepModelMemory))
+            openSession(crypto, ReadableCopies(m.messageLifetimeHours, m.keepModelMemory, m.pinnedLifetimeHours, m.inboxPublicKey))
         } catch (e: CancellationException) {
             crypto.destroy()
             throw e
@@ -1090,6 +1356,17 @@ class AppLock<S : UnlockedSession>(
         // The activity may have left while the key was being derived: the timeout has been
         // running since then, and with "immediately" this locks again before anything shows.
         backgroundPolicy.remainingMillis(clock.elapsedMillis())?.let(::scheduleLock)
+        if (_state.value is LockState.Unlocked && live === opened) {
+            val deferredUsb = deferredUsbShareBackup.also { deferredUsbShareBackup = null }
+            if (deferredUsb != null) {
+                if (clock.elapsedMillis() - deferredUsb.pickedAtElapsedMillis <= LockManager.PROOF_VALIDITY_MILLIS) {
+                    opened.session.adoptStagedUsbShareBackup(deferredUsb.displayName, deferredUsb.file)
+                    _openUsbShareRequested.value = true
+                } else {
+                    deferredUsb.file.delete()
+                }
+            }
+        }
     }
 
     /**
@@ -1138,6 +1415,45 @@ class AppLock<S : UnlockedSession>(
     }
 
     /**
+     * "Lock & require passphrase" (main thread): locks at once as [lock] does (stopping any
+     * answer, saving no model memory and destroying the data key), and expires the period of
+     * fingerprint unlock ([LockManager.expireFingerprintPeriod]) instead of starting it again, so
+     * that only the passphrase opens the app until the next passphrase check starts a new period.
+     */
+    fun lockAndRequirePassphrase() {
+        if (awaitingKeepAlive.isNotEmpty()) answerKeepAliveQuestion(SessionClose.IMMEDIATE)
+        when (_state.value) {
+            is LockState.Unlocked -> {
+                passphraseRequired = true
+                lockAs(SessionEnd.LOCK_NOW, lockedAt = clock.elapsedMillis())
+            }
+            is LockState.Locked -> {
+                passphraseRequired = true
+                if (pendingPurpose == BiometricPurpose.UNLOCK) {
+                    pendingPurpose = null
+                    launcher?.cancelAuthentication()
+                }
+                val knownWait = (_unlockUi.value.retryAtElapsed - clock.elapsedMillis()).coerceAtLeast(0)
+                _status.update { if (it.biometricEnabled) it.copy(fingerprintPeriodOver = true) else it }
+                enterLocked(waitMillis = knownWait)
+                val parked = lease
+                if (parked != null) {
+                    endLease(parked, SessionClose.IMMEDIATE)
+                } else {
+                    launchWork {
+                        withManager { m ->
+                            closeRetired()
+                            if (passphraseRequired && live == null) m.expireFingerprintPeriod()
+                            publishStatus(m)
+                        }
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    /**
      * "Stop the answer" on the lock screen (main thread): ends a running lease at once. The
      * answer written so far is kept as a stopped answer, and the session is closed as every other
      * end of a lease closes it ([endLease]): unattended while the keep-alive runs, so the model's
@@ -1166,24 +1482,50 @@ class AppLock<S : UnlockedSession>(
 
     /**
      * Main thread: the app locks. Every lock starts the period of fingerprint unlock again, from
-     * [lockedAt], the moment the lock was due ([Clock.elapsedMillis]), never later: now for "Lock
-     * now", and for a lock by itself the moment the app left the screen plus the timeout, if
-     * that is earlier than now (see [lockByItself]). A lock that ran late must not count as
-     * recent use. The start is stored only after [closeRetired] has destroyed the key (or, for a
-     * lease, left it to the lease), so the write never holds the key in memory. It is done under
-     * the mutex inside [launchWork], and the process is only ended when nothing holds the mutex
-     * ([considerEndingProcess]), so the write is finished before the process can be ended.
+     * [lockedAt], the moment the lock was due ([Clock.elapsedMillis]), never later, except when
+     * [passphraseRequired] is true ("Lock & require passphrase"), which expires the period at once
+     * instead. For "Lock now" [lockedAt] is now, and for a lock by itself the moment the app left
+     * the screen plus the timeout, if that is earlier than now (see [lockByItself]). A lock that
+     * ran late must not count as recent use. The start or expiry is stored only after
+     * [closeRetired] has destroyed the key (or, for a lease, left it to the lease), so the write
+     * never holds the key in memory. It is done under the mutex inside [launchWork], and the
+     * process is only ended when nothing holds the mutex ([considerEndingProcess]), so the write
+     * is finished before the process can be ended.
      */
+    /** Main thread: forces passphrase unlock on [LockScreen] and dismisses any active biometric unlock prompt. */
+    private fun requirePassphraseWhileLocked() {
+        passphraseRequired = true
+        if (pendingPurpose == BiometricPurpose.UNLOCK) {
+            pendingPurpose = null
+            launcher?.cancelAuthentication()
+            _unlockUi.update { it.copy(biometricPromptShowing = false) }
+        }
+        _status.update { if (it.biometricEnabled) it.copy(fingerprintPeriodOver = true) else it }
+    }
+
     private fun lockAs(reason: SessionEnd, lockedAt: Long, askForKeepAlive: Boolean = false) {
         val knownWait = (_unlockUi.value.retryAtElapsed - clock.elapsedMillis()).coerceAtLeast(0)
+        if (settingsRestorePickerHold != null || inspectingLockedRestore || deferredLockedRestore != null) {
+            requirePassphraseWhileLocked()
+        }
         leaveUnlocked(reason, lockedAt, askForKeepAlive)
+        if (passphraseRequired) {
+            _status.update { if (it.biometricEnabled) it.copy(fingerprintPeriodOver = true) else it }
+        }
         enterLocked(waitMillis = knownWait)
         launchWork {
             withManager { m ->
                 closeRetired()
                 // Unless the user is already back in: an enrolment of the new session is not this lock's to cancel.
-                if (live == null) m.cancelBiometricEnrollment()
-                m.startFingerprintPeriod(lockedAt)
+                if (live == null) {
+                    m.cancelBiometricEnrollment()
+                    m.cancelPendingRestore()
+                }
+                if (passphraseRequired) {
+                    if (live == null) m.expireFingerprintPeriod()
+                } else {
+                    m.startFingerprintPeriod(lockedAt)
+                }
                 m.recordTrustedTime()
                 // Wrong passphrases entered in Settings count too; the lock screen shows their wait.
                 val waitMillis = m.backoffRemainingMillis()
@@ -1202,6 +1544,11 @@ class AppLock<S : UnlockedSession>(
         enrollmentProof = null
         offerProof = null
         _fingerprintOffer.value = null
+        _settingsRestorePrompt.value?.file?.delete()
+        _settingsRestorePrompt.value = null
+        _settingsBackupExported.value = false
+        _settingsBackupError.value = null
+        _openUsbShareRequested.value = false
         // An enrolment prompt belongs to the unlocked state; the lock cancels its new key. It is
         // pending no longer, so that it cannot keep the locked, idle process alive, and a
         // callback that arrives late is ignored without a message.
@@ -1352,6 +1699,39 @@ class AppLock<S : UnlockedSession>(
                 pendingPurpose = null
                 _unlockUi.update { it.copy(biometricPromptShowing = false) }
             }
+            pendingExportSaveFile?.delete()
+            pendingExportSaveFile = null
+            pendingExportSaveHold?.release(checkEnd = false)
+            pendingExportSaveHold = null
+            _pendingExportSaveRequest.value = null
+            setupRestorePickerHold?.release(checkEnd = false)
+            setupRestorePickerHold = null
+            _pendingSetupRestoreOpenRequest.value = 0
+            val hadPendingSettingsRestore = settingsRestorePickerHold != null ||
+                deferredLockedRestore != null ||
+                inspectingLockedRestore
+            settingsRestorePickerHold?.release(checkEnd = false)
+            settingsRestorePickerHold = null
+            _pendingSettingsRestoreOpenRequest.value = 0
+            deferredLockedRestore?.file?.delete()
+            deferredLockedRestore = null
+            inspectingLockedRestore = false
+            usbShareBackupPickerHold?.release(checkEnd = false)
+            usbShareBackupPickerHold = null
+            _pendingUsbShareBackupOpenRequest.value = 0
+            deferredUsbShareBackup?.file?.delete()
+            deferredUsbShareBackup = null
+            _openUsbShareRequested.value = false
+            if (hadPendingSettingsRestore) {
+                val cleanupHold = BackgroundHold()
+                work.launch {
+                    try {
+                        cancelPreparedSettingsRestore()
+                    } finally {
+                        withContext(NonCancellable + mainDispatcher) { cleanupHold.release() }
+                    }
+                }
+            }
             live?.session?.clearScreens()
         }
         if (wasOnScreen && finished && onScreen.isEmpty() && successors == 0 && backgroundPolicy.dueAt() == null) {
@@ -1394,7 +1774,12 @@ class AppLock<S : UnlockedSession>(
                 withManager { m ->
                     closeRetired()
                     val result = whileOthersStandAside { m.setUp(first, terms) }
-                    maintenanceScheduling.apply(m.config?.backgroundMaintenance != false)
+                    passphraseRequired = false
+                    maintenanceScheduling.apply(
+                        m.config?.backgroundMaintenance != false,
+                        m.messageLifetimeHours,
+                        m.pinnedLifetimeHours,
+                    )
                     publishStatus(m)
                     open(m, result.key, from, if (biometricAvailable()) FingerprintOffer.FIRST_SETUP to result.proof else null)
                 }
@@ -1404,6 +1789,226 @@ class AppLock<S : UnlockedSession>(
                 _setupUi.update { it.copy(error = describe(e)) }
             } finally {
                 first.wipe()
+                _setupUi.update { it.copy(busy = false) }
+            }
+        }
+    }
+
+    /**
+     * Requests the activity-level `OpenDocument` picker for `"Restore from backup"` on the
+     * first-run set-up screen, holding [BackgroundHold] in [AppLock] so configuration changes
+     * inside `DocumentsUI` never release the hold prematurely after a reset (`END-01`).
+     */
+    fun requestOpenSetupRestoreDocument() {
+        val from = _state.value
+        val terms = pendingTerms
+        if (from != LockState.SetupRequired || _setupUi.value.busy || (termsVersion > 0 && terms?.version != termsVersion)) {
+            return
+        }
+        _setupUi.value.restorePrompt?.file?.delete()
+        _setupUi.update { it.copy(restorePrompt = null, restoreError = null) }
+        setupRestorePickerHold?.release(checkEnd = false)
+        setupRestorePickerHold = BackgroundHold()
+        _pendingSetupRestoreOpenRequest.value = ++nextBackupDocumentRequestId
+    }
+
+    fun onSetupRestorePickerLaunched() {
+        _pendingSetupRestoreOpenRequest.value = 0
+    }
+
+    fun onSetupRestorePickerLaunchFailed() {
+        val hold = setupRestorePickerHold
+        setupRestorePickerHold = null
+        _pendingSetupRestoreOpenRequest.value = 0
+        if (_state.value == LockState.SetupRequired) {
+            _setupUi.update { it.copy(restoreError = BackupRestoreError.IO_FAILED) }
+        }
+        hold?.release()
+    }
+
+    fun onSetupRestoreDocumentChosen(openInput: (() -> InputStream?)?) {
+        val hold = setupRestorePickerHold
+        setupRestorePickerHold = null
+        _pendingSetupRestoreOpenRequest.value = 0
+        if (openInput == null) {
+            hold?.release()
+            return
+        }
+        beginSetupRestore(openInput, hold)
+    }
+
+    /**
+     * "Restore from backup" on the first-run set-up screen (main thread): inspects the selected
+     * `.proseplow` document's outer 33-byte `PPB` header and, when valid, caches the ciphertext
+     * file and opens the secure backup credentials dialog.
+     */
+    fun beginSetupRestore(openStream: () -> InputStream?) {
+        beginSetupRestore(openStream, pickerHold = null)
+    }
+
+    private fun beginSetupRestore(openStream: () -> InputStream?, pickerHold: BackgroundHold?) {
+        val from = _state.value
+        val terms = pendingTerms
+        if (from != LockState.SetupRequired || _setupUi.value.busy || (termsVersion > 0 && terms?.version != termsVersion)) {
+            pickerHold?.release()
+            return
+        }
+        _setupUi.value.restorePrompt?.file?.delete()
+        _setupUi.value = SetupUi(busy = true)
+        work.launch {
+            try {
+                when (val inspected = inspectBackup(openStream)) {
+                    is BackupInspection.Ready -> {
+                        val stillSetup = withContext(mainDispatcher) { _state.value == from }
+                        if (!stillSetup) {
+                            inspected.file.delete()
+                        } else {
+                            _setupUi.value = SetupUi(restorePrompt = SetupRestorePrompt(inspected.file, inspected.header))
+                        }
+                    }
+                    BackupInspection.Invalid -> _setupUi.value = SetupUi(restoreError = BackupRestoreError.INVALID_FILE)
+                    BackupInspection.IoFailed -> _setupUi.value = SetupUi(restoreError = BackupRestoreError.IO_FAILED)
+                }
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    _setupUi.update { it.copy(busy = false) }
+                    if (pickerHold != null) pickerHold.release() else considerEndingProcess()
+                }
+            }
+        }
+    }
+
+    /** Dismisses the first-run backup restore dialog and deletes its temporary cached ciphertext file. */
+    fun cancelSetupRestore() {
+        if (_setupUi.value.busy) return
+        _setupUi.value.restorePrompt?.file?.delete()
+        _setupUi.update { it.copy(restorePrompt = null, restoreError = null) }
+    }
+
+    /**
+     * Verifies and atomically restores the pending first-run `.proseplow` bundle under a freshly
+     * generated [DataKey] and new hardware Keystore binding key, wiping [backupPassphrase] and
+     * [exportKey] before returning.
+     */
+    fun submitSetupRestore(backupPassphrase: CharArray, exportKey: CharArray?) {
+        val from = _state.value
+        val terms = pendingTerms
+        val prompt = _setupUi.value.restorePrompt
+        if (from != LockState.SetupRequired || prompt == null || _setupUi.value.busy || (termsVersion > 0 && terms?.version != termsVersion)) {
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+            return
+        }
+        val passphraseProblem = PassphraseRules.check(backupPassphrase)
+        if (passphraseProblem != null) {
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+            _setupUi.update { it.copy(restorePrompt = prompt.copy(error = passphraseProblem.toBackupRestoreError())) }
+            return
+        }
+        val exportKeyRaw: ByteArray? = if (prompt.header.requiresExportKey) {
+            val parsed = ExportKey.parse(exportKey ?: CharArray(0))
+            exportKey?.wipe()
+            when (parsed) {
+                is ExportKey.ParseResult.Valid -> parsed.rawBytes
+                ExportKey.ParseResult.Empty -> {
+                    backupPassphrase.wipe()
+                    _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.EXPORT_KEY_EMPTY)) }
+                    return
+                }
+                is ExportKey.ParseResult.WrongWordCount -> {
+                    backupPassphrase.wipe()
+                    _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.EXPORT_KEY_WORD_COUNT)) }
+                    return
+                }
+                is ExportKey.ParseResult.UnknownWord -> {
+                    backupPassphrase.wipe()
+                    _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.EXPORT_KEY_UNKNOWN_WORD)) }
+                    return
+                }
+                ExportKey.ParseResult.ChecksumMismatch -> {
+                    backupPassphrase.wipe()
+                    _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.EXPORT_KEY_CHECKSUM)) }
+                    return
+                }
+            }
+        } else {
+            exportKey?.wipe()
+            null
+        }
+
+        _setupUi.update { it.copy(busy = true, error = null, restorePrompt = prompt.copy(error = null)) }
+        launchWork {
+            try {
+                withManager { m ->
+                    closeRetired()
+                    if (!m.canSetUp()) {
+                        prompt.file.delete()
+                        _setupUi.update { it.copy(restorePrompt = null, error = "The app is already set up") }
+                        return@withManager
+                    }
+                    val bundleKey = try {
+                        whileOthersStandAside { m.deriveBackupKey(prompt.header, backupPassphrase, exportKeyRaw) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.IO_FAILED)) }
+                        return@withManager
+                    }
+                    exportKeyRaw?.fill(0)
+                    val bundleCrypto = DataCrypto(bundleKey)
+                    val newDataKey = m.generateDataKey()
+                    val stageCrypto = DataCrypto(DataKey(newDataKey.bytes))
+                    val metadata = try {
+                        FileInputStream(prompt.file).use { stream ->
+                            backupArchive.stageRestore(stream, prompt.header, bundleCrypto, stageCrypto, clock.wallMillis())
+                        }
+                    } catch (_: UndecryptableException) {
+                        newDataKey.destroy()
+                        _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.WRONG_CREDENTIALS)) }
+                        return@withManager
+                    } catch (_: InvalidBackupBundleException) {
+                        newDataKey.destroy()
+                        _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.WRONG_CREDENTIALS)) }
+                        return@withManager
+                    } catch (_: IOException) {
+                        newDataKey.destroy()
+                        _setupUi.update { it.copy(restorePrompt = prompt.copy(error = BackupRestoreError.IO_FAILED)) }
+                        return@withManager
+                    } finally {
+                        bundleCrypto.destroy()
+                        stageCrypto.destroy()
+                    }
+
+                    val cleanupPartialInstall = {
+                        DataReset.deleteAllData(files)
+                        backupArchive.cleanTemporaryFiles()
+                    }
+                    val result = try {
+                        whileOthersStandAside { m.commitFirstRunRestore(newDataKey, backupPassphrase, metadata, terms, cleanupPartialInstall) { backupArchive.installStagedRestore() } }
+                    } catch (e: Exception) {
+                        newDataKey.destroy()
+                        backupArchive.cleanTemporaryFiles()
+                        throw e
+                    }
+                    prompt.file.delete()
+                    passphraseRequired = false
+                    maintenanceScheduling.apply(
+                        m.config?.backgroundMaintenance != false,
+                        m.messageLifetimeHours,
+                        m.pinnedLifetimeHours,
+                    )
+                    publishStatus(m)
+                    _backupRestored.value = true
+                    open(m, result.key, from, if (biometricAvailable()) FingerprintOffer.FIRST_SETUP to result.proof else null)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _setupUi.update { it.copy(error = describe(e)) }
+            } finally {
+                exportKeyRaw?.fill(0)
+                backupPassphrase.wipe()
                 _setupUi.update { it.copy(busy = false) }
             }
         }
@@ -1483,6 +2088,7 @@ class AppLock<S : UnlockedSession>(
             pendingPurpose = null
             launcher?.cancelAuthentication()
         }
+        val attempt = ++activeUnlockAttempt
         _unlockUi.update { it.copy(busy = true, wrongPassphrase = false, rejected = null, notice = null, error = null, biometricPromptShowing = false) }
         launchWork {
             try {
@@ -1490,9 +2096,53 @@ class AppLock<S : UnlockedSession>(
                     if (!withContext(mainDispatcher) { _state.value == from }) return@withManager
                     when (val result = whileOthersStandAside { m.checkPassphrase(passphrase) }) {
                         is PassphraseResult.Success -> {
-                            val again = m.config?.fingerprintInvalidated == true && biometricAvailable()
+                            if (!withContext(mainDispatcher) { _state.value == from }) {
+                                result.key.destroy()
+                                if (passphraseRequired && live == null) m.expireFingerprintPeriod()
+                                publishStatus(m)
+                                return@withManager
+                            }
+                            val (deferred, inspectingWhileUnlocking) = withContext(mainDispatcher) {
+                                val d = deferredLockedRestore.also { deferredLockedRestore = null }
+                                val insp = inspectingLockedRestore &&
+                                    (clock.elapsedMillis() - inspectingLockedRestoreStartedAtElapsed <= LockManager.PROOF_VALIDITY_MILLIS)
+                                d to insp
+                            }
+                            val freshDeferred = deferred?.takeIf {
+                                clock.elapsedMillis() - it.pickedAtElapsedMillis <= LockManager.PROOF_VALIDITY_MILLIS
+                            }
+                            if (deferred != null && freshDeferred == null) {
+                                deferred.file.delete()
+                            }
+                            val shouldPrepareRestore = freshDeferred != null || inspectingWhileUnlocking
+                            val preparedRestoreOk = if (shouldPrepareRestore) {
+                                try {
+                                    whileOthersStandAside { m.prepareSettingsRestoreAfterUnlock(passphrase) }
+                                    true
+                                } catch (e: CancellationException) {
+                                    freshDeferred?.file?.delete()
+                                    throw e
+                                } catch (_: Exception) {
+                                    freshDeferred?.file?.delete()
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                            val resumeRestore = if (preparedRestoreOk) freshDeferred else null
+                            passphraseRequired = false
+                            val again = !preparedRestoreOk && m.config?.fingerprintInvalidated == true && biometricAvailable()
                             publishStatus(m)
                             openOrReattach(m, result.key, from, if (again) FingerprintOffer.AGAIN to result.proof else null)
+                            if (resumeRestore != null) {
+                                withContext(mainDispatcher) {
+                                    if (_state.value is LockState.Unlocked && live != null) {
+                                        _settingsRestorePrompt.value = SettingsRestorePrompt(resumeRestore.file, resumeRestore.header)
+                                    } else {
+                                        resumeRestore.file.delete()
+                                    }
+                                }
+                            }
                         }
                         is PassphraseResult.Wrong -> _unlockUi.update {
                             it.copy(wrongPassphrase = true, retryAtElapsed = retryAt(result.retryInMillis))
@@ -1510,7 +2160,9 @@ class AppLock<S : UnlockedSession>(
                 _unlockUi.update { it.copy(error = describe(e)) }
             } finally {
                 passphrase.wipe()
-                _unlockUi.update { it.copy(busy = false) }
+                withContext(NonCancellable + mainDispatcher) {
+                    if (activeUnlockAttempt == attempt) _unlockUi.update { it.copy(busy = false) }
+                }
             }
         }
     }
@@ -1526,21 +2178,21 @@ class AppLock<S : UnlockedSession>(
         if (autoPromptedGeneration == forGeneration) return
         autoPromptedGeneration = forGeneration
         val status = _status.value
-        if (status.biometricEnabled && !status.fingerprintPeriodOver) requestBiometricUnlock()
+        if (!passphraseRequired && status.biometricEnabled && !status.fingerprintPeriodOver) requestBiometricUnlock()
     }
 
     fun requestBiometricUnlock() {
-        if (unlockPromptPreparing || _unlockUi.value.biometricPromptShowing || _unlockUi.value.busy || _state.value !is LockState.Locked) return
+        if (passphraseRequired || unlockPromptPreparing || _unlockUi.value.biometricPromptShowing || _unlockUi.value.busy || _state.value !is LockState.Locked) return
         unlockPromptPreparing = true
         launchWork {
             try {
                 val cipher = withManager { m ->
                     dropBiometricIfGone(m)
-                    val result = m.biometricUnlockCipher()
+                    val result = if (passphraseRequired) BiometricCipherResult.PeriodOver else m.biometricUnlockCipher()
                     publishStatus(m)
                     (result as? BiometricCipherResult.Ready)?.cipher
                 }
-                if (cipher != null) launchPrompt(BiometricPurpose.UNLOCK, cipher)
+                if (cipher != null && !passphraseRequired) launchPrompt(BiometricPurpose.UNLOCK, cipher)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1561,7 +2213,7 @@ class AppLock<S : UnlockedSession>(
         val shown = withContext(mainDispatcher) {
             // An unlock prompt is only for the lock screen; the passphrase may have been faster.
             val wanted = if (purpose == BiometricPurpose.UNLOCK) {
-                _state.value is LockState.Locked && !_unlockUi.value.busy && pendingPurpose == null
+                _state.value is LockState.Locked && !_unlockUi.value.busy && pendingPurpose == null && !passphraseRequired && !_status.value.fingerprintPeriodOver
             } else {
                 live != null && pendingPurpose == null
             }
@@ -1596,10 +2248,11 @@ class AppLock<S : UnlockedSession>(
         pendingPurpose = null
         val from = _state.value
         val unlocking = purpose == BiometricPurpose.UNLOCK
-        if (unlocking && (_unlockUi.value.busy || from !is LockState.Locked)) {
+        if (unlocking && (passphraseRequired || _unlockUi.value.busy || from !is LockState.Locked)) {
             _unlockUi.update { it.copy(biometricPromptShowing = false) }
             return
         }
+        val attempt = if (unlocking) ++activeUnlockAttempt else 0
         _unlockUi.update { it.copy(busy = if (unlocking) true else it.busy, biometricPromptShowing = false) }
         launchWork {
             try {
@@ -1616,7 +2269,7 @@ class AppLock<S : UnlockedSession>(
                         }
                         if (!ok) m.cancelBiometricEnrollment()
                         _unlockUi.update { it.copy(notice = if (ok) BiometricNotice.ENROLLED else BiometricNotice.ENROLL_FAILED) }
-                    } else if (cipher != null && withContext(mainDispatcher) { _state.value == from }) {
+                    } else if (cipher != null && !passphraseRequired && withContext(mainDispatcher) { !passphraseRequired && _state.value == from }) {
                         when (val result = m.unlockWithBiometric(cipher)) {
                             is BiometricUnlockResult.Unlocked -> openOrReattach(m, result.key, from, offer = null)
                             BiometricUnlockResult.NotEnabled, BiometricUnlockResult.Removed ->
@@ -1635,7 +2288,11 @@ class AppLock<S : UnlockedSession>(
             } catch (e: Exception) {
                 _unlockUi.update { it.copy(error = describe(e)) }
             } finally {
-                if (unlocking) _unlockUi.update { it.copy(busy = false) }
+                if (unlocking) {
+                    withContext(NonCancellable + mainDispatcher) {
+                        if (activeUnlockAttempt == attempt) _unlockUi.update { it.copy(busy = false) }
+                    }
+                }
             }
         }
     }
@@ -1716,6 +2373,8 @@ class AppLock<S : UnlockedSession>(
         when (val result = whileOthersStandAside { m.checkPassphrase(passphrase) }) {
             is PassphraseResult.Success -> {
                 result.key.destroy() // The session already has the key.
+                if (live != null) passphraseRequired = false
+                else if (passphraseRequired) m.expireFingerprintPeriod()
                 PassphraseCheck.Ok(result.proof)
             }
             is PassphraseResult.Wrong -> {
@@ -1789,10 +2448,24 @@ class AppLock<S : UnlockedSession>(
     suspend fun setFingerprintPeriod(seconds: Int) = op { m -> m.setFingerprintPeriod(seconds) }
 
     /**
-     * The readable copy of how long messages are kept, written when the user changes the setting
-     * (the setting itself is the session's). @throws IOException when it could not be written.
+     * The readable copy of how long chats are kept, written when the user changes the setting
+     * (the setting itself is the session's), and updating the maintenance job's schedule to
+     * match. @throws IOException when it could not be written.
      */
-    suspend fun setMessageLifetimeDays(days: Int) = op { m -> m.setMessageLifetimeDays(days) }
+    suspend fun setMessageLifetimeHours(hours: Int) = op { m ->
+        m.setMessageLifetimeHours(hours)
+        maintenanceScheduling.apply(m.config?.backgroundMaintenance != false, m.messageLifetimeHours, m.pinnedLifetimeHours)
+    }
+
+    /**
+     * The readable copy of how long pinned chats are kept, written when the user changes the
+     * setting (the setting itself is the session's), and updating the maintenance job's schedule
+     * to match. @throws IOException when it could not be written.
+     */
+    suspend fun setPinnedLifetimeHours(hours: Int) = op { m ->
+        m.setPinnedLifetimeHours(hours)
+        maintenanceScheduling.apply(m.config?.backgroundMaintenance != false, m.messageLifetimeHours, m.pinnedLifetimeHours)
+    }
 
     /**
      * The readable copy of the switch that keeps the model's memory, written when the user
@@ -1807,7 +2480,7 @@ class AppLock<S : UnlockedSession>(
      */
     suspend fun setBackgroundMaintenance(enabled: Boolean) = op { m ->
         m.setBackgroundMaintenance(enabled)
-        maintenanceScheduling.apply(enabled)
+        maintenanceScheduling.apply(enabled, m.messageLifetimeHours, m.pinnedLifetimeHours)
     }
 
     // --- Background maintenance -----------------------------------------------------------------
@@ -1837,6 +2510,7 @@ class AppLock<S : UnlockedSession>(
      * and the hold is released at once. Every way the run can end therefore either releases the
      * hold or hands `release` to [onFinished].
      */
+    @OptIn(DelicateCoroutinesApi::class)
     fun startMaintenance(startedForIt: Boolean, onFinished: (release: () -> Unit) -> Unit): Job {
         maintenanceRuns++
         val start = starting
@@ -1877,8 +2551,770 @@ class AppLock<S : UnlockedSession>(
         }
     }
 
+    /**
+     * Acquires a hold on the process for a background wakeup or boot-reschedule run (main thread).
+     * While held, [considerEndingProcess] does not end the process; calling the returned release
+     * callback on the main thread drops the hold once and re-evaluates [considerEndingProcess] so
+     * a locked, off-screen process ends immediately when the wakeup finishes.
+     */
+    fun acquireBackgroundHold(): () -> Unit {
+        val hold = BackgroundHold()
+        return { hold.release() }
+    }
+
     /** Whether an answer under way is finished behind the app's own lock; see the class comment. */
     suspend fun setFinishAnswerAfterLocking(enabled: Boolean) = op { m -> m.setFinishAnswerAfterLocking(enabled) }
+
+    fun backupRestoredShown() {
+        _backupRestored.value = false
+    }
+
+    fun backupExportedToastShown() {
+        _backupExportedToast.value = false
+    }
+
+    fun backupErrorToastShown() {
+        _backupErrorToast.value = null
+    }
+
+    fun clearSettingsBackupFeedback() {
+        _settingsBackupExported.value = false
+        _settingsBackupError.value = null
+    }
+
+    fun usbShareOpenRequestConsumed() {
+        _openUsbShareRequested.value = false
+    }
+
+    /**
+     * Requests the activity-level `OpenDocument` picker for attaching an optional encrypted
+     * `.proseplow` backup on `"Share app over USB"`, holding [BackgroundHold] so `"Lock after:
+     * Immediately"` (`LOCK-14`) or rotation inside `DocumentsUI` never lets `END-01` terminate the
+     * process before the picker returns.
+     */
+    fun requestOpenUsbShareBackupDocument() {
+        if (_state.value !is LockState.Unlocked || live == null) return
+        deferredUsbShareBackup?.file?.delete()
+        deferredUsbShareBackup = null
+        usbShareBackupPickerHold?.release(checkEnd = false)
+        usbShareBackupPickerHold = BackgroundHold()
+        _pendingUsbShareBackupOpenRequest.value = ++nextBackupDocumentRequestId
+    }
+
+    fun onUsbShareBackupPickerLaunched() {
+        _pendingUsbShareBackupOpenRequest.value = 0
+    }
+
+    fun onUsbShareBackupPickerLaunchFailed() {
+        val hold = usbShareBackupPickerHold
+        usbShareBackupPickerHold = null
+        _pendingUsbShareBackupOpenRequest.value = 0
+        val active = live
+        if (_state.value is LockState.Unlocked && active != null) {
+            active.session.onUsbShareBackupPickFailed(invalidFile = false)
+        } else {
+            _backupErrorToast.value = BackupRestoreError.IO_FAILED
+        }
+        hold?.release()
+    }
+
+    /**
+     * Validates the outer 33-byte `"PPB"` v1 header and size bounds (`34 B..256 MiB`) of the
+     * document chosen for `"Share app over USB"`, adopting the staged ciphertext immediately when
+     * still unlocked or holding it for up to [LockManager.PROOF_VALIDITY_MILLIS] across an
+     * immediate lock (`LOCK-14`).
+     */
+    fun onUsbShareBackupDocumentChosen(
+        displayName: String?,
+        openInput: (() -> InputStream?)?,
+    ) {
+        val hold = usbShareBackupPickerHold
+        usbShareBackupPickerHold = null
+        _pendingUsbShareBackupOpenRequest.value = 0
+        if (openInput == null) {
+            if (hold != null) hold.release() else considerEndingProcess()
+            return
+        }
+        work.launch {
+            try {
+                val inspected = inspectBackup(openInput)
+                withContext(NonCancellable + mainDispatcher) {
+                    when (inspected) {
+                        is BackupInspection.Ready -> {
+                            if (inspected.file.length() <= BackupHeader.SIZE) {
+                                inspected.file.delete()
+                                val active = live
+                                if (_state.value is LockState.Unlocked && active != null) {
+                                    active.session.onUsbShareBackupPickFailed(invalidFile = true)
+                                } else {
+                                    _backupErrorToast.value = BackupRestoreError.INVALID_FILE
+                                }
+                            } else {
+                                val active = live
+                                when {
+                                    _state.value is LockState.Unlocked && active != null -> {
+                                        active.session.adoptStagedUsbShareBackup(displayName, inspected.file)
+                                    }
+                                    _state.value is LockState.Locked -> {
+                                        deferredUsbShareBackup?.file?.delete()
+                                        deferredUsbShareBackup = DeferredUsbShareBackup(
+                                            displayName = displayName,
+                                            file = inspected.file,
+                                            pickedAtElapsedMillis = clock.elapsedMillis(),
+                                        )
+                                    }
+                                    else -> inspected.file.delete()
+                                }
+                            }
+                        }
+                        BackupInspection.Invalid -> {
+                            val active = live
+                            if (_state.value is LockState.Unlocked && active != null) {
+                                active.session.onUsbShareBackupPickFailed(invalidFile = true)
+                            } else {
+                                _backupErrorToast.value = BackupRestoreError.INVALID_FILE
+                            }
+                        }
+                        BackupInspection.IoFailed -> {
+                            val active = live
+                            if (_state.value is LockState.Unlocked && active != null) {
+                                active.session.onUsbShareBackupPickFailed(invalidFile = false)
+                            } else {
+                                _backupErrorToast.value = BackupRestoreError.IO_FAILED
+                            }
+                        }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    if (hold != null) hold.release() else considerEndingProcess()
+                }
+            }
+        }
+    }
+
+    /**
+     * Hands an already-sealed `.proseplow` ciphertext temp file to [AppLock] and requests the
+     * activity-level `CreateDocument` launcher, holding [acquireBackgroundHold] so `"Lock after:
+     * Immediately"` can lock the session (`LOCK-14`) without deleting the ciphertext or letting
+     * `END-01` abort the file copy.
+     */
+    fun requestSaveExportedBackup(sealedTempFile: File, suggestedFileName: String) {
+        pendingExportSaveFile?.delete()
+        pendingExportSaveFile = sealedTempFile
+        pendingExportSaveHold?.release(checkEnd = false)
+        pendingExportSaveHold = BackgroundHold()
+        _settingsBackupExported.value = false
+        _settingsBackupError.value = null
+        _pendingExportSaveRequest.value = PendingExportSaveRequest(++nextBackupDocumentRequestId, suggestedFileName)
+    }
+
+    fun onExportSavePickerLaunched(requestId: Int) {
+        if (_pendingExportSaveRequest.value?.id == requestId) {
+            _pendingExportSaveRequest.value = null
+        }
+    }
+
+    fun onExportSavePickerLaunchFailed() {
+        val tempFile = pendingExportSaveFile
+        pendingExportSaveFile = null
+        val hold = pendingExportSaveHold
+        pendingExportSaveHold = null
+        _pendingExportSaveRequest.value = null
+        tempFile?.delete()
+        if (_state.value is LockState.Unlocked) {
+            _settingsBackupError.value = BackupRestoreError.IO_FAILED
+        } else {
+            _backupErrorToast.value = BackupRestoreError.IO_FAILED
+        }
+        hold?.release()
+    }
+
+    /**
+     * Streams the sealed `.proseplow` ciphertext file queued by [requestSaveExportedBackup] to
+     * [openOutput] (or deletes it on `null` cancellation) and releases the background picker hold.
+     */
+    fun completeSaveExportedBackup(openOutput: (() -> OutputStream?)?) {
+        val tempFile = pendingExportSaveFile
+        pendingExportSaveFile = null
+        val hold = pendingExportSaveHold
+        pendingExportSaveHold = null
+        _pendingExportSaveRequest.value = null
+        if (tempFile == null) {
+            hold?.release()
+            return
+        }
+        if (openOutput == null) {
+            tempFile.delete()
+            hold?.release()
+            return
+        }
+        work.launch {
+            var saved = false
+            try {
+                saved = try {
+                    val out = openOutput() ?: throw IOException("Could not open destination output stream")
+                    out.use { sink ->
+                        FileInputStream(tempFile).use { source ->
+                            source.copyTo(sink, bufferSize = 64 * 1024)
+                        }
+                        sink.flush()
+                    }
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    tempFile.delete()
+                }
+                withContext(NonCancellable + mainDispatcher) {
+                    if (_state.value is LockState.Unlocked) {
+                        if (saved) {
+                            _settingsBackupExported.value = true
+                        } else {
+                            _settingsBackupError.value = BackupRestoreError.IO_FAILED
+                        }
+                    } else if (saved) {
+                        _backupExportedToast.value = true
+                    } else {
+                        _backupErrorToast.value = BackupRestoreError.IO_FAILED
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    if (hold != null) hold.release() else considerEndingProcess()
+                }
+            }
+        }
+    }
+
+    /**
+     * Requests the activity-level `OpenDocument` picker for `"Restore backup"` in Security
+     * Settings after current-passphrase confirmation, holding [BackgroundHold] across the picker
+     * transition.
+     */
+    fun requestOpenSettingsRestoreDocument() {
+        _settingsRestorePrompt.value?.file?.delete()
+        _settingsRestorePrompt.value = null
+        deferredLockedRestore?.file?.delete()
+        deferredLockedRestore = null
+        inspectingLockedRestore = false
+        settingsRestorePickerHold?.release(checkEnd = false)
+        settingsRestorePickerHold = BackgroundHold()
+        _settingsBackupExported.value = false
+        _settingsBackupError.value = null
+        _pendingSettingsRestoreOpenRequest.value = ++nextBackupDocumentRequestId
+    }
+
+    fun onSettingsRestorePickerLaunched() {
+        _pendingSettingsRestoreOpenRequest.value = 0
+    }
+
+    fun onSettingsRestorePickerLaunchFailed() {
+        val hold = settingsRestorePickerHold ?: BackgroundHold()
+        settingsRestorePickerHold = null
+        _pendingSettingsRestoreOpenRequest.value = 0
+        inspectingLockedRestore = false
+        work.launch {
+            try {
+                cancelPreparedSettingsRestore()
+                withContext(NonCancellable + mainDispatcher) {
+                    if (_state.value is LockState.Unlocked) {
+                        _settingsBackupError.value = BackupRestoreError.IO_FAILED
+                    } else {
+                        _backupErrorToast.value = BackupRestoreError.IO_FAILED
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + mainDispatcher) { hold.release() }
+            }
+        }
+    }
+
+    /**
+     * Handles the document returned by the activity-level `OpenDocument` picker for Settings
+     * restore, either opening [settingsRestorePrompt] immediately while unlocked or deferring it
+     * across an immediate lock (`LOCK-14`) for the next passphrase unlock within 2 minutes.
+     */
+    fun onSettingsRestoreDocumentChosen(openInput: (() -> InputStream?)?) {
+        val hold = settingsRestorePickerHold
+        settingsRestorePickerHold = null
+        _pendingSettingsRestoreOpenRequest.value = 0
+        if (openInput == null) {
+            inspectingLockedRestore = false
+            work.launch {
+                try {
+                    cancelPreparedSettingsRestore()
+                } finally {
+                    withContext(NonCancellable + mainDispatcher) {
+                        if (hold != null) hold.release() else considerEndingProcess()
+                    }
+                }
+            }
+            return
+        }
+        if (_state.value !is LockState.Unlocked) {
+            inspectingLockedRestore = true
+            inspectingLockedRestoreStartedAtElapsed = clock.elapsedMillis()
+            requirePassphraseWhileLocked()
+        }
+        work.launch {
+            try {
+                when (val inspected = inspectBackup(openInput)) {
+                    is BackupInspection.Ready -> withManager { m ->
+                        val hasPending = m.hasPendingRestore()
+                        withContext(mainDispatcher) {
+                            inspectingLockedRestore = false
+                            when (_state.value) {
+                                is LockState.Unlocked -> {
+                                    if (hasPending) {
+                                        _settingsRestorePrompt.value?.file?.delete()
+                                        _settingsRestorePrompt.value = SettingsRestorePrompt(inspected.file, inspected.header)
+                                    } else {
+                                        inspected.file.delete()
+                                        _settingsBackupError.value = BackupRestoreError.IO_FAILED
+                                    }
+                                }
+                                is LockState.Locked -> {
+                                    deferredLockedRestore?.file?.delete()
+                                    deferredLockedRestore = DeferredLockedRestore(inspected.file, inspected.header, clock.elapsedMillis())
+                                    requirePassphraseWhileLocked()
+                                }
+                                else -> inspected.file.delete()
+                            }
+                        }
+                    }
+                    BackupInspection.Invalid -> {
+                        cancelPreparedSettingsRestore()
+                        withContext(mainDispatcher) {
+                            inspectingLockedRestore = false
+                            if (_state.value is LockState.Unlocked) {
+                                _settingsBackupError.value = BackupRestoreError.INVALID_FILE
+                            } else {
+                                _backupErrorToast.value = BackupRestoreError.INVALID_FILE
+                            }
+                        }
+                    }
+                    BackupInspection.IoFailed -> {
+                        cancelPreparedSettingsRestore()
+                        withContext(mainDispatcher) {
+                            inspectingLockedRestore = false
+                            if (_state.value is LockState.Unlocked) {
+                                _settingsBackupError.value = BackupRestoreError.IO_FAILED
+                            } else {
+                                _backupErrorToast.value = BackupRestoreError.IO_FAILED
+                            }
+                        }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable + mainDispatcher) {
+                    inspectingLockedRestore = false
+                    if (hold != null) hold.release() else considerEndingProcess()
+                }
+            }
+        }
+    }
+
+    /** Dismisses [settingsRestorePrompt] and cancels the prepared restore ticket. */
+    fun cancelSettingsRestorePrompt() {
+        val current = _settingsRestorePrompt.value ?: return
+        if (current.busy) return
+        current.file.delete()
+        _settingsRestorePrompt.value = null
+        launchWork { cancelPreparedSettingsRestore() }
+    }
+
+    /**
+     * Submits [backupPassphrase] and optional [exportKey] for [settingsRestorePrompt] on
+     * [AppLock]'s own work scope so `session.viewModelStore.clear()` during session swap never
+     * cancels the restore mid-commit.
+     */
+    fun submitSettingsRestore(backupPassphrase: CharArray, exportKey: CharArray?) {
+        val prompt = _settingsRestorePrompt.value
+        if (prompt == null || prompt.busy) {
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+            return
+        }
+        _settingsRestorePrompt.value = prompt.copy(busy = true, error = null)
+        launchWork {
+            val outcome = try {
+                commitRestoreFromSettings(prompt.file, prompt.header, backupPassphrase, exportKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+            }
+            withContext(NonCancellable + mainDispatcher) {
+                when (outcome) {
+                    SettingsRestoreOutcome.Restored -> {
+                        _settingsRestorePrompt.value = null
+                    }
+                    is SettingsRestoreOutcome.Failed -> {
+                        if (_state.value is LockState.Unlocked) {
+                            _settingsRestorePrompt.update { cur -> cur?.copy(busy = false, error = outcome.error) }
+                        } else {
+                            prompt.file.delete()
+                            _settingsRestorePrompt.value = null
+                        }
+                    }
+                    SettingsRestoreOutcome.Expired -> {
+                        prompt.file.delete()
+                        _settingsRestorePrompt.value = null
+                        if (_state.value is LockState.Unlocked) {
+                            _settingsBackupError.value = BackupRestoreError.IO_FAILED
+                        }
+                    }
+                    SettingsRestoreOutcome.Locked -> {
+                        prompt.file.delete()
+                        _settingsRestorePrompt.value = null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Reads and validates the 33-byte outer `PPB` v1 header from [openStream] and caches the
+     * bounded ciphertext stream into `cacheDir` so the credentials dialog can retry on typos
+     * without re-opening the system document picker.
+     */
+    suspend fun inspectBackup(openStream: () -> InputStream?): BackupInspection = withContext(ioDispatcher) {
+        val minMem = withManager { m -> m.minBackupMemoryKiB }
+        var tempFile: File? = null
+        try {
+            val stream = openStream() ?: return@withContext BackupInspection.IoFailed
+            stream.use { input ->
+                val header = BackupHeader.readAndValidate(input, minMem)
+                val cacheFile = newBackupCacheFile("import")
+                tempFile = cacheFile
+                FileOutputStream(cacheFile).use { out ->
+                    out.write(header.bytes())
+                    val buf = ByteArray(64 * 1024)
+                    var total = BackupHeader.SIZE.toLong()
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_BACKUP_FILE_BYTES) {
+                            throw InvalidBackupBundleException("Backup file exceeds maximum supported size")
+                        }
+                        if (n > 0) out.write(buf, 0, n)
+                    }
+                    out.fd.sync()
+                }
+                BackupInspection.Ready(cacheFile, header)
+            }
+        } catch (e: CancellationException) {
+            tempFile?.delete()
+            throw e
+        } catch (_: InvalidBackupBundleException) {
+            tempFile?.delete()
+            BackupInspection.Invalid
+        } catch (_: IOException) {
+            tempFile?.delete()
+            BackupInspection.IoFailed
+        } catch (_: RuntimeException) {
+            tempFile?.delete()
+            BackupInspection.IoFailed
+        }
+    }
+
+    /**
+     * Verifies [currentPassphrase] (`PASS-12`), flushes the unlocked session's stores, derives the
+     * portable Argon2id + HKDF bundle key (with a fresh 10-word [ExportKey] when
+     * [requireExportKey] is true), seals the `.proseplow` bundle to a private temp file in
+     * `cacheDir`, and wipes [currentPassphrase] and raw key material before returning.
+     */
+    suspend fun exportBackupToCache(
+        currentPassphrase: CharArray,
+        requireExportKey: Boolean,
+    ): ExportBackupOutcome {
+        var generated: ExportKey.Generated? = null
+        var tempFile: File? = null
+        try {
+            val activeSnapshot = withContext(mainDispatcher) { live } ?: return ExportBackupOutcome.Locked
+            val checkOutcome = op { m ->
+                if (live !== activeSnapshot) return@op null
+                when (val res = whileOthersStandAside { m.checkPassphrase(currentPassphrase) }) {
+                    is PassphraseResult.Success -> {
+                        res.key.destroy()
+                        passphraseRequired = false
+                        ExportBackupOutcome.Ready(File(""), null)
+                    }
+                    is PassphraseResult.Wrong -> {
+                        _unlockUi.update { it.copy(retryAtElapsed = retryAt(res.retryInMillis)) }
+                        ExportBackupOutcome.WrongPassphrase(res.retryInMillis)
+                    }
+                    is PassphraseResult.Throttled -> {
+                        _unlockUi.update { it.copy(retryAtElapsed = retryAt(res.retryInMillis)) }
+                        ExportBackupOutcome.Throttled(res.retryInMillis)
+                    }
+                    is PassphraseResult.Rejected -> ExportBackupOutcome.Rejected(res.problem)
+                    is PassphraseResult.Unrecoverable -> ExportBackupOutcome.Failed
+                }
+            } ?: return ExportBackupOutcome.Locked
+            if (checkOutcome !is ExportBackupOutcome.Ready) return checkOutcome
+
+            activeSnapshot.session.prepareForBackupExport()
+
+            return op { m ->
+                val active = live
+                if (active !== activeSnapshot) return@op ExportBackupOutcome.Locked
+                val header = m.newBackupHeader(requireExportKey)
+                val metadata = m.currentPolicyMetadata(appVersionCode)
+                if (requireExportKey) {
+                    generated = ExportKey.generate()
+                }
+                val bundleKey = whileOthersStandAside { m.deriveBackupKey(header, currentPassphrase, generated?.rawBytes) }
+                generated?.wipeRaw()
+                val bundleCrypto = DataCrypto(bundleKey)
+                val outFile = newBackupCacheFile("export")
+                tempFile = outFile
+                try {
+                    FileOutputStream(outFile).use { out ->
+                        backupArchive.export(out, header, metadata, active.crypto, bundleCrypto)
+                        out.fd.sync()
+                    }
+                    val words = generated?.words
+                    tempFile = null // Handed over to the caller.
+                    ExportBackupOutcome.Ready(outFile, words)
+                } finally {
+                    bundleCrypto.destroy()
+                }
+            }
+        } catch (e: CancellationException) {
+            tempFile?.delete()
+            throw e
+        } catch (_: Exception) {
+            tempFile?.delete()
+            return ExportBackupOutcome.Failed
+        } finally {
+            generated?.wipeRaw()
+            currentPassphrase.wipe()
+        }
+    }
+
+    /**
+     * Step 1 of restoring a backup from Security Settings: confirms [currentPassphrase] (`PASS-12`)
+     * and pre-wraps a rotated [DataKey] under a fresh binding key generation so [currentPassphrase]
+     * is wiped immediately before the system document picker opens.
+     */
+    suspend fun prepareRestoreFromSettings(currentPassphrase: CharArray): PassphraseCheck {
+        try {
+            return op { m ->
+                if (live == null) return@op PassphraseCheck.Failed
+                when (val result = whileOthersStandAside { m.prepareSettingsRestore(currentPassphrase) }) {
+                    is PassphraseResult.Success -> {
+                        passphraseRequired = false
+                        PassphraseCheck.Ok(result.proof)
+                    }
+                    is PassphraseResult.Wrong -> {
+                        _unlockUi.update { it.copy(retryAtElapsed = retryAt(result.retryInMillis)) }
+                        PassphraseCheck.Wrong(result.retryInMillis)
+                    }
+                    is PassphraseResult.Throttled -> {
+                        _unlockUi.update { it.copy(retryAtElapsed = retryAt(result.retryInMillis)) }
+                        PassphraseCheck.Throttled(result.retryInMillis)
+                    }
+                    is PassphraseResult.Rejected -> PassphraseCheck.Rejected(result.problem)
+                    is PassphraseResult.Unrecoverable -> PassphraseCheck.Failed
+                }
+            }
+        } finally {
+            currentPassphrase.wipe()
+        }
+    }
+
+    /** Discards any uncommitted Settings restore key and binding key generation. */
+    suspend fun cancelPreparedSettingsRestore() {
+        try {
+            op { m -> m.cancelPendingRestore() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Step 2 of restoring a backup from Security Settings: verifies and stages the entire
+     * [bundleFile] under the pre-rotated [DataKey] without touching live state, then closes the
+     * old session, replaces the stores atomically, deletes old Keystore keys, and opens the
+     * restored unlocked session.
+     */
+    suspend fun commitRestoreFromSettings(
+        bundleFile: File,
+        header: BackupHeader,
+        backupPassphrase: CharArray,
+        exportKey: CharArray?,
+    ): SettingsRestoreOutcome {
+        var exportKeyRaw: ByteArray? = null
+        try {
+            PassphraseRules.check(backupPassphrase)?.let { problem ->
+                return SettingsRestoreOutcome.Failed(problem.toBackupRestoreError())
+            }
+            if (header.requiresExportKey) {
+                when (val parsed = ExportKey.parse(exportKey ?: CharArray(0))) {
+                    is ExportKey.ParseResult.Valid -> exportKeyRaw = parsed.rawBytes
+                    ExportKey.ParseResult.Empty -> return SettingsRestoreOutcome.Failed(BackupRestoreError.EXPORT_KEY_EMPTY)
+                    is ExportKey.ParseResult.WrongWordCount -> return SettingsRestoreOutcome.Failed(BackupRestoreError.EXPORT_KEY_WORD_COUNT)
+                    is ExportKey.ParseResult.UnknownWord -> return SettingsRestoreOutcome.Failed(BackupRestoreError.EXPORT_KEY_UNKNOWN_WORD)
+                    ExportKey.ParseResult.ChecksumMismatch -> return SettingsRestoreOutcome.Failed(BackupRestoreError.EXPORT_KEY_CHECKSUM)
+                }
+            }
+
+            return withContext(ioDispatcher) {
+                withManager { m ->
+                    try {
+                        val stillUnlocked = withContext(mainDispatcher) { _state.value is LockState.Unlocked && live != null }
+                        if (!stillUnlocked) {
+                            m.cancelPendingRestore()
+                            bundleFile.delete()
+                            return@withManager SettingsRestoreOutcome.Locked
+                        }
+                        if (!m.hasPendingRestore()) {
+                            bundleFile.delete()
+                            return@withManager SettingsRestoreOutcome.Expired
+                        }
+
+                        val bundleKey = try {
+                            whileOthersStandAside { m.deriveBackupKey(header, backupPassphrase, exportKeyRaw) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+                        }
+                        exportKeyRaw?.fill(0)
+                        val bundleCrypto = DataCrypto(bundleKey)
+                        val stageCrypto = try {
+                            m.pendingRestoreStagingCrypto()
+                        } catch (e: CancellationException) {
+                            bundleCrypto.destroy()
+                            throw e
+                        } catch (_: Exception) {
+                            bundleCrypto.destroy()
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+                        }
+                        val metadata = try {
+                            FileInputStream(bundleFile).use { stream ->
+                                backupArchive.stageRestore(stream, header, bundleCrypto, stageCrypto, clock.wallMillis())
+                            }
+                        } catch (_: UndecryptableException) {
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.WRONG_CREDENTIALS)
+                        } catch (_: InvalidBackupBundleException) {
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.WRONG_CREDENTIALS)
+                        } catch (_: IOException) {
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            return@withManager SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+                        } finally {
+                            bundleCrypto.destroy()
+                            stageCrypto.destroy()
+                        }
+
+                        // Bundle authenticated completely in staging. From this point on, run under
+                        // NonCancellable so viewModelStore.clear() during leaveUnlocked can never
+                        // abort the atomic commit mid-flight.
+                        withContext(NonCancellable) {
+                            val readyToSwap = withContext(mainDispatcher) {
+                                if (_state.value !is LockState.Unlocked || live == null) {
+                                    false
+                                } else {
+                                    if (awaitingKeepAlive.isNotEmpty()) answerKeepAliveQuestion(SessionClose.IMMEDIATE)
+                                    leaveUnlocked(SessionEnd.RESET)
+                                    lease?.let { if (release(it)) retire(it.live, SessionClose.IMMEDIATE) }
+                                    _unlockUi.value = UnlockUi()
+                                    _state.value = LockState.Starting
+                                    true
+                                }
+                            }
+                            bundleFile.delete()
+                            if (!readyToSwap) {
+                                backupArchive.cleanTemporaryFiles()
+                                m.cancelPendingRestore()
+                                return@withContext SettingsRestoreOutcome.Locked
+                            }
+
+                            var rotatedKey: DataKey? = null
+                            var newCrypto: DataCrypto? = null
+                            var resetBegun = false
+                            try {
+                                closeRetired()
+                                awaitSessionsStopped()
+                                resetBegun = true
+                                onBeforeReset()
+
+                                val committedKey = m.commitSettingsRestore(metadata) {
+                                    backupArchive.installStagedRestore()
+                                }
+                                rotatedKey = committedKey
+                                maintenanceScheduling.apply(
+                                    m.config?.backgroundMaintenance != false,
+                                    m.messageLifetimeHours,
+                                    m.pinnedLifetimeHours,
+                                )
+                                val openedCrypto = DataCrypto(committedKey)
+                                newCrypto = openedCrypto
+                                val newSession = openSession(
+                                    openedCrypto,
+                                    ReadableCopies(m.messageLifetimeHours, m.keepModelMemory, m.pinnedLifetimeHours, m.inboxPublicKey),
+                                )
+                                copySettings(m, newSession)
+                                publishStatus(m)
+                                val opened = Live(newSession, openedCrypto, committedKey)
+                                rotatedKey = null
+                                newCrypto = null
+                                withContext(mainDispatcher) {
+                                    _backupRestored.value = true
+                                    show(opened, offer = null)
+                                }
+                                closeRetired()
+                                SettingsRestoreOutcome.Restored
+                            } catch (e: Exception) {
+                                newCrypto?.destroy()
+                                rotatedKey?.destroy()
+                                backupArchive.cleanTemporaryFiles()
+                                withContext(mainDispatcher) {
+                                    _state.value = LockState.Failed(describe(e))
+                                }
+                                SettingsRestoreOutcome.Failed(BackupRestoreError.IO_FAILED)
+                            } finally {
+                                if (resetBegun) {
+                                    onAfterReset()
+                                }
+                            }
+                        }
+                    } finally {
+                        publishStatus(m)
+                    }
+                }
+            }
+        } finally {
+            exportKeyRaw?.fill(0)
+            backupPassphrase.wipe()
+            exportKey?.wipe()
+        }
+    }
+
+    private fun newBackupCacheFile(tag: String): File {
+        if (!files.cacheDir.isDirectory && !files.cacheDir.mkdirs() && !files.cacheDir.isDirectory) {
+            throw IOException("Could not create cache directory")
+        }
+        val hex = ByteArray(8).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return File(files.cacheDir, "backup-$tag-$hex.proseplow.tmp")
+    }
+
+    private fun PassphraseProblem.toBackupRestoreError(): BackupRestoreError = when (this) {
+        PassphraseProblem.EMPTY -> BackupRestoreError.PASSPHRASE_EMPTY
+        PassphraseProblem.TOO_SHORT -> BackupRestoreError.PASSPHRASE_TOO_SHORT
+        PassphraseProblem.TOO_LONG -> BackupRestoreError.PASSPHRASE_TOO_LONG
+        PassphraseProblem.DIGITS_ONLY -> BackupRestoreError.PASSPHRASE_DIGITS_ONLY
+        PassphraseProblem.MISMATCH -> BackupRestoreError.WRONG_CREDENTIALS
+    }
 
     private suspend fun <T> op(block: (LockManager) -> T): T = withContext(ioDispatcher) {
         withManager { m ->
@@ -1914,6 +3350,28 @@ class AppLock<S : UnlockedSession>(
         // A session that was being finished behind the lock ends with the rest: its files are about to go.
         lease?.let { if (release(it)) retire(it.live, SessionClose.IMMEDIATE) }
         pendingPurpose = null
+        passphraseRequired = false
+        activeUnlockAttempt++
+        pendingExportSaveFile?.delete()
+        pendingExportSaveFile = null
+        pendingExportSaveHold?.release(checkEnd = false)
+        pendingExportSaveHold = null
+        _pendingExportSaveRequest.value = null
+        setupRestorePickerHold?.release(checkEnd = false)
+        setupRestorePickerHold = null
+        _pendingSetupRestoreOpenRequest.value = 0
+        settingsRestorePickerHold?.release(checkEnd = false)
+        settingsRestorePickerHold = null
+        _pendingSettingsRestoreOpenRequest.value = 0
+        deferredLockedRestore?.file?.delete()
+        deferredLockedRestore = null
+        inspectingLockedRestore = false
+        usbShareBackupPickerHold?.release(checkEnd = false)
+        usbShareBackupPickerHold = null
+        _pendingUsbShareBackupOpenRequest.value = 0
+        deferredUsbShareBackup?.file?.delete()
+        deferredUsbShareBackup = null
+        _openUsbShareRequested.value = false
         // The terms are asked for again after every reset.
         pendingTerms = null
         _unlockUi.value = UnlockUi()
@@ -1925,7 +3383,12 @@ class AppLock<S : UnlockedSession>(
                 withManager { m ->
                     closeRetired()
                     awaitSessionsStopped()
-                    m.reset { DataReset.deleteAllData(files) }
+                    try {
+                        onBeforeReset()
+                        m.reset { DataReset.deleteAllData(files) }
+                    } finally {
+                        onAfterReset()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1974,6 +3437,7 @@ class AppLock<S : UnlockedSession>(
          * [SessionClose.IMMEDIATE].
          */
         const val KEEP_ALIVE_ANSWER_MILLIS = 5_000L
+        const val MAX_BACKUP_FILE_BYTES: Long = 256L * 1024L * 1024L
 
         // androidx.biometric.BiometricPrompt error codes (kept here so this file needs no Android UI library).
         const val ERROR_HW_UNAVAILABLE = 1

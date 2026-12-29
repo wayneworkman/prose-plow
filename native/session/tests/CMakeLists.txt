@@ -96,8 +96,9 @@ add_test(NAME session.state-never-to-file
             --nm "${CMAKE_NM}"
             --source "${CMAKE_CURRENT_SOURCE_DIR}/../src"
             --source "${CMAKE_CURRENT_SOURCE_DIR}/../../lib/src"
+            --source "${CMAKE_CURRENT_SOURCE_DIR}/../../speech/src"
             --source "${CMAKE_CURRENT_SOURCE_DIR}/../../../llama/src/main/cpp"
-            "$<TARGET_FILE:proseplow_session>" "$<TARGET_FILE:proseplow_native>")
+            "$<TARGET_FILE:proseplow_session>" "$<TARGET_FILE:proseplow_native>" "$<TARGET_FILE:proseplow_speech>")
 set_tests_properties(session.state-never-to-file PROPERTIES ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
 # The memory written out as an image and read back: a session whose memory went out and came

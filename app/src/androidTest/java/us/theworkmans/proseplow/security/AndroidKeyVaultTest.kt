@@ -161,4 +161,32 @@ class AndroidKeyVaultTest {
         assertThrows(Exception::class.java) { vault.createBiometricKey(1) }
         assertFalse(vault.contains(KeyId(KeyKind.BIOMETRIC, 1)))
     }
+
+    @Test
+    fun perJobKeysSealOpenAndDeleteUnderTestNamespaceWithoutTouchingBindingKeys() {
+        vault.createBindingKey(1)
+        vault.createJobKey("timer-job-1")
+        assertTrue(vault.hasJobKey("timer-job-1"))
+        assertEquals(setOf("timer-job-1"), vault.jobKeyIds())
+        assertEquals("job keys are excluded from binding/biometric KeyId set", setOf(KeyId(KeyKind.BINDING, 1)), vault.keys())
+        assertTrue(testAliases().contains(DeviceTests.NAMESPACE + KeyId.jobAlias("timer-job-1")))
+
+        val jobInfo = info(DeviceTests.NAMESPACE + KeyId.jobAlias("timer-job-1"))
+        assertFalse(jobInfo.isUserAuthenticationRequired)
+        assertEquals(256, jobInfo.keySize)
+
+        val aad = "proseplow:job:timer-job-1:v1".toByteArray(Charsets.UTF_8)
+        val payload = "wake prompt payload".toByteArray(Charsets.UTF_8)
+        val wrapped = vault.sealWithJobKey("timer-job-1", aad, payload)
+        assertArrayEquals(payload, vault.openWithJobKey("timer-job-1", aad, wrapped))
+        assertThrows(UndecryptableException::class.java) {
+            vault.openWithJobKey("timer-job-1", "wrong-aad".toByteArray(Charsets.UTF_8), wrapped)
+        }
+
+        vault.deleteJobKey("timer-job-1")
+        assertFalse(vault.hasJobKey("timer-job-1"))
+        assertThrows(KeyUnavailableException::class.java) {
+            vault.openWithJobKey("timer-job-1", aad, wrapped)
+        }
+    }
 }

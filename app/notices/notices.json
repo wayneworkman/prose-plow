@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "about": "The third-party components inside an APK of Prose Plow, maintained by hand. The build (generate<Variant>ThirdPartyNotices in app/build.gradle.kts) fails unless the jvm-library entries are exactly the runtime classpath; ThirdPartyNoticesTest ties the models, llama.cpp and the NDK to the build's pins and this list to NOTICES.txt, which is the text the app shows. README.md, \"Licence and third-party notices\", says what to do when either fails.",
+  "about": "The third-party components inside an APK of Prose Plow, maintained by hand. The build (generate<Variant>ThirdPartyNotices in app/build.gradle.kts) fails unless the jvm-library entries are exactly the runtime classpath; ThirdPartyNoticesTest ties the models, llama.cpp and the NDK to the build's pins and this list to NOTICES.txt, which is the text the app shows. docs/development.md, \"Licence and third-party notices\", says what to do when either fails.",
   "licence_texts": {
     "licences/Apache-2.0.txt": {
       "spdx": "Apache-2.0",
@@ -1885,20 +1885,99 @@
       "kind": "model",
       "name": "Shard-2",
       "model_id": "shard-2",
-      "repository": "Glint-Research/Shard-2",
-      "revision": "46b9eb99c475694a1129ad8f3a9825d244a8ec79",
-      "version": "revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79 of https://huggingface.co/Glint-Research/Shard-2",
+      "repository": "CompactAI/Shard2",
+      "revision": "76060c1bf26032b6af504eddc7f3a084c8d4ec3f",
+      "version": "revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f of https://huggingface.co/CompactAI/Shard2",
       "licence": "MIT",
       "licence_text": "licences/MIT.txt",
       "holders": [
-        "Glint-Research, the publisher of the model's repository"
+        "Glint-Research, original publisher of Shard-2 (preserved at CompactAI/Shard2)"
       ],
       "copyright_lines": [],
       "notice": null,
-      "source": "The metadata of the model card (README.md) at the pinned revision states license: mit, and that is the only statement of a licence in the repository: it has no LICENSE file, no NOTICE file and no copyright line in any file (7 files listed at the pinned revision: .gitattributes, README.md, Shard-2.pt, config.json, infer.py, requirements.txt, tokenizer.json). The project takes the card's declaration as the model's licence and attributes the model to the publisher of the repository; no copyright line is made up for it.",
-      "attribution": "Published by Glint-Research under the MIT License, as the metadata of its model card declares (license: mit) at revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79; the repository has no licence file and gives no copyright line.",
+      "source": "Originally published at Glint-Research/Shard-2 (revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79) and preserved with byte-for-byte identical weights, configuration, tokeniser and reference script at CompactAI/Shard2 (revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f). The metadata of the model card (README.md) at both revisions states license: mit, and that is the only statement of a licence in the repository: it has no LICENSE file, no NOTICE file and no copyright line in any file (7 files listed at the pinned revision: .gitattributes, README.md, Shard-2.pt, config.json, infer.py, requirements.txt, tokenizer.json). The project takes the card's declaration as the model's licence and attributes the model to its original publisher, Glint-Research (preserved at CompactAI/Shard2); no copyright line is made up for it.",
+      "attribution": "Originally published by Glint-Research (Glint-Research/Shard-2 at revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79) and preserved at CompactAI/Shard2 under the MIT License, as the metadata of its model card declares (license: mit) at revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f; the repository has no licence file and gives no copyright line.",
       "changes": "The file in the app is a conversion made by the Prose Plow project: the weights were written as a GGUF file with the 81 matrices cast from 32-bit to 16-bit floats and the norm weights kept as 32-bit floats, no tensor was otherwise transformed, one tensor that the model never reads (indexer.gate) was left out, which layers are local and which global was stored as metadata, and the tokenizer was embedded in the file with the model's deletion token added at id 4096. SHA-256 of the result: c4b8e0fa3a9ef78a24708d5876fe56f6e4cafb44fd89049933bba562b140b67f.",
       "in_apk": "assets/models/shard-2.gguf.so, 99,048,160 bytes, when the build bundles it"
+    },
+    {
+      "id": "model:whisper-base.en",
+      "kind": "model",
+      "name": "Whisper base.en",
+      "model_id": "whisper-base.en",
+      "repository": "openai/whisper-base.en",
+      "revision": "911407f4214e0e1d82085af863093ec0b66f9cd6",
+      "version": "revision 911407f4214e0e1d82085af863093ec0b66f9cd6 of https://huggingface.co/openai/whisper-base.en",
+      "licence": "MIT",
+      "licence_text": "licences/MIT.txt",
+      "holders": [
+        "OpenAI"
+      ],
+      "copyright_lines": [
+        "Copyright (c) 2022 OpenAI"
+      ],
+      "notice": null,
+      "source": "OpenAI's upstream Whisper repository (https://github.com/openai/whisper, linked by README.md of the Hugging Face repository) releases the Whisper code and model weights under the MIT License with the line \"Copyright (c) 2022 OpenAI\". The Hugging Face repository at the pinned revision has no LICENSE or NOTICE file and its model card metadata states license: apache-2.0 (part 2 of NOTICES.txt also includes the Apache License 2.0 text).",
+      "changes": "The file in the app is a conversion made by the Prose Plow project: the weights were written as a GGUF file with the 101 weight matrices and convolutions cast from 32-bit to 16-bit floats (matching OpenAI's original FP16 release), the 144 bias and LayerNorm vectors and the 80x201 Mel filterbank kept as 32-bit floats, and the GPT-2 byte-level BPE token byte slices and suppression lists stored as metadata. SHA-256 of the result: c0481f1706931f962fd808100a1bc16005ba2ae1d5181ae52e36909269a283e3.",
+      "in_apk": "assets/models/whisper-base.en.gguf.so, 145,998,368 bytes, when the build bundles it"
+    },
+    {
+      "id": "model:silero-vad",
+      "kind": "model",
+      "name": "Silero VAD",
+      "model_id": "silero-vad",
+      "repository": "onnx-community/silero-vad",
+      "revision": "e71cae966052b992a7eca6b17738916ce0eca4ec",
+      "version": "revision e71cae966052b992a7eca6b17738916ce0eca4ec of https://huggingface.co/onnx-community/silero-vad",
+      "licence": "MIT",
+      "licence_text": "licences/MIT.txt",
+      "holders": [
+        "Silero Team"
+      ],
+      "copyright_lines": [
+        "Copyright (c) 2020-present Silero Team"
+      ],
+      "notice": null,
+      "source": "LICENSE in the repository at the pinned revision; README.md also declares license: mit. The repository at the pinned revision has no NOTICE file.",
+      "changes": "The file in the app is a conversion made by the Prose Plow project: the 16 kHz branch weights were extracted from onnx/model.onnx without an ONNX runtime and written as a GGUF file with the 4 multi-channel encoder convolutions and 2 LSTM weight matrices cast from 32-bit to 16-bit floats and the STFT basis, 1x1 decoder head and 1D biases kept as 32-bit floats. SHA-256 of the result: efa47820df7d74b0c6724f986d84f54869348158866886a32602af877a09d0a3.",
+      "in_apk": "assets/models/silero-vad.gguf.so, 755,648 bytes, when the build bundles it"
+    },
+    {
+      "id": "model:kokoro-82m",
+      "kind": "model",
+      "name": "Kokoro-82M",
+      "model_id": "kokoro-82m",
+      "repository": "hexgrad/Kokoro-82M",
+      "revision": "f3ff3571791e39611d31c381e3a41a3af07b4987",
+      "version": "revision f3ff3571791e39611d31c381e3a41a3af07b4987 of https://huggingface.co/hexgrad/Kokoro-82M",
+      "licence": "Apache-2.0",
+      "licence_text": "licences/Apache-2.0.txt",
+      "holders": [
+        "hexgrad, the publisher of the model's repository"
+      ],
+      "copyright_lines": [],
+      "notice": null,
+      "source": "The metadata and text of the model card (README.md) at the pinned revision state license: apache-2.0 and \"Licensed under Apache 2.0\", and the upstream code repository https://github.com/hexgrad/kokoro linked by the model card carries the Apache License 2.0 text without a filled-in copyright line; the checkpoint repository at the pinned revision has no LICENSE or NOTICE file and gives no copyright line.",
+      "attribution": "Published by hexgrad under the Apache License 2.0, as its model card states (license: apache-2.0) at revision f3ff3571791e39611d31c381e3a41a3af07b4987; the repository gives no copyright line.",
+      "changes": "The file in the app is a conversion made by the Prose Plow project: the weights of kokoro-v1_0.pth and the default English voice style matrix voices/af_heart.pt were loaded in PyTorch weights-only mode, the 89 weight-normalised convolutions and projections were folded into plain tensors, the unused ALBERT pooler was left out, the ALBERT layer prefix was shortened to bert.layer.*, the two transposed convolutions were reordered for direct matrix multiplication, eligible matrices of at least 1,024 elements were cast from 32-bit to 16-bit floats while biases, norms, harmonic heads and voice style vectors were kept as 32-bit floats, and the phoneme vocabulary together with the Misaki US-English pronunciation lexicon (revision 7a6093fd11124188077f2dc16397cc465466d59a of https://huggingface.co/datasets/hexgrad/misaki) were embedded in the file. SHA-256 of the result: 34d0f0cb0183d8944b9bcc9ba4956351b25b22236de5b33fdeda613f9fef19b3.",
+      "in_apk": "assets/models/kokoro-82m.gguf.so, 167,691,744 bytes, when the build bundles it"
+    },
+    {
+      "id": "data:misaki-en",
+      "kind": "data-inside-a-library",
+      "name": "Misaki US-English G2P pronunciation lexicon (us_gold.json and us_silver.json)",
+      "version": "revision 7a6093fd11124188077f2dc16397cc465466d59a of https://huggingface.co/datasets/hexgrad/misaki",
+      "licence": "Apache-2.0",
+      "licence_text": "licences/Apache-2.0.txt",
+      "holders": [
+        "hexgrad, the publisher of the repository"
+      ],
+      "copyright_lines": [],
+      "notice": null,
+      "source": "The dataset card (README.md) at the pinned revision states license: apache-2.0, and the upstream repository https://github.com/hexgrad/misaki carries the Apache License 2.0 text without a filled-in copyright line and has no NOTICE file; neither repository gives a copyright line.",
+      "attribution": "Published by hexgrad under the Apache License 2.0, as its dataset card states (license: apache-2.0) at revision 7a6093fd11124188077f2dc16397cc465466d59a; the repository gives no copyright line.",
+      "changes": "Packed from us_gold.json and us_silver.json into sorted offset and UTF-8 entry tables inside kokoro-82m.gguf.so, and a fixed sorted 8,192-word [a-z]{4,7} subset of us_gold.json is compiled into the app (ExportKeyWords) for 10-word .proseplow backup export keys.",
+      "in_apk": "embedded as lexicon tables inside assets/models/kokoro-82m.gguf.so (when the build bundles it), and compiled as an 8,192-word dictionary into ExportKeyWords in the dex"
     },
     {
       "id": "asset:material-icons",
@@ -1914,7 +1993,7 @@
       "notice": null,
       "source": "LICENSE of google/material-design-icons is the Apache text without a filled-in copyright line; the holder is inferred from the publisher. No NOTICE file at the root of google/material-design-icons (default branch, listed 2026-11-22).",
       "changes": "Used as vector drawables with the outlines unchanged.",
-      "in_apk": "18 drawables res/drawable/ic_*.xml (every ic_*.xml except ic_launcher_foreground.xml, which is the project's own artwork)"
+      "in_apk": "19 drawables res/drawable/ic_*.xml (every ic_*.xml except ic_launcher_foreground.xml, ic_mic.xml, ic_pin.xml, ic_pin_filled.xml, ic_search.xml and ic_timer.xml, which are the project's own artwork)"
     },
     {
       "id": "port:boris2",
@@ -1939,18 +2018,36 @@
       "id": "port:shard2",
       "kind": "port",
       "name": "Reference implementation of Shard-2 (the architecture in infer.py), which the shard2 architecture of this app was written against",
-      "version": "revision 46b9eb99c475694a1129ad8f3a9825d244a8ec79 of https://huggingface.co/Glint-Research/Shard-2",
+      "version": "revision 76060c1bf26032b6af504eddc7f3a084c8d4ec3f of https://huggingface.co/CompactAI/Shard2",
       "licence": "MIT",
       "licence_text": "licences/MIT.txt",
       "holders": [
-        "Glint-Research, the publisher of the model's repository"
+        "Glint-Research, original publisher of Shard-2 (preserved at CompactAI/Shard2)"
       ],
       "copyright_lines": [],
       "notice": null,
       "source": "infer.py has no licence header; the repository declares license: mit in the metadata of its model card only, and has no licence file, no NOTICE file and no copyright line.",
-      "attribution": "Published by Glint-Research with the model, under the MIT License that its model card declares; no copyright line is given.",
+      "attribution": "Originally published by Glint-Research with the model and preserved at CompactAI/Shard2, under the MIT License that its model card declares; no copyright line is given.",
       "changes": "A new implementation in C++ for llama.cpp's graph interface, made of llama.cpp's own building blocks, with a memory for incremental decoding that the reference does not have. No line of the Python code is copied into the app.",
       "in_apk": "compiled into libllama.so",
+      "precaution": true
+    },
+    {
+      "id": "port:kokoro",
+      "kind": "port",
+      "name": "Reference implementation of Kokoro-82M and Misaki English G2P (https://github.com/hexgrad/kokoro and https://github.com/hexgrad/misaki), which the C++ Kokoro TTS synthesiser in native/speech/ was written against",
+      "version": "https://github.com/hexgrad/kokoro and https://github.com/hexgrad/misaki, adapted from StyleTTS 2 (https://github.com/yl4579/StyleTTS2)",
+      "licence": "Apache-2.0",
+      "licence_text": "licences/Apache-2.0.txt",
+      "holders": [
+        "hexgrad"
+      ],
+      "copyright_lines": [],
+      "notice": null,
+      "source": "LICENSE at the root of https://github.com/hexgrad/kokoro and https://github.com/hexgrad/misaki is the Apache License 2.0 text without a filled-in copyright line, and neither repository has a NOTICE file; hexgrad/kokoro notes that its decoder architecture is adapted from StyleTTS 2 (MIT License, Copyright (c) 2023 Aaron (Yinghao) Li).",
+      "attribution": "The reference implementation of Kokoro-82M and Misaki English G2P (https://github.com/hexgrad/kokoro and https://github.com/hexgrad/misaki, released by hexgrad under the Apache License 2.0, with architecture modules adapted from StyleTTS 2, MIT License, Copyright (c) 2023 Aaron (Yinghao) Li), against which this app's C++ Kokoro synthesiser in native/speech/ was written",
+      "changes": "A new implementation in C++17 over ggml in native/speech/src/kokoro_tts.cpp. No line of the Python code is copied.",
+      "in_apk": "compiled into libproseplow_jni.so",
       "precaution": true
     }
   ]

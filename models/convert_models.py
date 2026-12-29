@@ -66,6 +66,9 @@ CONVERTERS = {
     "peacebell": Converter(_DRIVERS / "convert_peacebell.py", validation_f32=True),
     "boris2": Converter(_DRIVERS / "convert_boris2.py", validation_f32=True),
     "shard2": Converter(_DRIVERS / "convert_shard2.py", validation_f32=True),
+    "whisper": Converter(_DRIVERS / "convert_whisper.py", validation_f32=True),
+    "silero_vad": Converter(_DRIVERS / "convert_silero_vad.py", validation_f32=True),
+    "kokoro": Converter(_DRIVERS / "convert_kokoro.py", validation_f32=True),
     "upstream": Converter(_DRIVERS / "convert_upstream.py", validation_f32=False, staged=True),
 }
 
@@ -98,17 +101,31 @@ def sha256_file(path: Path) -> str:
 
 
 def source_dir(entry: dict, src: Path | None) -> Path | None:
-    """The directory that holds the checkpoint of entry, or None when it is not on this machine."""
+    """The directory that holds the checkpoint or dataset of entry, or None when it is not on this machine."""
     if src is None:
         return None
     owner, _, name = entry["repository"].partition("/")
+    prefix = "datasets" if entry.get("repo_type") == "dataset" else "models"
     candidates = [src / entry["id"]]
     if entry.get("revision"):
-        candidates.append(src / f"models--{owner}--{name}" / "snapshots" / entry["revision"])
+        candidates.append(src / f"{prefix}--{owner}--{name}" / "snapshots" / entry["revision"])
     for candidate in candidates:
         if candidate.is_dir():
             return candidate
     return None
+
+
+def extra_source_dirs(entry: dict, src: Path | None) -> tuple[dict[str, Path], list[dict]]:
+    """Resolves every extra_sources directory of entry under src, returning (found_by_role, missing_specs)."""
+    found: dict[str, Path] = {}
+    missing: list[dict] = []
+    for role, spec in sorted(entry.get("extra_sources", {}).items()):
+        directory = source_dir(spec, src)
+        if directory is None:
+            missing.append(spec)
+        else:
+            found[role] = directory
+    return found, missing
 
 
 def verify_files(directory: Path, files: dict[str, str]) -> None:
@@ -151,8 +168,14 @@ def ftypes(entry: dict, also_f32: bool) -> list[str]:
 
 def _record(entry: dict, ftype: str, key: str) -> dict:
     """Everything the bytes of an output depend on; an output whose record differs is stale."""
-    return {"id": entry["id"], "revision": entry["revision"], "files": entry["files"], "ftype": ftype, "converter_key": key,
-            "name": entry["name"], "converter_args": entry.get("converter_args", [])}
+    rec = {"id": entry["id"], "revision": entry["revision"], "files": entry["files"], "ftype": ftype, "converter_key": key,
+           "name": entry["name"], "converter_args": entry.get("converter_args", [])}
+    if entry.get("extra_sources"):
+        rec["extra_sources"] = {
+            role: {"revision": spec["revision"], "files": spec["files"]}
+            for role, spec in sorted(entry["extra_sources"].items())
+        }
+    return rec
 
 
 def is_current(entry: dict, out: Path, llama_src: Path, ftype: str) -> bool:
@@ -172,13 +195,16 @@ def is_current(entry: dict, out: Path, llama_src: Path, ftype: str) -> bool:
             and (pinned is None or record.get("sha256") == pinned))
 
 
-def run_converter(entry: dict, src_dir: Path, path: Path, llama_src: Path, ftype: str) -> None:
+def run_converter(entry: dict, src_dir: Path, path: Path, llama_src: Path, ftype: str,
+                  extra_dirs: dict[str, Path] | None = None) -> None:
     """Runs the entry's converter on src_dir and writes path. Nothing is verified or recorded here."""
     if entry.get("status") != "ready" or entry.get("converter") not in CONVERTERS:
         raise ModelError(f"{entry['id']} is not convertible yet: {entry.get('note', 'no converter')}")
     converter = CONVERTERS[entry["converter"]]
     command = [sys.executable, str(converter.driver), "--llama-src", str(llama_src),
                "--outtype", ftype, "--outfile", str(path), "--name", entry["name"]]
+    for role, extra_dir in sorted((extra_dirs or {}).items()):
+        command += ["--extra-source", f"{role}={extra_dir}"]
     if converter.staged:
         # The driver shows upstream's converter the pinned files and nothing else.
         for name in entry["files"]:
@@ -193,15 +219,21 @@ def run_converter(entry: dict, src_dir: Path, path: Path, llama_src: Path, ftype
         raise ModelError(f"the {entry['converter']} converter failed for {entry['id']}:\n{result.stdout}")
 
 
-def convert(entry: dict, src_dir: Path, out: Path, llama_src: Path, ftype: str, quiet: bool = False) -> Path:
+def convert(entry: dict, src_dir: Path, out: Path, llama_src: Path, ftype: str, quiet: bool = False,
+            extra_dirs: dict[str, Path] | None = None) -> Path:
     """Verifies the source files and converts unconditionally. Returns the output path."""
     if entry.get("status") != "ready" or entry.get("converter") not in CONVERTERS:
         raise ModelError(f"{entry['id']} is not convertible yet: {entry.get('note', 'no converter')}")
     verify_files(src_dir, entry["files"])
+    resolved_extras = extra_dirs or {}
+    for role, spec in sorted(entry.get("extra_sources", {}).items()):
+        if role not in resolved_extras:
+            raise ModelError(f"{entry['id']} is missing extra source {role!r} ({spec['repository']}@{spec['revision']})")
+        verify_files(resolved_extras[role], spec["files"])
     path = output_path(entry, out, ftype)
     record_path = path.with_name(path.name + ".json")
     record_path.unlink(missing_ok=True)
-    run_converter(entry, src_dir, path, llama_src, ftype)
+    run_converter(entry, src_dir, path, llama_src, ftype, extra_dirs=resolved_extras)
     record = _record(entry, ftype, converter_key(entry, llama_src))
     record.update({"size": path.stat().st_size, "sha256": sha256_file(path)})
     pinned = entry.get("output_sha256") if ftype == entry["ftype"] else None
@@ -224,9 +256,10 @@ def ensure(entry: dict, src: Path | None, out: Path, llama_src: Path, ftype: str
     if is_current(entry, out, llama_src, ftype):
         return output_path(entry, out, ftype)
     src_dir = source_dir(entry, src)
-    if src_dir is None:
+    extra_dirs, missing_extras = extra_source_dirs(entry, src)
+    if src_dir is None or missing_extras:
         return None
-    return convert(entry, src_dir, out, llama_src, ftype, quiet=True)
+    return convert(entry, src_dir, out, llama_src, ftype, quiet=True, extra_dirs=extra_dirs)
 
 
 # The packages the converters import (native/requirements.txt pins them). They are looked for before
@@ -296,16 +329,21 @@ def main() -> int:
                 failed = failed or bool(args.ids)
                 continue
             src_dir = source_dir(entry, args.src)
-            if src_dir is None:
-                print(f"{entry['id']}: the checkpoint {entry['repository']} at revision {entry['revision']} is not under {args.src}",
-                      file=sys.stdout if args.available else sys.stderr)
+            extra_dirs, missing_extras = extra_source_dirs(entry, args.src)
+            if src_dir is None or missing_extras:
+                if src_dir is None:
+                    print(f"{entry['id']}: the checkpoint {entry['repository']} at revision {entry['revision']} is not under {args.src}",
+                          file=sys.stdout if args.available else sys.stderr)
+                for spec in missing_extras:
+                    print(f"{entry['id']}: extra source {spec['repository']} at revision {spec['revision']} is not under {args.src}",
+                          file=sys.stdout if args.available else sys.stderr)
                 failed = failed or not args.available
                 continue
             for ftype in ftypes(entry, args.also_f32):
                 if not args.force and is_current(entry, args.out, args.llama_src, ftype):
                     print(f"{entry['id']}: {output_path(entry, args.out, ftype).name} is current")
                 else:
-                    convert(entry, src_dir, args.out, args.llama_src, ftype)
+                    convert(entry, src_dir, args.out, args.llama_src, ftype, extra_dirs=extra_dirs)
         return 1 if failed else 0
     except ModelError as e:
         print(f"convert_models: {e}", file=sys.stderr)
