@@ -111,6 +111,7 @@ data class AppSettings(
     val wikipediaEndpoint: WikipediaEndpoint = WikipediaEndpoint.DEFAULT,
     val wikipediaEmail: String = "",
     val wikipediaEmailHistory: List<String> = emptyList(),
+    val wikipediaAllowWhileLocked: Boolean = false,
     val braveSearch: BraveSearchPreferences = BraveSearchPreferences(),
     val webFetch: WebFetchPreferences = WebFetchPreferences(),
     val notificationsAsked: Boolean = false,
@@ -263,6 +264,10 @@ data class AppSettings(
     fun withWebFetchAllowAllDomains(allowAll: Boolean): AppSettings =
         if (webFetch.allowAllDomains == allowAll) this else copy(webFetch = webFetch.copy(allowAllDomains = allowAll))
 
+    /** These settings with [allow] controlling whether Web fetch may run during locked background wakeups for unprompted URLs. */
+    fun withWebFetchAllowWhileLocked(allow: Boolean): AppSettings =
+        if (webFetch.allowWhileLocked == allow) this else copy(webFetch = webFetch.copy(allowWhileLocked = allow))
+
     /**
      * These settings with [rawDomain] normalised and appended to [WebFetchPreferences.allowedDomains]
      * when valid, not already present, and below [WebDomain.MAX_ALLOWED_DOMAINS].
@@ -298,9 +303,21 @@ data class AppSettings(
     fun withBraveFreshness(freshness: BraveFreshness): AppSettings =
         if (braveSearch.freshness == freshness) this else copy(braveSearch = braveSearch.copy(freshness = freshness))
 
+    /** These settings with [alwaysAllow] controlling whether Brave Search sends queries without asking each time. */
+    fun withBraveAlwaysAllow(alwaysAllow: Boolean): AppSettings =
+        if (braveSearch.alwaysAllow == alwaysAllow) this else copy(braveSearch = braveSearch.copy(alwaysAllow = alwaysAllow))
+
+    /** These settings with [allow] controlling whether Brave Search may run during locked background wakeups. */
+    fun withBraveAllowWhileLocked(allow: Boolean): AppSettings =
+        if (braveSearch.allowWhileLocked == allow) this else copy(braveSearch = braveSearch.copy(allowWhileLocked = allow))
+
     /** These settings with [endpoint] as the global MediaWiki endpoint for all models with Wikipedia turned on. */
     fun withWikipediaEndpoint(endpoint: WikipediaEndpoint): AppSettings =
         if (wikipediaEndpoint == endpoint) this else copy(wikipediaEndpoint = endpoint)
+
+    /** These settings with [allow] controlling whether Wikipedia may run during locked background wakeups. */
+    fun withWikipediaAllowWhileLocked(allow: Boolean): AppSettings =
+        if (wikipediaAllowWhileLocked == allow) this else copy(wikipediaAllowWhileLocked = allow)
 
     /**
      * These settings with [email] as the optional Wikipedia `User-Agent` contact address. Blank
@@ -327,10 +344,12 @@ data class AppSettings(
         "AppSettings(systemPrompts for ${systemPrompts.keys}, modelOverrides=$modelOverrides, modelTools=$modelTools, " +
             "wikipediaCustomEndpoint=${!wikipediaEndpoint.isDefault}, " +
             "wikipediaEmailSet=${wikipediaEmail.isNotEmpty()}, wikipediaEmailHistoryCount=${wikipediaEmailHistory.size}, " +
+            "wikipediaAllowWhileLocked=$wikipediaAllowWhileLocked, " +
             "braveSearch=$braveSearch, " +
             "webFetchAllowedDomainsCount=${webFetch.allowedDomains.size}, " +
             "webFetchAllowAllDomains=${webFetch.allowAllDomains}, " +
             "webFetchBlockPrivateAddresses=${webFetch.blockPrivateAddresses}, " +
+            "webFetchAllowWhileLocked=${webFetch.allowWhileLocked}, " +
             "notificationsAsked=$notificationsAsked, notificationsSuppressed=$notificationsSuppressed, " +
             "microphoneSuppressed=$microphoneSuppressed, exactAlarmsSuppressed=$exactAlarmsSuppressed, " +
             "permissionLastUsedKeys=${permissionLastUsedMillis.keys}, messageLifetime=$messageLifetime, " +
@@ -468,6 +487,12 @@ object SettingsCodec {
                     if (settings.braveSearch.freshness != BraveFreshness.DEFAULT) {
                         put("freshness", settings.braveSearch.freshness.apiValue)
                     }
+                    if (settings.braveSearch.alwaysAllow) {
+                        put("alwaysAllow", true)
+                    }
+                    if (settings.braveSearch.allowWhileLocked) {
+                        put("allowWhileLocked", true)
+                    }
                 }
             }
             if (!settings.webFetch.isDefault) {
@@ -483,6 +508,9 @@ object SettingsCodec {
                     if (!settings.webFetch.blockPrivateAddresses) {
                         put("blockPrivateAddresses", false)
                     }
+                    if (settings.webFetch.allowWhileLocked) {
+                        put("allowWhileLocked", true)
+                    }
                 }
             }
             if (!settings.wikipediaEndpoint.isDefault) {
@@ -495,6 +523,9 @@ object SettingsCodec {
                 putJsonArray("wikipediaEmailHistory") {
                     for (entry in settings.wikipediaEmailHistory) add(JsonPrimitive(entry))
                 }
+            }
+            if (settings.wikipediaAllowWhileLocked) {
+                put("wikipediaAllowWhileLocked", true)
             }
             if (settings.notificationsAsked) put("notificationsAsked", true)
             if (settings.notificationsSuppressed) put("notificationsSuppressed", true)
@@ -664,10 +695,24 @@ object SettingsCodec {
                         ?.let(BraveFreshness::fromStoredValue)
                     if (parsedFreshness == null) skipped++ else freshness = parsedFreshness
                 }
+                var alwaysAllow = false
+                val rawAlwaysAllow = storedBravePrefs["alwaysAllow"]
+                if (rawAlwaysAllow != null) {
+                    val parsedAlwaysAllow = (rawAlwaysAllow as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (parsedAlwaysAllow == null) skipped++ else alwaysAllow = parsedAlwaysAllow
+                }
+                var allowWhileLocked = false
+                val rawAllowWhileLocked = storedBravePrefs["allowWhileLocked"]
+                if (rawAllowWhileLocked != null) {
+                    val parsedAllowLocked = (rawAllowWhileLocked as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (parsedAllowLocked == null) skipped++ else allowWhileLocked = parsedAllowLocked
+                }
                 bravePrefs = BraveSearchPreferences(
                     defaultCount = defaultCount,
                     safeSearch = safeSearch,
                     freshness = freshness,
+                    alwaysAllow = alwaysAllow,
+                    allowWhileLocked = allowWhileLocked,
                 )
             }
             else -> skipped++
@@ -701,10 +746,17 @@ object SettingsCodec {
                     val parsedBlock = (rawBlockPrivate as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
                     if (parsedBlock == null) skipped++ else blockPrivateAddresses = parsedBlock
                 }
+                var allowWhileLocked = false
+                val rawAllowWhileLocked = storedWebPrefs["allowWhileLocked"]
+                if (rawAllowWhileLocked != null) {
+                    val parsedAllowLocked = (rawAllowWhileLocked as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    if (parsedAllowLocked == null) skipped++ else allowWhileLocked = parsedAllowLocked
+                }
                 webFetchPrefs = WebFetchPreferences(
                     allowedDomains = allowedDomains,
                     allowAllDomains = allowAllDomains,
                     blockPrivateAddresses = blockPrivateAddresses,
+                    allowWhileLocked = allowWhileLocked,
                 )
             }
             else -> skipped++
@@ -749,6 +801,12 @@ object SettingsCodec {
             while (wikipediaEmailHistory.size > WikipediaEmail.MAX_HISTORY_SIZE) {
                 wikipediaEmailHistory.removeAt(wikipediaEmailHistory.lastIndex)
             }
+        }
+        var wikipediaAllowWhileLocked = false
+        val storedWikiAllowLocked = stored["wikipediaAllowWhileLocked"]
+        if (storedWikiAllowLocked != null) {
+            val value = (storedWikiAllowLocked as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            if (value == null) skipped++ else wikipediaAllowWhileLocked = value
         }
         var asked = false
         val storedAsked = stored["notificationsAsked"]
@@ -862,6 +920,7 @@ object SettingsCodec {
                 wikipediaEndpoint = wikipediaEndpoint,
                 wikipediaEmail = wikipediaEmail,
                 wikipediaEmailHistory = wikipediaEmailHistory,
+                wikipediaAllowWhileLocked = wikipediaAllowWhileLocked,
                 braveSearch = bravePrefs,
                 webFetch = webFetchPrefs,
                 notificationsAsked = asked,

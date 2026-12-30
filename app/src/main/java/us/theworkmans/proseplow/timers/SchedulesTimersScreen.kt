@@ -92,8 +92,8 @@ import java.util.Locale
  * menu, or a model's settings page:
  * - **Timers:** one-shot countdown wakeup timers and per-model `"Timers"` tool toggles.
  * - **Schedules:** recurring daily, weekly, every-N-hours and 5-field cron prompt schedules with
- *   create/edit/enable/pause/delete controls, per-schedule locked-context and locked-Wikipedia
- *   options, and per-model `"Recurring schedules"` tool toggles.
+ *   create/edit/enable/pause/delete controls, locked-context options, and per-model `"Recurring
+ *   schedules"` tool toggles.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -576,38 +576,6 @@ private fun ScheduleEditorSection(
         )
     }
 
-    if (viewModel.scheduleModelSupportsTools) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .toggleable(
-                    value = viewModel.scheduleAllowLockedWikipedia,
-                    role = Role.Switch,
-                    onValueChange = viewModel::onScheduleAllowLockedWikipediaChange,
-                )
-                .padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    stringResource(R.string.schedules_allow_locked_wikipedia),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    stringResource(R.string.schedules_allow_locked_wikipedia_support),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(checked = viewModel.scheduleAllowLockedWikipedia, onCheckedChange = null)
-        }
-    }
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -885,13 +853,6 @@ private fun SavedScheduleCard(
                 contextLine,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (item.allowLockedWikipedia) {
-            Text(
-                stringResource(R.string.schedules_locked_wikipedia_badge),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.tertiary,
             )
         }
         Row(

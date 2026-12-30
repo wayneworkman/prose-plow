@@ -351,15 +351,15 @@
     <string name="empty_hint">%1$s answers on this phone. Nothing you write leaves it.</string>
     <string name="empty_hint_wikipedia">%1$s answers on this phone. Wikipedia is on for this model: lookups it makes are sent to en.wikipedia.org.</string>
     <string name="empty_hint_wikipedia_custom">%1$s answers on this phone. Wikipedia is on for this model: lookups it makes are sent to %2$s.</string>
-    <string name="empty_hint_brave">%1$s answers on this phone. Brave Search is on for this model: search queries you approve are sent to api.search.brave.com.</string>
-    <string name="empty_hint_wikipedia_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to en.wikipedia.org, and search queries you approve go to api.search.brave.com.</string>
-    <string name="empty_hint_wikipedia_custom_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to %2$s, and search queries you approve go to api.search.brave.com.</string>
+    <string name="empty_hint_brave">%1$s answers on this phone. Brave Search is on for this model: search queries you approve (or all queries when Always allow is on) are sent to api.search.brave.com.</string>
+    <string name="empty_hint_wikipedia_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to en.wikipedia.org, and search queries you approve (or all queries when Always allow is on) go to api.search.brave.com.</string>
+    <string name="empty_hint_wikipedia_custom_and_brave">%1$s answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia lookups go to %2$s, and search queries you approve (or all queries when Always allow is on) go to api.search.brave.com.</string>
     <string name="empty_hint_web_fetch">%1$s answers on this phone. Web fetch is on for this model: web pages it fetches go to allowed domains or addresses you approve.</string>
     <string name="empty_hint_wikipedia_and_web_fetch">%1$s answers on this phone. Wikipedia and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, and fetched web pages go to allowed domains or addresses you approve.</string>
     <string name="empty_hint_wikipedia_custom_and_web_fetch">%1$s answers on this phone. Wikipedia and Web fetch are on for this model: Wikipedia lookups go to %2$s, and fetched web pages go to allowed domains or addresses you approve.</string>
-    <string name="empty_hint_brave_and_web_fetch">%1$s answers on this phone. Brave Search and Web fetch are on for this model: search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
-    <string name="empty_hint_wikipedia_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
-    <string name="empty_hint_wikipedia_custom_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to %2$s, search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_brave_and_web_fetch">%1$s answers on this phone. Brave Search and Web fetch are on for this model: search queries you approve (or all queries when Always allow is on) go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, search queries you approve (or all queries when Always allow is on) go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
+    <string name="empty_hint_wikipedia_custom_brave_and_web_fetch">%1$s answers on this phone. Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to %2$s, search queries you approve (or all queries when Always allow is on) go to api.search.brave.com, and fetched web pages go to allowed domains or addresses you approve.</string>
     <string name="message_hint">Message</string>
     <!-- The same three lines for a model that continues text instead of answering -->
     <string name="empty_title_completion">Start a text</string>
@@ -418,6 +418,7 @@
     <string name="brave_confirm_message">The model wants to send this search query to api.search.brave.com with your Brave Search API key:</string>
     <string name="brave_confirm_allow_once">Allow once</string>
     <string name="brave_confirm_allow_session">Allow all this session</string>
+    <string name="brave_confirm_always_allow">Always allow</string>
     <string name="brave_confirm_deny">Deny</string>
     <string name="web_fetch_confirm_title">Allow web fetch?</string>
     <string name="web_fetch_confirm_unlisted">The model wants to fetch this address on %1$s, which is not in your allowed domains:</string>
@@ -556,9 +557,9 @@
     <string name="tools_calculator">Calculator</string>
     <string name="tools_calculator_support">Lets this model evaluate arithmetic, powers, roots, logarithms, trigonometry and multi-step variable expressions with 34-digit decimal accuracy. Off by default. Everything stays on this phone.</string>
     <string name="tools_brave_search">Brave Search</string>
-    <string name="tools_brave_search_support">Lets this model search the web through Brave Search (api.search.brave.com). Off by default. Needs an API key in Settings -&gt; Tools -&gt; Brave Search, and asks before sending each search query.</string>
+    <string name="tools_brave_search_support">Lets this model search the web through Brave Search (api.search.brave.com). Off by default. Needs an API key in Settings -&gt; Tools -&gt; Brave Search, and asks before sending each search query unless Always allow is turned on.</string>
     <string name="brave_settings_open">open Brave Search settings</string>
-    <string name="brave_section_support">Used by every model that has Brave Search turned on. Search queries are single-line, at most 120 characters, and sent over HTTPS to api.search.brave.com only after you approve them.</string>
+    <string name="brave_section_support">Used by every model that has Brave Search turned on. Search queries are single-line, at most 120 characters, and sent over HTTPS to api.search.brave.com after you approve them or when Always allow is turned on.</string>
     <string name="brave_key_issue_title">Brave Search API key could not be read</string>
     <string name="brave_key_issue_unreadable">The stored API key could not be read, so no key is active. The old file has been kept.</string>
     <string name="brave_key_status_saved">API key saved</string>
@@ -591,6 +592,23 @@
     <string name="brave_freshness_week">Past week</string>
     <string name="brave_freshness_month">Past month</string>
     <string name="brave_freshness_year">Past year</string>
+    <string name="brave_always_allow_title">Always allow</string>
+    <string name="brave_always_allow_support">Warning: allows models with Brave Search turned on to send single-line search queries (up to 120 characters) to api.search.brave.com without asking each time. Untrusted text in a web page or file could instruct the model to include conversation text in a search query. Leave off unless you accept this risk.</string>
+    <string name="tool_allow_while_locked_title">Allow while locked</string>
+    <string name="brave_allow_locked_support">Lets countdown timers and recurring schedules for models with Brave Search turned on search the web while the app is locked, without a confirmation prompt, by staging your saved API key under each armed job\'s hardware key. Off by default.</string>
+    <string name="brave_history_title">Search history</string>
+    <string name="brave_history_open">open search history</string>
+    <string name="brave_history_row_support">View Brave searches from your current chats, with dates, times and models</string>
+    <string name="brave_history_intro">Read directly from your current chats and never stored separately. Deleting a chat, editing or regenerating an earlier turn, or automatic chat expiry removes its searches from here as well.</string>
+    <string name="brave_history_loading">Reading search history from chats…</string>
+    <string name="brave_history_empty">No Brave searches in your current chats.</string>
+    <plurals name="brave_history_results">
+        <item quantity="one">%1$d result</item>
+        <item quantity="other">%1$d results</item>
+    </plurals>
+    <string name="brave_history_failed">Search failed</string>
+    <string name="brave_history_time_and_model">%1$s · %2$s</string>
+    <string name="brave_history_outcome_and_chat">%1$s · Chat: %2$s</string>
     <string name="tools_web_fetch">Web fetch</string>
     <string name="tools_web_fetch_support">Lets this model fetch web pages and read extracted text, numbered links and page search results. Off by default. Unlisted domains and model-written URLs ask for your approval unless Allow all domains is turned on.</string>
     <string name="tools_timers">Timers</string>
@@ -603,8 +621,8 @@
     <string name="schedules_timers_title">Schedules &amp; Timers</string>
     <string name="schedules_tab_timers">Timers</string>
     <string name="schedules_tab_schedules">Schedules</string>
-    <string name="schedules_timers_intro">Countdown timers wake a model in the background when their time is up and post a fixed generic notification when the answer is ready. While locked, network tools and Markdown files stay off.</string>
-    <string name="schedules_tab_intro">Recurring schedules wake a model in the background on a repeating schedule and post a fixed generic notification when the answer is ready. While locked, Markdown files, Brave Search and Web fetch stay off, and Wikipedia stays off unless allowed for a schedule.</string>
+    <string name="schedules_timers_intro">Countdown timers wake a model in the background when their time is up and post a fixed generic notification when the answer is ready. While locked, Markdown files stay off, and network tools run only when allowed while locked in their settings.</string>
+    <string name="schedules_tab_intro">Recurring schedules wake a model in the background on a repeating schedule and post a fixed generic notification when the answer is ready. While locked, Markdown files stay off, and network tools run only when allowed while locked in their settings.</string>
     <string name="timers_exact_alarm_banner_title">Exact alarm access is off</string>
     <string name="timers_exact_alarm_banner_body">Timers still run using Android\'s battery-batched alarms, which may fire a few minutes late while the phone sleeps. Allow exact alarms for punctual wakeups.</string>
     <string name="timers_exact_alarm_allow">Allow exact alarms</string>
@@ -671,8 +689,6 @@
     <string name="schedules_next_preview">Next run: %1$s (up to 32 active schedules)</string>
     <string name="schedules_prompt_label">Scheduled prompt</string>
     <string name="schedules_prompt_hint">Write what the model should answer on each scheduled run</string>
-    <string name="schedules_allow_locked_wikipedia">Allow Wikipedia while locked</string>
-    <string name="schedules_allow_locked_wikipedia_support">Lets locked runs of this schedule search and read the configured Wikipedia endpoint. Off by default; Markdown files, Brave Search and Web fetch stay off while locked.</string>
     <string name="schedules_save_button">Save schedule</string>
     <string name="schedules_cancel_edit_button">Cancel edit</string>
     <string name="schedules_saved_notice">Schedule saved.</string>
@@ -690,7 +706,6 @@
     <string name="schedules_summary_cron">Cron: %1$s</string>
     <string name="schedules_next_run_line">Next run: %1$s</string>
     <string name="schedules_status_paused">Paused</string>
-    <string name="schedules_locked_wikipedia_badge">Wikipedia allowed while locked</string>
     <string name="schedules_pause_named">Pause schedule %1$s</string>
     <string name="schedules_enable_named">Enable schedule %1$s</string>
     <string name="schedules_edit_button">Edit</string>
@@ -707,6 +722,7 @@
     <string name="web_fetch_allowed_domains_open">open allowed domains</string>
     <string name="web_fetch_domains_all">All domains allowed</string>
     <string name="web_fetch_domains_none">No allowed domains</string>
+    <string name="web_fetch_allow_locked_support">Lets countdown timers and recurring schedules for models with Web fetch turned on fetch web pages while the app is locked for URLs permitted without a prompt (trusted links on Allowed domains, or any address when Allow all domains is on). Off by default.</string>
     <plurals name="web_fetch_domains_count">
         <item quantity="one">%1$d allowed domain</item>
         <item quantity="other">%1$d allowed domains</item>
@@ -769,6 +785,7 @@
     <string name="wikipedia_probe_retest">Test</string>
     <string name="wikipedia_local_network_needed">Android 17 requires local network permission to reach a Wikipedia server on your Wi-Fi or LAN.</string>
     <string name="wikipedia_local_network_allow">Allow local network access</string>
+    <string name="wikipedia_allow_locked_support">Lets countdown timers and recurring schedules for models with Wikipedia turned on search and read the configured Wikipedia endpoint while the app is locked. Off by default.</string>
     <string name="trusted_certs_title">Trusted certificates</string>
     <string name="trusted_certs_open">open trusted certificates</string>
     <string name="trusted_certs_row_none">None trusted · inspect or trust self-signed HTTPS certificates</string>
@@ -855,7 +872,7 @@
     <string name="section_about">About</string>
     <string name="about_version">%1$s %2$s</string>
     <string name="about_open">About and licences</string>
-    <string name="about_summary">Runs language models on this phone. Chats, Markdown files, trusted certificates, allowed web domains and any saved Brave Search API key are stored encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model (sending lookups to the configured Wikipedia endpoint, en.wikipedia.org by default), Brave Search is turned on for a model (sending only search queries you approve to api.search.brave.com), or Web fetch is turned on for a model (fetching web pages from allowed domains or addresses you approve).</string>
+    <string name="about_summary">Runs language models on this phone. Chats, Markdown files, trusted certificates, allowed web domains and any saved Brave Search API key are stored encrypted on the device; nothing leaves the phone unless Wikipedia is turned on for a model (sending lookups to the configured Wikipedia endpoint, en.wikipedia.org by default), Brave Search is turned on for a model (sending search queries you approve, or all queries when Always allow is on, to api.search.brave.com), or Web fetch is turned on for a model (fetching web pages from allowed domains or addresses you approve).</string>
     <string name="about_models">Models in this build</string>
     <string name="about_no_models">This build contains no model.</string>
     <string name="about_speech_models">Speech models in this build</string>

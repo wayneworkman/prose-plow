@@ -23,6 +23,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import us.theworkmans.proseplow.chat.ChatController
 import us.theworkmans.proseplow.chat.UnlockedWakeupResult
 import java.util.concurrent.atomic.AtomicBoolean
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
+import us.theworkmans.proseplow.core.brave.BraveSearchDecision
+import us.theworkmans.proseplow.core.brave.BraveSearchService
+import us.theworkmans.proseplow.core.brave.BraveSearchTools
+import us.theworkmans.proseplow.core.brave.BraveSearchTransport
 import us.theworkmans.proseplow.core.chat.ChatErrorKind
 import us.theworkmans.proseplow.core.chat.IdSource
 import us.theworkmans.proseplow.core.chat.MessageStatus
@@ -54,6 +59,11 @@ import us.theworkmans.proseplow.core.tools.TimerSetRequest
 import us.theworkmans.proseplow.core.tools.TimerTargetContext
 import us.theworkmans.proseplow.core.tools.TimerTools
 import us.theworkmans.proseplow.core.chat.WikiSource
+import us.theworkmans.proseplow.core.web.WebFetchDecision
+import us.theworkmans.proseplow.core.web.WebFetchService
+import us.theworkmans.proseplow.core.web.WebFetchTools
+import us.theworkmans.proseplow.core.web.WebFetchTransport
+import us.theworkmans.proseplow.core.web.WebUrl
 import us.theworkmans.proseplow.core.wikipedia.CertificateInspector
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
@@ -89,8 +99,9 @@ import java.util.Base64
  *   `files/armed-jobs/<jobId>.enc` and deletes `proseplow.job.<jobId>`, the `.enc` bundle and the
  *   `schedule.json` entry before inference begins.
  * - **Locked isolation:** when no unlocked [AppSession] is open, the master data key stays absent;
- *   network tools and the `.md` vault are strictly disabled (`null`), inference is capped at
- *   [runTimeoutMillis] (`10` minutes), outputs are 16 KiB-padded and public-key sealed to
+ *   the `.md` vault and recurring schedule tools are strictly disabled (`null`), network tools run
+ *   only when explicitly allowed while locked in their settings (`settings.enc`), inference is
+ *   capped at [runTimeoutMillis] (`10` minutes), outputs are 16 KiB-padded and public-key sealed to
  *   `files/pending-inbox/<uuid>.enc`, native engine buffers are wiped via `engine.forget()`
  *   (`NAT-13`), the fixed generic ready notice is posted, keep-alive settles, and the process hold
  *   is released so `AppLock` (`END-01`) kills the process when locked and off-screen.
@@ -118,6 +129,12 @@ class WakeupRunner(
     private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
     private val lockedWikipediaTransport: (WikipediaEndpoint, List<TrustedCertificate>) -> WikipediaTransport = { _, _ ->
         WikipediaTransport { throw IOException("Wikipedia transport unavailable") }
+    },
+    private val lockedBraveSearchTransport: (() -> BraveApiKeyProvider) -> BraveSearchTransport = { _ ->
+        BraveSearchTransport { throw IOException("Brave Search transport unavailable") }
+    },
+    private val lockedWebFetchTransport: (List<TrustedCertificate>) -> WebFetchTransport = { _ ->
+        WebFetchTransport { throw IOException("Web fetch transport unavailable") }
     },
 ) {
     private data class QueuedAlarm(
@@ -430,6 +447,9 @@ class WakeupRunner(
         }
     }
 
+    @Volatile
+    internal var onBundleUnsealedForTest: ((ArmedJobBundle) -> Unit)? = null
+
     private suspend fun processOneAlarm(jobId: String) {
         // Queue FIFO behind any active foreground user generation or closing/leased session.
         awaitForegroundIdle()
@@ -439,101 +459,114 @@ class WakeupRunner(
             scheduleStore.read().entries.firstOrNull { it.jobId == jobId }?.kind == ArmedScheduleEntry.KIND_SCHEDULE
         }
 
-        val bundle: ArmedJobBundle
-        if (isRecurring) {
-            // Keep per-schedule Keystore key and staged file intact, and re-arm the next occurrence at once.
-            val advanced = withContext(ioDispatcher) {
-                stagingStore.openRecurringJobAndAdvance(
-                    jobId = jobId,
-                    nowWallMillis = clock.wallMillis().coerceAtLeast(1L),
-                    zone = zoneProvider(),
-                )
-            } ?: return
-            val confirmed = withContext(mainDispatcher) {
-                if (!stagingStore.confirmRecurringAdvanceAndSchedule(
-                        expectedEntry = advanced.updatedEntry,
-                        expectedMutationSeq = advanced.mutationSeq,
-                        alarmRegistrar = alarmRegistrar,
+        var activeBundle: ArmedJobBundle? = null
+        try {
+            val bundle: ArmedJobBundle
+            if (isRecurring) {
+                // Keep per-schedule Keystore key and staged file intact, and re-arm the next occurrence at once.
+                val advanced = withContext(ioDispatcher) {
+                    stagingStore.openRecurringJobAndAdvance(
+                        jobId = jobId,
+                        nowWallMillis = clock.wallMillis().coerceAtLeast(1L),
+                        zone = zoneProvider(),
+                    )?.also {
+                        activeBundle = it.bundle
+                        onBundleUnsealedForTest?.invoke(it.bundle)
+                    }
+                } ?: return
+                val confirmed = withContext(mainDispatcher) {
+                    if (!stagingStore.confirmRecurringAdvanceAndSchedule(
+                            expectedEntry = advanced.updatedEntry,
+                            expectedMutationSeq = advanced.mutationSeq,
+                            alarmRegistrar = alarmRegistrar,
+                        )
+                    ) {
+                        false
+                    } else {
+                        liveSession()?.scheduleStore?.onScheduleAdvanced(
+                            scheduleId = jobId,
+                            nextFireAtWallMillis = advanced.updatedEntry.fireAtWallMillis,
+                            expectedMutationSeq = advanced.mutationSeq,
+                        )
+                        true
+                    }
+                }
+                if (!confirmed) {
+                    return
+                }
+                // Allocate a fresh target chat id per run when a recurring schedule opens a new chat each time.
+                bundle = if (advanced.bundle.createsNewChat) {
+                    advanced.bundle.copy(targetChatId = newValidId())
+                } else {
+                    advanced.bundle
+                }
+            } else {
+                // Unseal and immediately destroy the one-shot Keystore key + staged bundle file.
+                bundle = withContext(ioDispatcher) {
+                    stagingStore.consumeOneShotJob(jobId)?.also {
+                        activeBundle = it
+                        onBundleUnsealedForTest?.invoke(it)
+                    }
+                } ?: run {
+                    liveSession()?.timerStore?.markConsumed(jobId)
+                    return
+                }
+                liveSession()?.timerStore?.markConsumed(jobId)
+            }
+
+            activeBundle = bundle
+            // Try live unlocked execution first when an unlocked session is open and idle.
+            while (!resetting) {
+                val bundleNow = checkNotNull(activeBundle)
+                val session = withContext(mainDispatcher) {
+                    liveSession()?.takeIf { !it.isClosingOrFinishingOnly }
+                } ?: break
+                when (
+                    val outcome = session.chat.executeUnlockedWakeup(
+                        targetChatId = bundleNow.targetChatId,
+                        createsNewChat = bundleNow.createsNewChat,
+                        modelId = bundleNow.modelId,
+                        prompt = bundleNow.prompt,
+                        unattendedDepth = bundleNow.unattendedDepth,
+                        timeoutMillis = runTimeoutMillis,
                     )
                 ) {
-                    false
-                } else {
-                    liveSession()?.scheduleStore?.onScheduleAdvanced(
-                        scheduleId = jobId,
-                        nextFireAtWallMillis = advanced.updatedEntry.fireAtWallMillis,
-                        expectedMutationSeq = advanced.mutationSeq,
-                    )
-                    true
-                }
-            }
-            if (!confirmed) return
-            // Allocate a fresh target chat id per run when a recurring schedule opens a new chat each time.
-            bundle = if (advanced.bundle.createsNewChat) {
-                advanced.bundle.copy(targetChatId = newValidId())
-            } else {
-                advanced.bundle
-            }
-        } else {
-            // Unseal and immediately destroy the one-shot Keystore key + staged bundle file.
-            bundle = withContext(ioDispatcher) {
-                stagingStore.consumeOneShotJob(jobId)
-            } ?: run {
-                liveSession()?.timerStore?.markConsumed(jobId)
-                return
-            }
-            liveSession()?.timerStore?.markConsumed(jobId)
-        }
-
-        var activeBundle = bundle
-
-        // Try live unlocked execution first when an unlocked session is open and idle.
-        while (!resetting) {
-            val session = withContext(mainDispatcher) {
-                liveSession()?.takeIf { !it.isClosingOrFinishingOnly }
-            } ?: break
-            when (
-                val outcome = session.chat.executeUnlockedWakeup(
-                    targetChatId = activeBundle.targetChatId,
-                    createsNewChat = activeBundle.createsNewChat,
-                    modelId = activeBundle.modelId,
-                    prompt = activeBundle.prompt,
-                    unattendedDepth = activeBundle.unattendedDepth,
-                    timeoutMillis = runTimeoutMillis,
-                )
-            ) {
-                UnlockedWakeupResult.Completed -> return
-                is UnlockedWakeupResult.InterruptedByLock -> {
-                    val prior = outcome.priorSession
-                    if (!activeBundle.createsNewChat &&
-                        activeBundle.contextMode == LockedContextMode.RECENT_CONTEXT &&
-                        prior != null
-                    ) {
-                        val model = availableModels().firstOrNull { it.id == activeBundle.modelId }
-                            ?: availableModels().firstOrNull { it.id == ModelCatalog.default.id }
-                            ?: availableModels().firstOrNull()
-                            ?: ModelCatalog.default
-                        val history = prior.promptHistory(
-                            exactText = model.family.continuesText,
-                            includeTools = model.supportsTools,
-                        ).messages
-                        val updatedHistory = stageRecentPromptMessages(
-                            messages = history,
-                            maxChars = ArmedJobStagingStore.MAX_STAGED_CONTEXT_CHARS,
-                            maxMessages = ArmedJobStagingStore.MAX_STAGED_CONTEXT_MESSAGES,
-                        ).map(StagedPromptMessage::from)
-                        activeBundle = activeBundle.copy(stagedHistory = updatedHistory)
+                    UnlockedWakeupResult.Completed -> return
+                    is UnlockedWakeupResult.InterruptedByLock -> {
+                        val prior = outcome.priorSession
+                        if (!bundleNow.createsNewChat &&
+                            bundleNow.contextMode == LockedContextMode.RECENT_CONTEXT &&
+                            prior != null
+                        ) {
+                            val model = availableModels().firstOrNull { it.id == bundleNow.modelId }
+                                ?: availableModels().firstOrNull { it.id == ModelCatalog.default.id }
+                                ?: availableModels().firstOrNull()
+                                ?: ModelCatalog.default
+                            val history = prior.promptHistory(
+                                exactText = model.family.continuesText,
+                                includeTools = model.supportsTools,
+                            ).messages
+                            val updatedHistory = stageRecentPromptMessages(
+                                messages = history,
+                                maxChars = ArmedJobStagingStore.MAX_STAGED_CONTEXT_CHARS,
+                                maxMessages = ArmedJobStagingStore.MAX_STAGED_CONTEXT_MESSAGES,
+                            ).map(StagedPromptMessage::from)
+                            activeBundle = bundleNow.copy(stagedHistory = updatedHistory)
+                        }
+                        awaitForegroundIdle()
                     }
-                    awaitForegroundIdle()
-                }
-                UnlockedWakeupResult.NotStarted -> {
-                    // Either a foreground turn just started or the session started locking; wait FIFO.
-                    awaitForegroundIdle()
+                    UnlockedWakeupResult.NotStarted -> {
+                        // Either a foreground turn just started or the session started locking; wait FIFO.
+                        awaitForegroundIdle()
+                    }
                 }
             }
-        }
 
-        if (resetting) return
-        runLockedWakeup(activeBundle)
+            if (resetting) return
+            runLockedWakeup(checkNotNull(activeBundle))
+        } finally {
+            activeBundle?.wipeSecrets()
+        }
     }
 
     private suspend fun runLockedWakeup(bundle: ArmedJobBundle) {
@@ -569,15 +602,16 @@ class WakeupRunner(
         val steps = ArrayList<PendingTurnStep>()
         val turnReadSources = ArrayList<WikiSource>()
         val turnCandidateSources = ArrayList<WikiSource>()
+        val turnWebSearchSources = ArrayList<WikiSource>()
         var errorKind: ChatErrorKind? = null
         var errorDetail: String? = null
         var completedNormally = false
 
-        // Locked tool isolation: .md vault, Brave Search, Web fetch and schedule tools are strictly
-        // disabled while locked; Wikipedia runs only when explicitly opted in per recurring schedule.
+        // Locked tool isolation: .md vault and schedule tools are strictly disabled while locked;
+        // network tools run only when both the model switch and the tool's "Allow while locked"
+        // toggle were active when the job bundle was staged.
         val lockedWikiEndpoint: WikipediaEndpoint? = if (
             model.supportsTools &&
-            bundle.kind == ArmedScheduleEntry.KIND_SCHEDULE &&
             bundle.wikipediaEnabled &&
             !bundle.wikipediaEndpointUrl.isNullOrBlank()
         ) {
@@ -615,13 +649,70 @@ class WakeupRunner(
             null
         }
 
+        val lockedKeyProvider: LockedJobBraveApiKeyProvider? = if (
+            model.supportsTools &&
+            bundle.braveSearchEnabled &&
+            bundle.braveApiKeyBytes != null &&
+            bundle.braveApiKeyBytes.isNotEmpty()
+        ) {
+            LockedJobBraveApiKeyProvider(bundle.braveApiKeyBytes)
+        } else {
+            null
+        }
+        val lockedBraveService: BraveSearchService? = lockedKeyProvider?.let { provider ->
+            BraveSearchService(lockedBraveSearchTransport { provider })
+        }
+        val lockedBraveTools: BraveSearchTools? = lockedKeyProvider?.let { provider ->
+            BraveSearchTools(
+                service = checkNotNull(lockedBraveService),
+                apiKey = provider,
+                preferences = { bundle.bravePreferences.copy(alwaysAllow = true) },
+                confirmation = { BraveSearchDecision.DENY },
+            )
+        }
+
+        val lockedWebFetchService: WebFetchService? = if (model.supportsTools && bundle.webFetchEnabled) {
+            val webPinnedCerts = bundle.webFetchPinnedCerts.mapNotNull { cert ->
+                try {
+                    CertificateInspector.fromDer(
+                        cert.host,
+                        cert.port,
+                        0L,
+                        Base64.getDecoder().decode(cert.derBase64),
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            WebFetchService(lockedWebFetchTransport(webPinnedCerts))
+        } else {
+            null
+        }
+        val lockedWebFetchTools: WebFetchTools? = lockedWebFetchService?.let { webService ->
+            WebFetchTools(
+                service = webService,
+                preferences = { bundle.webFetchPreferences },
+                trustedProvenanceUrls = {
+                    val userUrls = LinkedHashSet<String>()
+                    for (msg in workingMessages) {
+                        if (msg.role == PromptRole.USER) {
+                            userUrls += WebUrl.extractProvenanceKeysFromText(msg.content)
+                        }
+                    }
+                    userUrls + lockedBraveService?.verifiedUrls().orEmpty()
+                },
+                confirmation = { WebFetchDecision.DENY },
+                onAlwaysAllowDomain = {},
+            )
+        }
+
         val enabledLockedTools = if (model.supportsTools) {
             ModelTools(
                 markdownFiles = false,
                 wikipedia = lockedWikiTools != null,
                 calculator = bundle.calculatorEnabled,
-                braveSearch = false,
-                webFetch = false,
+                braveSearch = lockedBraveTools != null,
+                webFetch = lockedWebFetchTools != null,
                 timers = bundle.timersEnabled,
                 schedules = false,
             )
@@ -646,8 +737,8 @@ class WakeupRunner(
                 markdownTools = null,
                 wikipediaTools = lockedWikiTools,
                 calculatorTools = CalculatorTools(),
-                braveSearchTools = null,
-                webFetchTools = null,
+                braveSearchTools = lockedBraveTools,
+                webFetchTools = lockedWebFetchTools,
                 timerTools = lockedTimerTools,
                 scheduleTools = null,
             )
@@ -796,6 +887,9 @@ class WakeupRunner(
                                 if (!result.isError) {
                                     turnReadSources += result.sources
                                     turnCandidateSources += result.candidateSources
+                                    if (call.name == BraveSearchTools.BRAVE_SEARCH) {
+                                        turnWebSearchSources += result.candidateSources
+                                    }
                                 }
                                 steps += PendingTurnStep(
                                     role = Role.TOOL,
@@ -831,6 +925,10 @@ class WakeupRunner(
         } finally {
             runStopwatch.clear()
             lockedWikiService?.clearCache()
+            lockedBraveService?.clearVerifiedUrls()
+            lockedWebFetchService?.clearCache()
+            lockedKeyProvider?.close()
+            bundle.wipeSecrets()
             try {
                 // Always wipe native engine KV/recurrent buffers and checkpoints before releasing the engine barrier or hold.
                 withContext(NonCancellable + ioDispatcher) {
@@ -843,7 +941,7 @@ class WakeupRunner(
 
         if (resetting) return
 
-        if (completedNormally && (turnReadSources.isNotEmpty() || turnCandidateSources.isNotEmpty())) {
+        if (completedNormally && (turnReadSources.isNotEmpty() || turnCandidateSources.isNotEmpty() || turnWebSearchSources.isNotEmpty())) {
             val lastAssistantIdx = steps.indexOfLast { it.role == Role.ASSISTANT && it.status == MessageStatus.COMPLETE }
             if (lastAssistantIdx >= 0) {
                 val finalStep = steps[lastAssistantIdx]
@@ -852,6 +950,7 @@ class WakeupRunner(
                     turnReadSources = turnReadSources,
                     turnCandidateSources = turnCandidateSources,
                     sessionKnownSources = emptyList(),
+                    turnWebSearchSources = turnWebSearchSources,
                 )
                 if (resolvedSources.isNotEmpty()) {
                     steps[lastAssistantIdx] = finalStep.copy(sources = resolvedSources)
@@ -964,6 +1063,15 @@ class WakeupRunner(
                 maxContextTokens = parentBundle.maxContextTokens,
                 calculatorEnabled = parentBundle.calculatorEnabled,
                 timersEnabled = parentBundle.timersEnabled,
+                wikipediaEnabled = parentBundle.wikipediaEnabled,
+                wikipediaEndpointUrl = parentBundle.wikipediaEndpointUrl,
+                wikipediaPinnedCertDersBase64 = parentBundle.wikipediaPinnedCertDersBase64,
+                braveSearchEnabled = parentBundle.braveSearchEnabled,
+                braveApiKeyBytes = parentBundle.braveApiKeyBytes?.copyOf(),
+                bravePreferences = parentBundle.bravePreferences,
+                webFetchEnabled = parentBundle.webFetchEnabled,
+                webFetchPreferences = parentBundle.webFetchPreferences,
+                webFetchPinnedCerts = parentBundle.webFetchPinnedCerts,
                 createdAtWallMillis = now,
                 fireAtWallMillis = fireAt,
                 unattendedDepth = request.unattendedDepth,
@@ -972,6 +1080,8 @@ class WakeupRunner(
                 stagingStore.stageNewJob(childBundle)
             } catch (_: IOException) {
                 return@synchronized TimerSetOutcome.Rejected("Timer could not be staged while locked.")
+            } finally {
+                childBundle.wipeSecrets()
             }
             alarmRegistrar.schedule(jobId, fireAt)
             armedInThisRun[jobId] = childBundle
@@ -1015,6 +1125,40 @@ class WakeupRunner(
             alarmRegistrar.cancel(timerId)
             stagingStore.destroyJob(timerId)
             true
+        }
+    }
+
+    /**
+     * Scoped zeroable [BraveApiKeyProvider] backed by a single locked wakeup job's staged API key
+     * bytes, copying into a fresh zeroed slice per request and refusing access once [close] runs.
+     */
+    private class LockedJobBraveApiKeyProvider(
+        private val keyBytes: ByteArray,
+    ) : BraveApiKeyProvider {
+        private val lock = Any()
+        private var closed = false
+
+        override val isConfigured: Boolean
+            get() = synchronized(lock) { !closed && keyBytes.isNotEmpty() }
+
+        override fun <T> useKey(block: (ByteArray) -> T): T {
+            val slice = synchronized(lock) {
+                if (closed || keyBytes.isEmpty()) {
+                    throw NoSuchElementException("Locked Brave Search API key is no longer available.")
+                }
+                keyBytes.copyOf()
+            }
+            return try {
+                block(slice)
+            } finally {
+                slice.fill(0)
+            }
+        }
+
+        fun close() {
+            synchronized(lock) {
+                closed = true
+            }
         }
     }
 

@@ -59,8 +59,8 @@ import us.theworkmans.proseplow.ui.SectionTitle
 /**
  * Dedicated Web fetch panel opened from Settings -> Tools: configures private/local network SSRF
  * blocking (on by default), opens [WebFetchAllowedDomainsScreen] to manage allowed domains and the
- * `"Allow all domains"` override, and provides per-model Web fetch switches for every offered
- * tool-capable model.
+ * `"Allow all domains"` override, configures `"Allow while locked"`, and provides per-model Web
+ * fetch switches for every offered tool-capable model.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,6 +112,13 @@ fun WebFetchSettingsScreen(
                 allowAllDomains = webFetch.allowAllDomains,
                 domainCount = webFetch.allowedDomains.size,
                 onClick = onOpenAllowedDomains,
+            )
+
+            ToolSwitchRow(
+                title = stringResource(R.string.tool_allow_while_locked_title),
+                support = stringResource(R.string.web_fetch_allow_locked_support),
+                checked = webFetch.allowWhileLocked,
+                onCheckedChange = viewModel::onWebFetchAllowWhileLockedChange,
             )
 
             SectionTitle(stringResource(R.string.section_models))

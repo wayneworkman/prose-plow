@@ -91,6 +91,7 @@ import us.theworkmans.proseplow.lock.MessageLifetimeSetting
 import us.theworkmans.proseplow.lock.ModelMemorySetting
 import us.theworkmans.proseplow.security.AppFiles
 import us.theworkmans.proseplow.security.DataCipher
+import us.theworkmans.proseplow.security.KeyDestroyedException
 import us.theworkmans.proseplow.security.KeyId
 import us.theworkmans.proseplow.security.KeyUnavailableException
 import us.theworkmans.proseplow.security.KeyVault
@@ -368,12 +369,17 @@ class AppSession(
     /** Whether the app's screen is in front, as the activity last said ([cameOnScreen], [leftScreen]). Main thread only. */
     private var inSight = true
 
-    /** Set while the session only finishes its answer behind the lock, and once it is ending. Main thread only. */
+    /** Set while the session only finishes its answer behind the lock, and once it is ending. */
+    @Volatile
     private var finishingOnly = false
+
+    /** Set once [close] begins so background tasks do not submit or run new writes during teardown. */
+    @Volatile
+    private var closing = false
 
     /** True once [finishOnly] or [close] has begun on this session. */
     val isClosingOrFinishingOnly: Boolean
-        get() = finishingOnly
+        get() = finishingOnly || closing
 
     /** Returns the session-scoped monotonic [StopwatchBook] for [chatId]. */
     fun stopwatchForChat(chatId: String): StopwatchBook =
@@ -436,6 +442,7 @@ class AppSession(
                 service = braveSearchService,
                 apiKey = keyStore,
                 preferences = { settingsStore.settings.value.braveSearch },
+                onAlwaysAllow = { settingsStore.update(urgent = true) { it.withBraveAlwaysAllow(true) } },
                 confirmation = { query -> controller?.requestBraveSearchConfirmation(query) ?: BraveSearchDecision.DENY },
             )
             val webFetchTools = WebFetchTools(
@@ -477,7 +484,13 @@ class AppSession(
                 if (activeController != null) {
                     activeController.snapshotForStaging(chatId)
                 } else {
-                    (sessionStore.load(chatId) as? SessionStore.Loaded.Readable)?.session
+                    try {
+                        (sessionStore.load(chatId) as? SessionStore.Loaded.Readable)?.session
+                    } catch (e: KeyDestroyedException) {
+                        throw e
+                    } catch (_: IOException) {
+                        null
+                    }
                 }
             }
             val openedSchedules = ScheduleStore.open(
@@ -487,6 +500,7 @@ class AppSession(
                 alarmRegistrar = alarmRegistrar,
                 settingsProvider = { settingsStore.settings.value },
                 trustedCertificatesProvider = { certStore.certificates.value },
+                braveApiKeyProvider = keyStore,
                 models = models,
                 contextLimits = contextLimits,
                 loadChatSession = loadChatForStaging,
@@ -503,6 +517,8 @@ class AppSession(
                 stagingStore = stagingStore,
                 alarmRegistrar = alarmRegistrar,
                 settingsProvider = { settingsStore.settings.value },
+                trustedCertificatesProvider = { certStore.certificates.value },
+                braveApiKeyProvider = keyStore,
                 models = models,
                 contextLimits = contextLimits,
                 loadChatSession = loadChatForStaging,
@@ -644,6 +660,32 @@ class AppSession(
             combine(chats.state.map { it.turn != null }, savingOutOfSight) { writing, saving -> writing || saving }
                 .distinctUntilChanged()
                 .collect { writing -> answerEvents.onWriting(writing) }
+        }
+        var lastStagingInputs = Triple(
+            settings.settings.value,
+            trustedCertificateStore.certificates.value,
+            braveApiKeyStore.mutationVersion.value,
+        )
+        watchScope.launch {
+            combine(
+                settings.settings,
+                trustedCertificateStore.certificates,
+                braveApiKeyStore.mutationVersion,
+            ) { currentSettings, certs, keyVer ->
+                Triple(currentSettings, certs, keyVer)
+            }.collect { currentInputs ->
+                if (currentInputs != lastStagingInputs) {
+                    lastStagingInputs = currentInputs
+                    if (!closing) {
+                        writer.submit(ARMED_JOBS_REFRESH_KEY, urgent = true) {
+                            if (!closing) {
+                                timerStore.refreshAllStagedBundles()
+                                scheduleStore.refreshAllStagedBundles()
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -968,6 +1010,7 @@ class AppSession(
      * ciphertext, and [awaitStopped] waits for it as well.
      */
     override suspend fun close(how: SessionClose) {
+        closing = true
         withContext(NonCancellable + mainDispatcher) {
             finishingOnly = true
             voiceInput.close()
@@ -1058,6 +1101,7 @@ class AppSession(
 
     private companion object {
         const val WRITE_TIMEOUT_MILLIS = 10_000L
+        const val ARMED_JOBS_REFRESH_KEY = "armed-jobs-refresh"
 
         /** How long a close for a lock by itself waits for the model's memory to be saved. */
         const val MEMORY_SAVE_BOUND_MILLIS = SessionClose.KEEPING_WAIT_SECONDS * 1000L

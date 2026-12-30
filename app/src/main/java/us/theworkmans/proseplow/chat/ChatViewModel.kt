@@ -706,6 +706,9 @@ class ChatViewModel(
     /** Approves the pending `brave_search` query and all subsequent queries until the app locks. */
     fun allowBraveSearchForSession() = controller.decideBraveSearch(BraveSearchDecision.ALLOW_SESSION)
 
+    /** Turns on persistent "Always allow" for Brave Search in `settings.enc` and approves the pending query. */
+    fun alwaysAllowBraveSearch() = controller.decideBraveSearch(BraveSearchDecision.ALWAYS_ALLOW)
+
     /** Refuses to send the pending `brave_search` query over the network. */
     fun denyBraveSearch() = controller.decideBraveSearch(BraveSearchDecision.DENY)
 

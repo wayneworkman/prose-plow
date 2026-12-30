@@ -29,12 +29,12 @@ Everything is in the app's private storage.
 | `files/trusted-certs.enc` | User-trusted TLS leaf certificates pinned strictly to `host:port` | Encrypted (`trusted-certs`) |
 | `files/brave-key.enc` | The user's Brave Search API subscription token, kept separate from `settings.enc` so it is never held in memory as a `String` between requests | Encrypted (`brave-key`) |
 | `files/timers.enc` | The canonical list of armed countdown wakeup timers (label, prompt, model, target chat or `"new"`, fire timestamp, locked-context mode, unattended chain depth) | Encrypted (`timers`) |
-| `files/schedules.enc` | The canonical list of recurring background prompt schedules (label, cadence, prompt, model, target chat or `"new"`, enabled state, next fire timestamp, locked-context mode, per-schedule locked Wikipedia opt-in) | Encrypted (`schedules`) |
+| `files/schedules.enc` | The canonical list of recurring background prompt schedules (label, cadence, prompt, model, target chat or `"new"`, enabled state, next fire timestamp, locked-context mode) | Encrypted (`schedules`) |
 | `files/inbox-priv.enc` | The PKCS#8 private key of the NIST P-256 (`secp256r1`) drop-box keypair used to ingest background wakeup outputs on unlock, decrypted into a temporary `ByteArray` only during ingestion and wiped immediately | Encrypted (`inbox-priv`) |
-| `files/armed-jobs/<jobId>.enc` | One armed countdown timer's or enabled recurring schedule's locked-run payload (wakeup prompt, model settings, locked tool flags, optional staged Wikipedia endpoint/pinned DER certificates when explicitly opted in on a recurring schedule, and — under "Include recent chat context" — recent context-fitting turns of the target chat): deleted immediately when a one-shot timer fires or is cancelled, and retained across firings for an enabled recurring schedule until paused, deleted or reset | Encrypted under its scoped per-job Keystore AES-256-GCM key (`proseplow.job.<jobId>`), never the data key |
+| `files/armed-jobs/<jobId>.enc` | One armed countdown timer's or enabled recurring schedule's locked-run payload (wakeup prompt, model settings, locked tool flags, optional staged Wikipedia endpoint/pinned DER certificates, Brave Search API key bytes/preferences and Web fetch preferences/pinned DER certificates when `"Allow while locked"` is turned on in each tool's settings, and — under "Include recent chat context" — recent context-fitting turns of the target chat): deleted immediately when a one-shot timer fires or is cancelled, and retained across firings for an enabled recurring schedule until paused, deleted or reset | Encrypted under its scoped per-job Keystore AES-256-GCM key (`proseplow.job.<jobId>`), never the data key |
 | `files/armed-jobs/schedule.json` | Minimal alarm re-registration index (`jobId`, `kind`, `fireAtWallMillis`, `createdAtWallMillis`, plus non-secret `recurrence` cadence fields on recurring schedules) so non-exported `WakeupBootReceiver` and `WakeupRunner` can compute subsequent fire times and re-register alarms across reboots, locked multi-day runs and clock/time-zone changes without seeing prompts, labels, chat titles or model names | Plain JSON holding opaque UUIDs, timestamps and recurrence cadence only |
 | `files/pending-inbox/<id>.enc` | One finished countdown or recurring scheduled wakeup turn written while locked (`"PPI"` v1 envelope, padded to an exact multiple of 16 KiB / 16,384 bytes), ingested chronologically into `sessions/` or `pinned-sessions/` and deleted at next unlock | Sealed with ephemeral NIST P-256 ECDH against `inboxPublicKey` + HKDF-SHA256 + AES-256-GCM |
-| `files/settings.enc` | The settings: the system prompt, the tools turned on, the global Wikipedia endpoint, the optional `en.wikipedia.org` contact email and its history, the Brave Search defaults (result count, SafeSearch, freshness), the Web fetch preferences (allowed domains, `"Allow all domains"`, private/local SSRF blocking), the temperature, the longest reply and the context size of each model, whether the app has asked for permission to show notifications, whether optional notifications, microphone voice input or exact alarms are blocked in-app, the last-used timestamps of audited permissions, and how long chats and pinned chats are kept | Encrypted (`settings`) |
+| `files/settings.enc` | The settings: the system prompt, the tools turned on, the global Wikipedia endpoint and `"Allow while locked"` flag, the optional `en.wikipedia.org` contact email and its history, the Brave Search preferences (result count, SafeSearch, freshness, `"Always allow"`, `"Allow while locked"`), the Web fetch preferences (allowed domains, `"Allow all domains"`, private/local SSRF blocking, `"Allow while locked"`), the temperature, the longest reply and the context size of each model, whether the app has asked for permission to show notifications, whether optional notifications, microphone voice input or exact alarms are blocked in-app, the last-used timestamps of audited permissions, and how long chats and pinned chats are kept | Encrypted (`settings`) |
 | `files/kept/*.enc` | Exact copies of files that could not be read completely, kept before they are replaced | Encrypted, as the original was |
 | `files/security/lock.json` | The lock configuration: salt, iteration count, the wrapped data key or keys, the X.509/SPKI public key of the NIST P-256 drop-box (`inboxPublicKey`), the lock timeout, whether an answer is finished after locking, the count and time of wrong passphrase attempts, copies of how long chats and pinned chats are kept, the trusted time (see [Messages expire](#messages-expire)), whether background maintenance is on, and a copy of "Keep the model's memory after locking" | Plain JSON, because it must be readable before the app is unlocked. It holds no secret in the clear |
 
@@ -133,10 +133,14 @@ optionally a second time by a fingerprint key.
   non-user-authenticated 256-bit AES-GCM key in the Android Keystore (`proseplow.job.<jobId>`, AAD
   `proseplow:job:<jobId>:v1`) that wraps only that job's staged bundle
   (`files/armed-jobs/<jobId>.enc`: its wakeup prompt, model sampling parameters, locked tool flags,
-  optional staged Wikipedia endpoint and pinned leaf certificates when "Allow Wikipedia while
-  locked" is explicitly turned on for a recurring schedule, and — under the default "Include recent
-  chat context" choice, refreshed when locking and immediately purged if the target chat is deleted
-  — recent context-fitting turns of its target chat, or only the prompt under "Standalone prompt
+  optional staged Wikipedia endpoint and pinned leaf certificates, staged Brave Search API key bytes
+  and preferences, and staged Web fetch preferences and pinned leaf certificates when
+  `"Allow while locked"` is explicitly turned on in each tool's settings — live-refreshed while
+  unlocked whenever settings, trusted certificates or `brave-key.enc` change so turning `"Allow
+  while locked"` off or clearing the API key purges staged secrets on disk immediately — and, under
+  the default "Include recent
+  chat context" choice, refreshed when locking and immediately purged if the target chat is deleted,
+  recent context-fitting turns of its target chat, or only the prompt under "Standalone prompt
   only"). The moment a one-shot timer fires (before inference begins) or is cancelled, both
   `proseplow.job.<jobId>` and `files/armed-jobs/<jobId>.enc` are deleted so a fired timer's staged
   payload cannot be decrypted again. By contrast, when an enabled recurring schedule fires while
@@ -484,7 +488,15 @@ export key when enabled), uninstalling the app, resetting it or losing the phone
   the key inside `useKey` into a `ByteArray` and temporary `CharArray`, sets `X-Subscription-Token`
   on the single-request `HttpsURLConnection`, and overwrites both arrays with zeros in `finally`
   (leaving only the short-lived `String` required by `URLConnection.setRequestProperty` and the
-  masked text field's internal editor buffers until collected or until the process ends).
+  masked text field's internal editor buffers until collected or until the process ends). When
+  `"Allow while locked"` is turned on in `Settings -> Tools -> Brave Search`, arming or refreshing a
+  timer or recurring schedule for a model with Brave Search enabled copies the key bytes into that
+  job's `ArmedJobBundle`, seals `files/armed-jobs/<jobId>.enc` under `proseplow.job.<jobId>`, and
+  zeroes the in-memory `ByteArray` in `finally` (`wipeSecrets()`); during a locked wakeup run,
+  `LockedJobBraveApiKeyProvider` hands `BraveSearchHttpClient` a fresh zeroed-on-exit `ByteArray`
+  copy per call and `runLockedWakeup` wipes the bundle's `ByteArray` in `finally`. Turning `"Allow
+  while locked"` off or tapping "Clear key" while unlocked immediately re-stages all armed jobs on
+  disk without the key bytes.
 - On-device English voice input (`VoiceInputController`, `native/speech/`) captures 16 kHz mono
   16-bit PCM strictly in memory and never writes audio to disk. Each completed utterance chunk
   segmented by Silero VAD is copied into a float array, transcribed by `whisper-base.en` in C++,
@@ -645,16 +657,19 @@ export key when enabled), uninstalling the app, resetting it or losing the phone
   who can read the memory of the process in that time (a compromised phone, see below) finds
   them. Turn the setting off, or use "Lock now", if that matters more than the answer. When an
   armed countdown wakeup timer or enabled recurring schedule fires while the app is locked, the
-  master data key and other chats are *not* decrypted, and Markdown file tools, Brave Search, Web
-  fetch and schedule tools stay off (with Wikipedia also off unless you explicitly enabled
-  "Allow Wikipedia while locked" for that recurring schedule), but for up to ten minutes
+  master data key and other chats are *not* decrypted, and Markdown file tools and schedule tools
+  stay off (with Wikipedia, Brave Search and Web fetch also off unless you explicitly enabled
+  `"Allow while locked"` in each tool's settings), but for up to ten minutes
   while the model generates that job's reply, that single job's prompt (plus any recent turns
-  staged under "Include recent chat context", omitted when "Standalone prompt only" is chosen) and
+  staged under "Include recent chat context", omitted when "Standalone prompt only" is chosen), any
+  staged locked-tool configuration (including a per-job `ByteArray` copy of your Brave Search API
+  key when Brave Search is allowed while locked) and
   its streaming output are in the process's memory until the result is sealed into
   `files/pending-inbox/<id>.enc`, `engine.forget()` wipes native buffers, and `END-01` kills the
   process; live root or same-UID code execution while timers or enabled recurring schedules are
-  armed could also use `proseplow.job.<jobId>` Keystore keys (before their one-shot deletion on
-  firing for timers, or while a recurring schedule remains enabled).
+  armed could also use `proseplow.job.<jobId>` Keystore keys to decrypt `files/armed-jobs/<jobId>.enc`
+  (before their one-shot deletion on firing for timers, or while a recurring schedule remains
+  enabled).
 - **The seconds a lock by itself spends saving the model's memory.** With "Keep the model's
   memory after locking" on, a lock by itself keeps the data key and the conversation in memory
   for up to ten seconds more while the save finishes, and does so only while the app's
@@ -788,11 +803,17 @@ export key when enabled), uninstalling the app, resetting it or losing the phone
   Settings -> Tools -> Wikipedia); network observers see connections to that endpoint (and in
   cleartext if you chose an `http://` endpoint), and that server receives the lookup query or
   article title. When you turn on Brave Search for a model (off by default) and approve an outgoing
-  search query ("Allow once" or "Allow all this session", or tap "Test API key" in Settings -> Tools
+  search query ("Allow once", "Allow all this session", or persistent "Always allow", or tap "Test
+  API key" in Settings -> Tools
   -> Brave Search), that single-line query (`<= 120` characters) is sent over HTTPS to
   `api.search.brave.com` together with your `X-Subscription-Token` header: network observers see
   TLS connections to `api.search.brave.com`, and Brave receives the approved search query associated
-  with your subscription token and handles it under Brave's own server-side policies. When you turn
+  with your subscription token and handles it under Brave's own server-side policies (and turning on
+  "Always allow" waives per-query confirmation so untrusted content could steer a model into sending
+  `<= 120`-character single-line search queries without asking). Brave Search history in
+  `Settings -> Tools -> Brave Search -> Search history` is derived directly from your current chats
+  and never stored separately, so deleting or expiring a chat removes its search entries at the same
+  time. When you turn
   on Web fetch for a model (off by default), every web server the model fetches sees your phone's IP
   address and the full requested URL (and network observers see the target host, or the full URL if
   fetched over cleartext `http://`). By default, private and local network SSRF addresses are

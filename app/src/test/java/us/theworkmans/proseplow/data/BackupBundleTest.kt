@@ -192,8 +192,17 @@ class BackupBundleTest {
                         wikipediaEndpoint = customWiki,
                         wikipediaEmail = "owner@example.com",
                         wikipediaEmailHistory = listOf("owner@example.com"),
-                        braveSearch = BraveSearchPreferences(defaultCount = 10, safeSearch = BraveSafeSearch.STRICT),
-                        webFetch = WebFetchPreferences(allowedDomains = listOf("docs.example.com"), blockPrivateAddresses = true),
+                        wikipediaAllowWhileLocked = true,
+                        braveSearch = BraveSearchPreferences(
+                            defaultCount = 10,
+                            safeSearch = BraveSafeSearch.STRICT,
+                            allowWhileLocked = true,
+                        ),
+                        webFetch = WebFetchPreferences(
+                            allowedDomains = listOf("docs.example.com"),
+                            blockPrivateAddresses = true,
+                            allowWhileLocked = true,
+                        ),
                         notificationsAsked = true,
                         exactAlarmsSuppressed = true,
                         messageLifetime = MessageLifetime.THIRTY_DAYS,
@@ -243,10 +252,13 @@ class BackupBundleTest {
             srcSession.markdownVault.createDirectory("projects/empty-sub")
             srcSession.markdownVault.writeFile("projects/plan.md", "# Backup Plan\nAll notes encrypted.")
 
-            // 4. Populate trusted-certs.enc with a real self-signed leaf certificate.
+            // 4. Populate trusted-certs.enc with real self-signed leaf certificates for custom LAN
+            //    MediaWiki (192.168.1.50:8443) and an allowed Web fetch domain (docs.example.com:443).
             val certDer = generateSelfSignedCertDer()
             val trustedCert = CertificateInspector.fromDer("192.168.1.50", 8443, exportTimeMillis, certDer)
+            val webTrustedCert = CertificateInspector.fromDer("docs.example.com", 443, exportTimeMillis, certDer)
             srcSession.trustedCertificateStore.trust(trustedCert)
+            srcSession.trustedCertificateStore.trust(webTrustedCert)
 
             // 5. Populate brave-key.enc.
             val apiToken = "BSA_test_secret_token_12345".toCharArray()
@@ -279,7 +291,6 @@ class BackupBundleTest {
                 modelId = qwenId,
                 targetChatId = pinnedChat.id,
                 contextMode = LockedContextMode.RECENT_CONTEXT,
-                allowLockedWikipedia = true,
             ) as ScheduleStore.SaveResult.Saved).record
             val pausedSchedule = (srcSession.scheduleStore.createFromUi(
                 label = "PausedWeekly",
@@ -288,7 +299,6 @@ class BackupBundleTest {
                 modelId = qwenId,
                 targetChatId = null,
                 contextMode = LockedContextMode.STANDALONE,
-                allowLockedWikipedia = false,
             ) as ScheduleStore.SaveResult.Saved).record
             srcSession.scheduleStore.setEnabled(pausedSchedule.id, false)
 
@@ -430,9 +440,12 @@ class BackupBundleTest {
             assertTrue(restoredSettings.tools(qwenId).allEnabled())
             assertEquals("https://192.168.1.50:8443", restoredSettings.wikipediaEndpoint.baseUrl)
             assertEquals("owner@example.com", restoredSettings.wikipediaEmail)
+            assertTrue(restoredSettings.wikipediaAllowWhileLocked)
             assertEquals(10, restoredSettings.braveSearch.defaultCount)
             assertEquals(BraveSafeSearch.STRICT, restoredSettings.braveSearch.safeSearch)
+            assertTrue(restoredSettings.braveSearch.allowWhileLocked)
             assertEquals(listOf("docs.example.com"), restoredSettings.webFetch.allowedDomains)
+            assertTrue(restoredSettings.webFetch.allowWhileLocked)
             assertTrue(restoredSettings.exactAlarmsSuppressed)
             assertEquals(MessageLifetime.THIRTY_DAYS, restoredSettings.messageLifetime)
             assertEquals(PinnedChatLifetime.NINETY_DAYS, restoredSettings.pinnedChatLifetime)
@@ -459,12 +472,13 @@ class BackupBundleTest {
             val rootListing = dstSession.markdownVault.browse("projects")
             assertTrue(rootListing.subdirectories.any { it.path == "projects/empty-sub" })
 
-            // Verify pinned TLS certificate round-tripped.
+            // Verify pinned TLS certificates round-tripped.
             val restoredCerts = dstSession.trustedCertificateStore.certificates.value
-            assertEquals(1, restoredCerts.size)
-            assertEquals("192.168.1.50", restoredCerts.single().host)
-            assertEquals(8443, restoredCerts.single().port)
-            assertEquals(trustedCert.details.sha256Fingerprint, restoredCerts.single().details.sha256Fingerprint)
+            assertEquals(2, restoredCerts.size)
+            val restoredLanCert = restoredCerts.single { it.host == "192.168.1.50" }
+            assertEquals(8443, restoredLanCert.port)
+            assertEquals(trustedCert.details.sha256Fingerprint, restoredLanCert.details.sha256Fingerprint)
+            assertEquals(443, restoredCerts.single { it.host == "docs.example.com" }.port)
 
             // Verify Brave API key round-tripped in zeroable store.
             assertTrue(dstSession.braveApiKeyStore.hasKey.value)
@@ -485,9 +499,17 @@ class BackupBundleTest {
             val restagedTimerBundle = dstStaging.peekArmedBundle(futureTimerCreated.record.id)
             assertNotNull(restagedTimerBundle)
             assertEquals(1, restagedTimerBundle!!.stagedHistory.size)
+            assertTrue(restagedTimerBundle.wikipediaEnabled)
+            assertEquals(1, restagedTimerBundle.wikipediaPinnedCertDersBase64.size)
+            assertTrue(restagedTimerBundle.braveSearchEnabled)
+            assertEquals("BSA_test_secret_token_12345", String(restagedTimerBundle.braveApiKeyBytes!!, Charsets.UTF_8))
+            assertTrue(restagedTimerBundle.webFetchEnabled)
+            assertEquals(listOf("docs.example.com"), restagedTimerBundle.webFetchPreferences.allowedDomains)
+            assertEquals(listOf("docs.example.com"), restagedTimerBundle.webFetchPinnedCerts.map { it.host })
+            restagedTimerBundle.wipeSecrets()
 
             // Verify recurring schedules: enabled schedule was re-staged with a fresh Keystore job
-            // key, pinned cert DERs and OS alarm; paused schedule remained paused without key/alarm!
+            // key, locked tool flags, pinned cert DERs, API key and OS alarm; paused schedule remained paused without key/alarm!
             val restoredSchedules = dstSession.scheduleStore.schedules.value
             assertEquals(2, restoredSchedules.size)
             val restoredEnabled = restoredSchedules.single { it.id == enabledSchedule.id }
@@ -502,6 +524,12 @@ class BackupBundleTest {
             assertNotNull(restagedSchedBundle)
             assertTrue(restagedSchedBundle!!.wikipediaEnabled)
             assertEquals(1, restagedSchedBundle.wikipediaPinnedCertDersBase64.size)
+            assertTrue(restagedSchedBundle.braveSearchEnabled)
+            assertEquals("BSA_test_secret_token_12345", String(restagedSchedBundle.braveApiKeyBytes!!, Charsets.UTF_8))
+            assertTrue(restagedSchedBundle.webFetchEnabled)
+            assertEquals(listOf("docs.example.com"), restagedSchedBundle.webFetchPreferences.allowedDomains)
+            assertEquals(listOf("docs.example.com"), restagedSchedBundle.webFetchPinnedCerts.map { it.host })
+            restagedSchedBundle.wipeSecrets()
 
             dstSession.close(SessionClose.IMMEDIATE)
             dstCrypto.destroy()

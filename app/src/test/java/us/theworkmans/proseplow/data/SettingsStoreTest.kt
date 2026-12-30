@@ -630,6 +630,9 @@ class SettingsStoreTest {
             .withMarkdownFilesTool(qwen, true)
             .withWikipediaTool(qwen, true)
             .withCalculatorTool(qwen, true)
+            .withWikipediaAllowWhileLocked(true)
+        assertTrue(settings.wikipediaAllowWhileLocked)
+        assertTrue(settings.toString().contains("wikipediaAllowWhileLocked=true"))
         assertEquals(
             us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = true, calculator = true),
             settings.tools(qwen),
@@ -661,12 +664,16 @@ class SettingsStoreTest {
         assertTrue(roundTrip.complete)
         assertEquals(settings, roundTrip.settings)
 
-        // Turning all tools back off removes the model's entry from modelTools completely.
-        val calcOnly = settings.withMarkdownFilesTool(qwen, false).withWikipediaTool(qwen, false)
+        // Turning wikipediaAllowWhileLocked off omits the field; turning all tools back off removes modelTools completely.
+        val calcOnly = settings
+            .withWikipediaAllowWhileLocked(false)
+            .withMarkdownFilesTool(qwen, false)
+            .withWikipediaTool(qwen, false)
         val calcOnlyJson = SettingsCodec.encode(calcOnly)
         assertTrue(calcOnlyJson.contains("\"calculator\":true"))
         assertFalse(calcOnlyJson.contains("markdownFiles"))
         assertFalse(calcOnlyJson.contains("wikipedia\""))
+        assertFalse(calcOnlyJson.contains("wikipediaAllowWhileLocked"))
         val toolsOff = calcOnly.withCalculatorTool(qwen, false)
         assertTrue(toolsOff.modelTools.isEmpty())
         assertFalse(SettingsCodec.encode(toolsOff).contains("\"tools\""))
@@ -677,12 +684,14 @@ class SettingsStoreTest {
             {"schemaVersion":1,"settings":{
               "tools":{"$qwen":{"markdownFiles":true,"wikipedia":"yes","calculator":1},"badModel":42},
               "wikipediaEmail":"evil\nheader@example.org",
-              "wikipediaEmailHistory":["good@example.org","not-an-email",99]
+              "wikipediaEmailHistory":["good@example.org","not-an-email",99],
+              "wikipediaAllowWhileLocked":"true"
             }}
             """.trimIndent(),
         )
         assertFalse(damaged.complete)
-        assertTrue(damaged.skippedEntries >= 5)
+        assertTrue(damaged.skippedEntries >= 6)
+        assertFalse("damaged wikipediaAllowWhileLocked must fail closed to false", damaged.settings.wikipediaAllowWhileLocked)
         assertEquals(
             us.theworkmans.proseplow.core.tools.ModelTools(markdownFiles = true, wikipedia = false, calculator = false),
             damaged.settings.tools(qwen),
@@ -785,18 +794,31 @@ class SettingsStoreTest {
             .withBraveResultCount(10)
             .withBraveSafeSearch(BraveSafeSearch.STRICT)
             .withBraveFreshness(BraveFreshness.PAST_WEEK)
+            .withBraveAlwaysAllow(true)
+            .withBraveAllowWhileLocked(true)
+        assertTrue(customized.braveSearch.alwaysAllow)
+        assertTrue(customized.braveSearch.allowWhileLocked)
         val encoded = SettingsCodec.encode(customized)
         assertTrue(encoded.contains("\"braveSearch\":true"))
         assertTrue(encoded.contains("\"defaultCount\":10"))
         assertTrue(encoded.contains("\"safeSearch\":\"strict\""))
         assertTrue(encoded.contains("\"freshness\":\"pw\""))
+        assertTrue(encoded.contains("\"alwaysAllow\":true"))
+        assertTrue(encoded.contains("\"allowWhileLocked\":true"))
 
         val roundTrip = decoded(encoded)
         assertTrue(roundTrip.complete)
         assertEquals(customized, roundTrip.settings)
 
+        // Turning alwaysAllow and allowWhileLocked off omits those fields while keeping other non-default fields.
+        val withoutAlwaysAllow = customized
+            .withBraveAlwaysAllow(false)
+            .withBraveAllowWhileLocked(false)
+        assertFalse(SettingsCodec.encode(withoutAlwaysAllow).contains("alwaysAllow"))
+        assertFalse(SettingsCodec.encode(withoutAlwaysAllow).contains("allowWhileLocked"))
+
         // Returning to defaults removes both tools.<modelId> and top-level braveSearch object.
-        val backToDefault = customized
+        val backToDefault = withoutAlwaysAllow
             .withBraveSearchTool(qwen, false)
             .withBraveResultCount(BraveSearchPreferences.DEFAULT_COUNT)
             .withBraveSafeSearch(BraveSafeSearch.DEFAULT)
@@ -804,18 +826,20 @@ class SettingsStoreTest {
         assertEquals(defaults, backToDefault)
         assertFalse(SettingsCodec.encode(backToDefault).contains("braveSearch"))
 
-        // Damaged values in either tools.<id>.braveSearch or settings.braveSearch are skipped and counted.
+        // Damaged values in either tools.<id>.braveSearch or settings.braveSearch are skipped, counted, and fail closed.
         val damaged = decoded(
             """
             {"schemaVersion":1,"settings":{
               "tools":{"$qwen":{"braveSearch":"yes"}},
-              "braveSearch":{"defaultCount":7,"safeSearch":"extreme","freshness":"hour"}
+              "braveSearch":{"defaultCount":7,"safeSearch":"extreme","freshness":"hour","alwaysAllow":"true","allowWhileLocked":1}
             }}
             """.trimIndent(),
         )
         assertFalse(damaged.complete)
-        assertEquals(4, damaged.skippedEntries)
+        assertEquals(6, damaged.skippedEntries)
         assertFalse(damaged.settings.tools(qwen).braveSearch)
+        assertFalse("damaged alwaysAllow must fail closed to false", damaged.settings.braveSearch.alwaysAllow)
+        assertFalse("damaged allowWhileLocked must fail closed to false", damaged.settings.braveSearch.allowWhileLocked)
         assertEquals(BraveSearchPreferences(), damaged.settings.braveSearch)
     }
 
@@ -835,16 +859,19 @@ class SettingsStoreTest {
             .withAddedWebFetchDomain("https://bad.url/path") // Invalid domain -> ignored
             .withWebFetchAllowAllDomains(true)
             .withWebFetchBlockPrivateAddresses(false)
+            .withWebFetchAllowWhileLocked(true)
 
         assertEquals(listOf("example.com", "xn--mnchen-3ya.de"), customized.webFetch.allowedDomains)
         assertFalse("toString never prints allowed domain names", customized.toString().contains("example.com"))
         assertTrue(customized.toString().contains("webFetchAllowedDomainsCount=2"))
+        assertTrue(customized.toString().contains("webFetchAllowWhileLocked=true"))
 
         val encoded = SettingsCodec.encode(customized)
         assertTrue(encoded.contains("\"webFetch\":true"))
         assertTrue(encoded.contains("\"allowedDomains\":[\"example.com\",\"xn--mnchen-3ya.de\"]"))
         assertTrue(encoded.contains("\"allowAllDomains\":true"))
         assertTrue(encoded.contains("\"blockPrivateAddresses\":false"))
+        assertTrue(encoded.contains("\"allowWhileLocked\":true"))
 
         val roundTrip = decoded(encoded)
         assertTrue(roundTrip.complete)
@@ -857,10 +884,11 @@ class SettingsStoreTest {
             .withRemovedWebFetchDomain("xn--mnchen-3ya.de")
             .withWebFetchAllowAllDomains(false)
             .withWebFetchBlockPrivateAddresses(true)
+            .withWebFetchAllowWhileLocked(false)
         assertEquals(defaults, backToDefault)
         assertFalse(SettingsCodec.encode(backToDefault).contains("webFetch"))
 
-        // Damaged values in tools.<id>.webFetch or settings.webFetch fail closed (allowAllDomains=false, blockPrivateAddresses=true).
+        // Damaged values in tools.<id>.webFetch or settings.webFetch fail closed (allowAllDomains=false, blockPrivateAddresses=true, allowWhileLocked=false).
         val damaged = decoded(
             """
             {"schemaVersion":1,"settings":{
@@ -868,19 +896,21 @@ class SettingsStoreTest {
               "webFetch":{
                 "allowedDomains":["kotlinlang.org","https://not-a-domain/x",42],
                 "allowAllDomains":"true",
-                "blockPrivateAddresses":"false"
+                "blockPrivateAddresses":"false",
+                "allowWhileLocked":"true"
               }
             }}
             """.trimIndent(),
         )
         assertFalse(damaged.complete)
-        assertEquals(5, damaged.skippedEntries)
+        assertEquals(6, damaged.skippedEntries)
         assertFalse(damaged.settings.tools(qwen).webFetch)
         assertEquals(
             WebFetchPreferences(
                 allowedDomains = listOf("kotlinlang.org"),
                 allowAllDomains = false,
                 blockPrivateAddresses = true,
+                allowWhileLocked = false,
             ),
             damaged.settings.webFetch,
         )

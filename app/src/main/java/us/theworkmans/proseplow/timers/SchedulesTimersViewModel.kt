@@ -94,7 +94,6 @@ data class SavedScheduleUiItem(
     val targetChatTitle: String?,
     val createsNewChat: Boolean,
     val contextMode: LockedContextMode,
-    val allowLockedWikipedia: Boolean,
     val nextFireAtWallMillis: Long,
     val nextFireFormatted: String,
 )
@@ -224,9 +223,6 @@ class SchedulesTimersViewModel(
     var scheduleContextMode: LockedContextMode by mutableStateOf(LockedContextMode.RECENT_CONTEXT)
         private set
 
-    var scheduleAllowLockedWikipedia: Boolean by mutableStateOf(false)
-        private set
-
     val toolCapableModels: List<ModelSpec> = models.filter { it.supportsTools }
 
     private data class CoreFlows(
@@ -329,10 +325,6 @@ class SchedulesTimersViewModel(
             val nextMillis = cadence.nextFireAfter(now, zone, anchorWallMillis = now) ?: return null
             return ScheduleCadence.formatWallTime(nextMillis, zone)
         }
-
-    /** True when the currently selected schedule model supports tool calling (so locked Wikipedia opt-in applies). */
-    val scheduleModelSupportsTools: Boolean
-        get() = models.firstOrNull { it.id == scheduleModelId }?.supportsTools == true
 
     /** True when `"Save schedule"` may be pressed. */
     val canSaveSchedule: Boolean
@@ -438,9 +430,6 @@ class SchedulesTimersViewModel(
     fun onSelectScheduleModel(modelId: String) {
         val chosen = models.firstOrNull { it.id == modelId } ?: return
         scheduleModelId = chosen.id
-        if (!chosen.supportsTools) {
-            scheduleAllowLockedWikipedia = false
-        }
     }
 
     fun onSelectScheduleTargetChat(chatId: String?) {
@@ -451,10 +440,6 @@ class SchedulesTimersViewModel(
 
     fun onSelectScheduleContextMode(mode: LockedContextMode) {
         scheduleContextMode = mode
-    }
-
-    fun onScheduleAllowLockedWikipediaChange(allowed: Boolean) {
-        scheduleAllowLockedWikipedia = scheduleModelSupportsTools && allowed
     }
 
     /** Loads an existing saved schedule [scheduleId] into the Schedules form for editing. */
@@ -471,7 +456,6 @@ class SchedulesTimersViewModel(
             existing.targetChatId.takeIf { id -> chat.state.value.chats.any { it.id == id } }
         }
         scheduleContextMode = existing.contextMode
-        scheduleAllowLockedWikipedia = scheduleModelSupportsTools && existing.allowLockedWikipedia
         when (val cadence = existing.cadence) {
             is ScheduleCadence.Daily -> {
                 scheduleCadenceChoice = ScheduleCadenceChoice.DAILY
@@ -517,7 +501,6 @@ class SchedulesTimersViewModel(
                 modelId = scheduleModelId,
                 targetChatId = scheduleTargetChatId,
                 contextMode = scheduleContextMode,
-                allowLockedWikipedia = scheduleModelSupportsTools && scheduleAllowLockedWikipedia,
             )
         } else {
             scheduleStore.updateFromUi(
@@ -528,7 +511,6 @@ class SchedulesTimersViewModel(
                 modelId = scheduleModelId,
                 targetChatId = scheduleTargetChatId,
                 contextMode = scheduleContextMode,
-                allowLockedWikipedia = scheduleModelSupportsTools && scheduleAllowLockedWikipedia,
             )
         }
         return when (outcome) {
@@ -693,7 +675,6 @@ class SchedulesTimersViewModel(
     private fun resetScheduleFormFields() {
         scheduleLabelText = ""
         schedulePromptText = ""
-        scheduleAllowLockedWikipedia = false
     }
 
     private fun evaluateScheduleCadence(): Pair<ScheduleCadence?, ScheduleCadenceError?> {
@@ -815,7 +796,6 @@ class SchedulesTimersViewModel(
         targetChatTitle = if (record.createsNewChat) null else chatTitlesById[record.targetChatId],
         createsNewChat = record.createsNewChat,
         contextMode = record.contextMode,
-        allowLockedWikipedia = record.allowLockedWikipedia,
         nextFireAtWallMillis = record.nextFireAtWallMillis,
         nextFireFormatted = ScheduleCadence.formatWallTime(record.nextFireAtWallMillis, zone),
     )

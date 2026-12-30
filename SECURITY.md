@@ -31,10 +31,14 @@ In scope:
   PKCS#8 and ECDH/HKDF byte buffers zeroed immediately after unlock ingestion, and `inboxPublicKey`
   in `lock.json`). Finally, it covers when key material is kept in memory or erased: bounded memory
   erasure and immediate `END-01` process termination after locked countdown or recurring scheduled
-  wakeup runs (up to 10 minutes wall-clock with `.md` vault, Brave Search, Web fetch and schedule
-  tools disabled while locked, and Wikipedia disabled while locked unless explicitly opted in per
-  recurring schedule); per-request `ByteArray`/`CharArray` decryption and immediate zeroing of the
-  Brave Search API key (`files/brave-key.enc`); zeroing of temporary `ByteArray`/`CharArray` working
+  wakeup runs (up to 10 minutes wall-clock with `.md` vault and schedule tools disabled while
+  locked, and Wikipedia, Brave Search and Web fetch disabled while locked unless explicitly enabled
+  via `"Allow while locked"` in each tool's settings); per-request `ByteArray`/`CharArray`
+  decryption and immediate zeroing of the
+  Brave Search API key (`files/brave-key.enc`, plus `ArmedJobBundle.wipeSecrets()` zeroing of any
+  per-job staged key copy and immediate live re-staging purge on disk when `"Allow while locked"` is
+  turned off or the key is cleared while unlocked); zeroing of temporary `ByteArray`/`CharArray`
+  working
   buffers used during full-text chat search; and in-memory-only capture, synthesis and immediate
   zeroing of 16 kHz microphone PCM chunks, 24 kHz TTS playback PCM chunks and native Silero VAD /
   Whisper / Kokoro-82M scratch buffers (`VoiceInputController`, `VoiceOutputController`,
@@ -68,10 +72,12 @@ In scope:
   reading a server certificate when requested in Trusted certificates), `BraveSearchHttpClient`
   (solely contacting `https://api.search.brave.com/res/v1/web/search` over system-CA TLS when Brave
   Search is enabled for a model and the user approves the outgoing search query via `Allow once` /
-  `Allow all this session`, or taps `Test API key` in Settings), and `WebFetchHttpClient` (invoked
+  `Allow all this session` / `Always allow`, allows locked wakeup searches via `Allow while locked`,
+  or taps `Test API key` in Settings), and `WebFetchHttpClient` (invoked
   only when Web fetch is enabled for a model, enforcing the encrypted `Allowed domains` allow-list
   and full-URL confirmation dialog `Allow once` / `Always allow <domain>` / `Deny` while `Allow all
-  domains` is off, enforcing URL provenance against indirect prompt-injection exfiltration whenever
+  domains` is off — failing closed to `Deny` behind the lock even when `Allow while locked` is on —
+  enforcing URL provenance against indirect prompt-injection exfiltration whenever
   a model constructs or modifies a URL rather than following an exact user-message, Brave Search or
   `[Anchor][N]` page URL, blocking SSRF private, loopback and link-local IPv4/IPv6 addresses by
   default across every manual redirect hop, refusing `https -> http` downgrade redirects, and

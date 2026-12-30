@@ -1,0 +1,3 @@
+* Brave Search: add "Always allow" in the query confirmation dialog and Settings -> Tools -> Brave Search.
+* Brave Search: add a Search history sub-panel showing queries, dates, times and models directly from current chats (never stored separately, expiring with chats).
+* Locked wakeups: replace the per-schedule Wikipedia switch with consistent "Allow while locked" switches in the Wikipedia, Brave Search and Web fetch panels for both timers and recurring schedules.

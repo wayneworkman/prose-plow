@@ -426,6 +426,7 @@ fun ChatScreen(
             query = prompt.query,
             onAllowOnce = viewModel::allowBraveSearchOnce,
             onAllowSession = viewModel::allowBraveSearchForSession,
+            onAlwaysAllow = viewModel::alwaysAllowBraveSearch,
             onDeny = viewModel::denyBraveSearch,
         )
     }
@@ -1260,15 +1261,18 @@ private fun LinkDialog(link: String, onOpen: () -> Unit, onCopy: () -> Unit, onD
 }
 
 /**
- * Mandatory confirmation dialog shown before any model-initiated `brave_search` query is sent to
- * `api.search.brave.com`. Shows the exact sanitised single-line (`<= 120`-char) query string and
- * offers "Allow once", "Allow all this session" (in-memory only, reset on lock), and "Deny".
+ * Confirmation dialog shown before a model-initiated `brave_search` query is sent to
+ * `api.search.brave.com` (unless persistent `"Always allow"` or in-session `"Allow all this
+ * session"` is active). Shows the exact sanitised single-line (`<= 120`-char) query string and
+ * offers "Always allow", "Allow all this session" (in-memory only, reset on lock), "Allow once",
+ * and "Deny".
  */
 @Composable
 private fun BraveSearchConfirmDialog(
     query: String,
     onAllowOnce: () -> Unit,
     onAllowSession: () -> Unit,
+    onAlwaysAllow: () -> Unit,
     onDeny: () -> Unit,
 ) {
     AlertDialog(
@@ -1293,6 +1297,9 @@ private fun BraveSearchConfirmDialog(
             }
         },
         confirmButton = {
+            TextButton(onClick = onAlwaysAllow) {
+                Text(stringResource(R.string.brave_confirm_always_allow))
+            }
             TextButton(onClick = onAllowSession) {
                 Text(stringResource(R.string.brave_confirm_allow_session))
             }

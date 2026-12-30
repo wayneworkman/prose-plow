@@ -162,16 +162,20 @@ object WebDomain {
  *   confirmation prompt (**off** by default).
  * @property blockPrivateAddresses when true, blocks loopback, RFC 1918 LAN, link-local, CGNAT,
  *   multicast, unspecified and IPv6 ULA/local addresses on every hop (**on** by default).
+ * @property allowWhileLocked when true, lets armed countdown timers and recurring schedules for
+ *   models with Web fetch turned on fetch URLs permitted without a confirmation prompt while the
+ *   app is locked (**off** by default).
  */
 @Serializable
 data class WebFetchPreferences(
     val allowedDomains: List<String> = emptyList(),
     val allowAllDomains: Boolean = false,
     val blockPrivateAddresses: Boolean = true,
+    val allowWhileLocked: Boolean = false,
 ) {
     /** True when all Web fetch settings match their secure defaults so nothing needs to be written to `settings.enc`. */
     val isDefault: Boolean
-        get() = allowedDomains.isEmpty() && !allowAllDomains && blockPrivateAddresses
+        get() = allowedDomains.isEmpty() && !allowAllDomains && blockPrivateAddresses && !allowWhileLocked
 
     /** True when [host] matches at least one entry in [allowedDomains]. */
     fun isDomainAllowed(host: String): Boolean =

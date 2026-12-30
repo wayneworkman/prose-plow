@@ -65,8 +65,8 @@ android {
         //   versionCode = major * 10000 + minor * 100 + patch   (0.1.0 is 100, 1.2.3 is 10203)
         // with minor and patch at most 99. Change both together: the check below the android block
         // fails the build when they disagree.
-        versionCode = 400
-        versionName = "0.4.0"
+        versionCode = 401
+        versionName = "0.4.1"
 
         // The app is arm64 only. This also drops the other ABIs of the native libraries that
         // AndroidX bundles (libandroidx.graphics.path.so), which would otherwise be packaged.
@@ -346,9 +346,10 @@ androidComponents {
     // recurring schedules on time with graceful inexact fallback;
     // INTERNET, used solely by WikipediaHttpClient (when a model's Wikipedia tool is turned on or
     // when inspecting a TLS certificate), BraveSearchHttpClient (pinned to
-    // https://api.search.brave.com when Brave Search is turned on and approved by the user, or when
-    // testing the API key in Settings) and WebFetchHttpClient (when Web fetch is turned on and the
-    // URL is permitted or approved); ACCESS_LOCAL_NETWORK, requested at run time on Android 17 only
+    // https://api.search.brave.com when Brave Search is turned on and approved or allowed by the
+    // user, or when testing the API key in Settings) and WebFetchHttpClient (when Web fetch is
+    // turned on and the URL is permitted or approved); ACCESS_LOCAL_NETWORK, requested at run time
+    // on Android 17 only
     // when reaching a LAN MediaWiki, certificate or Web fetch server; and RECORD_AUDIO, requested
     // only for in-memory voice input in VoiceInputController. USE_BIOMETRIC and USE_FINGERPRINT are
     // merged in by androidx.biometric. androidx.core declares and requests the app's own

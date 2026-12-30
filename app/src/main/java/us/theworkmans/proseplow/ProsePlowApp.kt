@@ -516,6 +516,19 @@ class AppContainer(context: Context, memoryPressure: MemoryPressure) {
                 localNetworkAllowed = { LocalNetworkPermission.isGranted(app) },
             )
         },
+        lockedBraveSearchTransport = { keyProvider ->
+            BraveSearchHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                apiKey = keyProvider,
+            )
+        },
+        lockedWebFetchTransport = { pinnedCerts ->
+            WebFetchHttpClient(
+                ioDispatcher = Dispatchers.IO,
+                trustedCertificates = { pinnedCerts },
+                localNetworkAllowed = { LocalNetworkPermission.isGranted(app) },
+            )
+        },
     ).also { wakeupRunnerRef.set(it) }
 
     /**

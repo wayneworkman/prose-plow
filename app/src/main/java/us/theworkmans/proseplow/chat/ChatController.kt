@@ -101,7 +101,7 @@ enum class ToolActivity { MARKDOWN_FILES, WIKIPEDIA, CALCULATOR, BRAVE_SEARCH, W
 
 /**
  * An outgoing `brave_search` query (`<= 120` characters, single-line) waiting for the user to
- * choose `Allow once`, `Allow all this session` or `Deny`.
+ * choose `Allow once`, `Allow all this session`, `Always allow` or `Deny`.
  */
 data class BraveSearchPrompt(val sessionId: String, val query: String)
 
@@ -358,7 +358,7 @@ class ChatController(
     private val sessions: MutableMap<String, ChatSession> = ConcurrentHashMap()
 
     /** What could not be read of a loaded session, until the user has been told. */
-    private val incomplete = HashMap<String, SessionStore.Incomplete>()
+    private val incomplete: MutableMap<String, SessionStore.Incomplete> = ConcurrentHashMap()
 
     /** A reply in flight. An object of its own so that a job can tell whether it is still the current one. */
     private class Running(
@@ -1061,8 +1061,8 @@ class ChatController(
         }
 
     /**
-     * Delivers the user's [decision] ("Allow once", "Allow all this session" or "Deny") for the
-     * pending `brave_search` confirmation dialog. Main thread.
+     * Delivers the user's [decision] ("Allow once", "Allow all this session", "Always allow" or
+     * "Deny") for the pending `brave_search` confirmation dialog. Main thread.
      */
     fun decideBraveSearch(decision: BraveSearchDecision) {
         val pending = pendingBraveSearch ?: return
@@ -1103,6 +1103,54 @@ class ChatController(
     fun activeTurnUnattendedDepth(): Int? = running?.unattendedDepth
 
     /**
+     * Snapshot of a stored or in-memory [ChatSession] together with the on-disk file metadata
+     * needed to apply [SessionStore.expire]'s exact date-normalisation and partial-read rules when
+     * deriving tool history without mutating the store.
+     *
+     * @property session the decrypted [ChatSession].
+     * @property fileMillis the on-disk `.enc` file's `lastModified` timestamp (or
+     *   [ChatSession.updatedAtMillis] when already loaded in memory or unavailable).
+     * @property incomplete true when an unloaded file could only be read in part, so whole-chat
+     *   expiry waits until [fileMillis] has also passed the active limit.
+     */
+    data class StoredSessionSnapshot(
+        val session: ChatSession,
+        val fileMillis: Long,
+        val incomplete: Boolean,
+    )
+
+    /**
+     * Reads [id] from in-memory [sessions] if loaded or decrypts it from [store] otherwise,
+     * propagating [KeyDestroyedException] immediately so background scans abort as soon as the app
+     * locks.
+     */
+    @Throws(KeyDestroyedException::class)
+    fun readSessionForHistory(id: String): StoredSessionSnapshot? {
+        if (closed || id in deletedIds) return null
+        sessions[id]?.let { loaded ->
+            return StoredSessionSnapshot(
+                session = loaded,
+                fileMillis = loaded.updatedAtMillis,
+                incomplete = false,
+            )
+        }
+        val fileDate = store.fileDate(id)
+        val loaded = try {
+            store.load(id)
+        } catch (e: KeyDestroyedException) {
+            throw e
+        } catch (_: IOException) {
+            SessionStore.Loaded.Unreadable
+        }
+        val readable = loaded as? SessionStore.Loaded.Readable ?: return null
+        return StoredSessionSnapshot(
+            session = readable.session,
+            fileMillis = fileDate ?: readable.session.updatedAtMillis,
+            incomplete = readable.incomplete != null,
+        )
+    }
+
+    /**
      * Returns the current [ChatSession] snapshot for [id] (from in-memory sessions if loaded, or
      * decrypted from [store] otherwise) for staging recent chat context into an armed timer bundle.
      */
@@ -1115,12 +1163,22 @@ class ChatController(
     /**
      * Returns the latest [ChatSession] snapshot for [id] for staging recent chat context,
      * including during lock teardown after [shutdown] has set [closed]. Always returns null once
-     * [id] has been deleted or expired in this session so deleted messages are never re-staged.
+     * [id] has been deleted or expired in this session so deleted messages are never re-staged,
+     * and propagates [KeyDestroyedException] so callers abort re-staging rather than overwriting
+     * valid staged bundles with empty history after the data key is destroyed.
      */
+    @Throws(KeyDestroyedException::class)
     fun snapshotForStaging(id: String): ChatSession? {
         if (id in deletedIds) return null
         sessions[id]?.let { return it }
-        return (loadOrUnreadable(id) as? SessionStore.Loaded.Readable)?.session
+        val loaded = try {
+            store.load(id)
+        } catch (e: KeyDestroyedException) {
+            throw e
+        } catch (_: IOException) {
+            SessionStore.Loaded.Unreadable
+        }
+        return (loaded as? SessionStore.Loaded.Readable)?.session
     }
 
     /**

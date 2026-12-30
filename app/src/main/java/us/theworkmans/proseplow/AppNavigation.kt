@@ -39,6 +39,8 @@ import us.theworkmans.proseplow.lock.SecurityViewModel
 import us.theworkmans.proseplow.security.AppLock
 import us.theworkmans.proseplow.settings.AboutScreen
 import us.theworkmans.proseplow.settings.AndroidRuntimePermissionPlatform
+import us.theworkmans.proseplow.settings.BraveSearchHistoryScreen
+import us.theworkmans.proseplow.settings.BraveSearchHistoryViewModel
 import us.theworkmans.proseplow.settings.BraveSearchSettingsScreen
 import us.theworkmans.proseplow.settings.BraveSearchSettingsViewModel
 import us.theworkmans.proseplow.settings.ModelSettingsScreen
@@ -74,6 +76,9 @@ private data object WikipediaSettingsRoute
 
 @Serializable
 private data object BraveSearchSettingsRoute
+
+@Serializable
+private data object BraveSearchHistoryRoute
 
 @Serializable
 private data object WebFetchSettingsRoute
@@ -372,6 +377,25 @@ fun AppNavigation(
             BraveSearchSettingsScreen(
                 viewModel = settingsViewModel,
                 braveViewModel = braveViewModel,
+                onBack = dropUnlessResumed { navController.popBackStack() },
+                onOpenSearchHistory = dropUnlessResumed { navController.navigate(BraveSearchHistoryRoute) },
+            )
+        }
+        composable<BraveSearchHistoryRoute> {
+            val historyViewModel: BraveSearchHistoryViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        BraveSearchHistoryViewModel(
+                            chat = session.chat,
+                            settings = session.settings,
+                            clock = session.sessionClock,
+                            formatTimestamp = formatPermissionTime,
+                        )
+                    }
+                },
+            )
+            BraveSearchHistoryScreen(
+                viewModel = historyViewModel,
                 onBack = dropUnlessResumed { navController.popBackStack() },
             )
         }

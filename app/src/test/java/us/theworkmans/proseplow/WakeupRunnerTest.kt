@@ -5,6 +5,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -24,6 +25,10 @@ import org.junit.rules.TemporaryFolder
 import us.theworkmans.proseplow.background.AnswerWork
 import us.theworkmans.proseplow.background.KeepAliveProbe
 import us.theworkmans.proseplow.background.ReadyNotice
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
+import us.theworkmans.proseplow.core.brave.BraveSearchHistory
+import us.theworkmans.proseplow.core.brave.BraveSearchRequest
+import us.theworkmans.proseplow.core.brave.BraveSearchTransport
 import us.theworkmans.proseplow.core.chat.Clock as MessageClock
 import us.theworkmans.proseplow.core.chat.MessageStatus
 import us.theworkmans.proseplow.core.chat.Role
@@ -33,6 +38,9 @@ import us.theworkmans.proseplow.core.engine.FakeInferenceEngine.Step
 import us.theworkmans.proseplow.core.engine.GenerationEvent
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.tools.ScheduleCadence
+import us.theworkmans.proseplow.core.web.WebFetchTransport
+import us.theworkmans.proseplow.core.web.WebHopRequest
+import us.theworkmans.proseplow.core.web.WebHopResponse
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.core.wikipedia.WikipediaTransport
@@ -121,6 +129,10 @@ class WakeupRunnerTest {
         var activeZone: ZoneId = ZoneId.of("America/Chicago")
         var lockedWikiHandler: suspend (WikipediaEndpoint, List<TrustedCertificate>, Map<String, String>) -> String =
             { _, _, _ -> throw IOException("Locked Wikipedia unexpected") }
+        var lockedBraveHandler: suspend (BraveApiKeyProvider, BraveSearchRequest) -> String =
+            { _, _ -> throw IOException("Locked Brave Search unexpected") }
+        var lockedWebFetchHandler: suspend (List<TrustedCertificate>, WebHopRequest) -> WebHopResponse =
+            { _, _ -> throw IOException("Locked Web fetch unexpected") }
 
         val answerWork = AnswerWork(
             keepAlive = {
@@ -248,6 +260,12 @@ class WakeupRunnerTest {
             zoneProvider = { activeZone },
             lockedWikipediaTransport = { endpoint, certs ->
                 WikipediaTransport { params -> lockedWikiHandler(endpoint, certs, params) }
+            },
+            lockedBraveSearchTransport = { keyProvider ->
+                BraveSearchTransport { req -> lockedBraveHandler(keyProvider(), req) }
+            },
+            lockedWebFetchTransport = { certs ->
+                WebFetchTransport { req -> lockedWebFetchHandler(certs, req) }
             },
         ).also { wakeupRunnerRef.set(it) }
     }
@@ -800,6 +818,25 @@ class WakeupRunnerTest {
             }
         }
 
+        var braveNetworkCalls = 0
+        h.lockedBraveHandler = { keyProvider, req ->
+            braveNetworkCalls++
+            var token = ""
+            keyProvider.useKey { bytes -> token = String(bytes, Charsets.UTF_8) }
+            assertEquals("BSA_recurring_key", token)
+            """{"web":{"results":[{"title":"Solar Grid News","url":"https://docs.example.com/solar-grid","description":"Grid update for ${req.query}"}]}}"""
+        }
+        var webFetchNetworkCalls = 0
+        h.lockedWebFetchHandler = { _, hop ->
+            webFetchNetworkCalls++
+            assertEquals("https://docs.example.com/solar-grid", hop.url)
+            WebHopResponse.Payload(
+                statusCode = 200,
+                contentType = "text/html; charset=utf-8",
+                body = "<html><head><title>Solar Grid Report</title></head><body><p>Solar capacity grew 25 percent.</p></body></html>".toByteArray(Charsets.UTF_8),
+            )
+        }
+
         val activity1 = Any()
         h.appLock.onActivityCreated(activity1)
         h.appLock.onForeground(activity1)
@@ -810,12 +847,15 @@ class WakeupRunnerTest {
         runCurrent()
         val session1 = (h.appLock.state.value as LockState.Unlocked).session
 
-        // Turn ON ALL model tools globally on Qwen (Markdown, Wikipedia, Brave, WebFetch, Calculator, Timers, Schedules).
+        // Turn ON ALL per-model tool switches on Qwen + save a Brave API key + add an allowed Web fetch domain,
+        // while keeping every network tool's "Allow while locked" toggle OFF (the default).
+        assertTrue(session1.braveApiKeyStore.save("BSA_recurring_key".toCharArray()))
         session1.settings.update(urgent = true) {
             it.withMarkdownFilesTool(ModelCatalog.QWEN35_0_8B.id, true)
                 .withWikipediaTool(ModelCatalog.QWEN35_0_8B.id, true)
                 .withBraveSearchTool(ModelCatalog.QWEN35_0_8B.id, true)
                 .withWebFetchTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withAddedWebFetchDomain("docs.example.com")
                 .withCalculatorTool(ModelCatalog.QWEN35_0_8B.id, true)
                 .withTimersTool(ModelCatalog.QWEN35_0_8B.id, true)
                 .withSchedulesTool(ModelCatalog.QWEN35_0_8B.id, true)
@@ -826,7 +866,7 @@ class WakeupRunnerTest {
         assertTrue(session1.chat.send(existingChatId, "Hello assistant"))
         runCurrent()
 
-        // Schedule 1: Daily 08:00 targeting existingChatId with allowLockedWikipedia = FALSE (default).
+        // Schedule 1: Daily 08:00 targeting existingChatId while all "Allow while locked" toggles are FALSE.
         val offlineSchedule = (session1.scheduleStore.createFromUi(
             label = "DailyOffline",
             cadence = ScheduleCadence.Daily(8, 0),
@@ -834,18 +874,6 @@ class WakeupRunnerTest {
             modelId = ModelCatalog.QWEN35_0_8B.id,
             targetChatId = existingChatId,
             contextMode = LockedContextMode.RECENT_CONTEXT,
-            allowLockedWikipedia = false,
-        ) as ScheduleStore.SaveResult.Saved).record
-
-        // Schedule 2: Daily 09:00 targeting New chat ("createsNewChat = true") with allowLockedWikipedia = TRUE.
-        val wikiSchedule = (session1.scheduleStore.createFromUi(
-            label = "DailyWiki",
-            cadence = ScheduleCadence.Daily(9, 0),
-            prompt = "Read Solar power on Wikipedia",
-            modelId = ModelCatalog.QWEN35_0_8B.id,
-            targetChatId = null,
-            contextMode = LockedContextMode.STANDALONE,
-            allowLockedWikipedia = true,
         ) as ScheduleStore.SaveResult.Saved).record
 
         val mon8am = ZonedDateTime.of(2026, 6, 15, 8, 0, 0, 0, chicago).toInstant().toEpochMilli()
@@ -862,7 +890,7 @@ class WakeupRunnerTest {
         runCurrent()
         assertNull(h.liveSession.get())
 
-        // --- Day 1 (Monday 08:00): Fire offlineSchedule while locked ---
+        // --- Day 1 (Monday 08:00) & Day 2 (Tuesday 08:00): Fire offlineSchedule across 2 locked days with "Allow while locked" FALSE ---
         h.clock.advance(mon8am - h.clock.wallMillis())
         val reqDay1 = h.engine.requests.size
         h.engine.enqueueReply(listOf("Monday offline summary."))
@@ -880,34 +908,16 @@ class WakeupRunnerTest {
         )
         assertEquals("END-01 must terminate process after locked scheduled run", endsBeforeDay1 + 1, h.processEndedCount)
 
-        // Verify default locked tool isolation on offlineSchedule: Wikipedia, Markdown, Brave, WebFetch and Schedules are all OFF!
+        // Verify default locked tool isolation when "Allow while locked" is false: Wikipedia, Markdown, Brave, WebFetch and Schedules are all OFF!
         val day1Preamble = h.engine.requests[reqDay1].extraSystemText.orEmpty()
         assertTrue(day1Preamble.contains("calculate"))
-        assertFalse("Wikipedia must be OFF when allowLockedWikipedia is false", day1Preamble.contains("wiki_read"))
+        assertFalse("Wikipedia must be OFF when wikipediaAllowWhileLocked is false", day1Preamble.contains("wiki_read"))
         assertFalse("Markdown vault must be OFF while locked", day1Preamble.contains("read_file"))
-        assertFalse("Brave Search must be OFF while locked", day1Preamble.contains("brave_search"))
-        assertFalse("Web fetch must be OFF while locked", day1Preamble.contains("web_fetch"))
+        assertFalse("Brave Search must be OFF when braveSearch.allowWhileLocked is false", day1Preamble.contains("brave_search"))
+        assertFalse("Web fetch must be OFF when webFetch.allowWhileLocked is false", day1Preamble.contains("web_fetch"))
         assertFalse("Schedule tools must be OFF while locked", day1Preamble.contains("schedule_create"))
 
-        // --- Day 1 (Monday 09:00): Fire wikiSchedule (opted-in Wikipedia, New chat) while locked ---
-        val mon9am = ZonedDateTime.of(2026, 6, 15, 9, 0, 0, 0, chicago).toInstant().toEpochMilli()
-        h.clock.advance(mon9am - h.clock.wallMillis())
-        val reqWiki1 = h.engine.requests.size
-        h.engine.enqueueReply(
-            listOf("<tool_call>\n<function=wiki_read>\n<parameter=title>\nSolar power\n</parameter>\n</function>\n</tool_call>"),
-        )
-        h.engine.enqueueReply(listOf("Monday solar briefing."))
-        h.wakeupRunner.enqueueAlarm(wikiSchedule.id)
-        runCurrent()
-
-        val wikiPreamble = h.engine.requests[reqWiki1].extraSystemText.orEmpty()
-        assertTrue("opted-in schedule exposes wiki_read while locked", wikiPreamble.contains("wiki_read"))
-        assertFalse("save_article_to_local_storage stays OFF because .md vault is locked", wikiPreamble.contains("save_article_to_local_storage"))
-        assertFalse("Brave Search stays OFF even when Wikipedia is opted in", wikiPreamble.contains("brave_search"))
-        assertFalse("Web fetch stays OFF even when Wikipedia is opted in", wikiPreamble.contains("web_fetch"))
-        assertEquals(1, wikiNetworkCalls)
-
-        // --- Day 2 (Tuesday 08:00 & 09:00): Phone is STILL locked! Both schedules fire a SECOND time! ---
+        // --- Day 2 (Tuesday 08:00): Phone is STILL locked! offlineSchedule fires a SECOND time! ---
         h.clock.advance(tue8am - h.clock.wallMillis())
         h.engine.enqueueReply(listOf("Tuesday offline summary."))
         h.wakeupRunner.enqueueAlarm(offlineSchedule.id)
@@ -915,16 +925,6 @@ class WakeupRunnerTest {
 
         assertTrue("Keystore key still intact after 2nd locked day", h.vault.hasJobKey(offlineSchedule.id))
         assertEquals("re-armed for Wednesday 08:00", wed8am, h.alarmRegistrar.scheduled[offlineSchedule.id])
-
-        val tue9am = ZonedDateTime.of(2026, 6, 16, 9, 0, 0, 0, chicago).toInstant().toEpochMilli()
-        h.clock.advance(tue9am - h.clock.wallMillis())
-        h.engine.enqueueReply(
-            listOf("<tool_call>\n<function=wiki_read>\n<parameter=title>\nSolar power\n</parameter>\n</function>\n</tool_call>"),
-        )
-        h.engine.enqueueReply(listOf("Tuesday solar briefing."))
-        h.wakeupRunner.enqueueAlarm(wikiSchedule.id)
-        runCurrent()
-        assertEquals(2, wikiNetworkCalls)
 
         // Simulate travelling to UTC (ACTION_TIMEZONE_CHANGED) while still locked!
         h.activeZone = ZoneId.of("UTC")
@@ -935,19 +935,17 @@ class WakeupRunnerTest {
         val expectedUtc8am = ZonedDateTime.of(2026, 6, 17, 8, 0, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli()
         assertEquals(expectedUtc8am, h.alarmRegistrar.scheduled[offlineSchedule.id])
 
-        // Now unlock! All 4 locked runs ingest cleanly:
-        // - existingChatId has initial turn + Monday offline + Tuesday offline in chronological order;
-        // - wikiSchedule ("New chat") created TWO separate new chats (one for Monday, one for Tuesday), each with verified Wikipedia Sources!
+        // Unlock, verify Day 1 + Day 2 offline runs ingested, then turn ON "Allow while locked" for all three network tools
+        // and create Schedule 2 ("New chat") to test multi-firing locked Wikipedia + Brave Search + Web fetch across Days 3 & 4!
         val activity2 = Any()
         h.appLock.onActivityCreated(activity2)
         h.appLock.onForeground(activity2)
+        h.answerWork.onInFront(true)
         h.appLock.unlockWithPassphrase("correct horse battery".toCharArray())
         runCurrent()
 
         val session2 = (h.appLock.state.value as LockState.Unlocked).session
         assertFalse(h.pendingInboxStore.hasPendingItems())
-        assertEquals("existing chat + 2 separate new chats for DailyWiki", 3, session2.chat.state.value.chats.size)
-
         val existingRestored = session2.chat.sessionSnapshot(existingChatId)!!
         assertEquals(
             listOf(
@@ -960,19 +958,89 @@ class WakeupRunnerTest {
             ),
             existingRestored.messages.map { it.text },
         )
-
-        val wikiChats = session2.chat.state.value.chats
-            .filter { it.id != existingChatId }
-            .map { session2.chat.sessionSnapshot(it.id)!! }
-        assertEquals(2, wikiChats.size)
-        for (wc in wikiChats) {
-            val finalAssistant = wc.messages.last { it.role == Role.ASSISTANT }
-            assertEquals("https://en.wikipedia.org/wiki/Solar_power", finalAssistant.sources.single().url)
-        }
-
-        // ScheduleStore reconciled nextFireAtWallMillis with schedule.json!
         val reconciledOffline = session2.scheduleStore.schedules.value.first { it.id == offlineSchedule.id }
         assertEquals(expectedUtc8am, reconciledOffline.nextFireAtWallMillis)
+
+        // Turn ON "Allow while locked" for Wikipedia, Brave Search, and Web fetch, and create a Daily 09:00 UTC schedule!
+        session2.settings.update(urgent = true) {
+            it.withWikipediaAllowWhileLocked(true)
+                .withBraveAllowWhileLocked(true)
+                .withWebFetchAllowWhileLocked(true)
+        }
+        val netSchedule = (session2.scheduleStore.createFromUi(
+            label = "DailyNetBrief",
+            cadence = ScheduleCadence.Daily(9, 0),
+            prompt = "Read Solar power on Wikipedia, search Brave, and fetch report",
+            modelId = ModelCatalog.QWEN35_0_8B.id,
+            targetChatId = null,
+            contextMode = LockedContextMode.STANDALONE,
+        ) as ScheduleStore.SaveResult.Saved).record
+        runCurrent()
+
+        h.appLock.lock()
+        h.answerWork.onInFront(false)
+        h.appLock.onBackground(activity2)
+        h.appLock.onActivityDestroyed(finished = true, who = activity2)
+        runCurrent()
+
+        // --- Day 3 (Wednesday 09:00 UTC) & Day 4 (Thursday 09:00 UTC): TWO consecutive locked firings WITHOUT unlocking in between! ---
+        val wed9amUtc = ZonedDateTime.of(2026, 6, 17, 9, 0, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli()
+        val thu9amUtc = ZonedDateTime.of(2026, 6, 18, 9, 0, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli()
+        for ((dayIdx, fireMillis) in listOf(wed9amUtc, thu9amUtc).withIndex()) {
+            h.clock.advance(fireMillis - h.clock.wallMillis())
+            val reqIdx = h.engine.requests.size
+            h.engine.enqueueReply(
+                listOf(
+                    "<tool_call>\n<function=wiki_read>\n<parameter=title>\nSolar power\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=brave_search>\n<parameter=query>\nsolar grid day ${dayIdx + 1}\n</parameter>\n</function>\n</tool_call>",
+                ),
+            )
+            h.engine.enqueueReply(
+                listOf("<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/solar-grid\n</parameter>\n</function>\n</tool_call>"),
+            )
+            h.engine.enqueueReply(listOf("Day ${dayIdx + 1} solar briefing."))
+            h.wakeupRunner.enqueueAlarm(netSchedule.id)
+            runCurrent()
+
+            val netPreamble = h.engine.requests[reqIdx].extraSystemText.orEmpty()
+            assertTrue(netPreamble.contains("wiki_read"))
+            assertTrue(netPreamble.contains("brave_search"))
+            assertTrue(netPreamble.contains("web_fetch"))
+            assertFalse("save_article_to_local_storage stays OFF because .md vault is locked", netPreamble.contains("save_article_to_local_storage"))
+            assertFalse("schedule tools stay OFF while locked", netPreamble.contains("schedule_create"))
+        }
+
+        assertEquals("Wikipedia ran across both locked firings", 2, wikiNetworkCalls)
+        assertEquals("Brave Search authenticated with staged API key across both locked firings", 2, braveNetworkCalls)
+        assertEquals("Web fetch followed Brave hit URL across both locked firings", 2, webFetchNetworkCalls)
+        val afterSecondFiring = h.stagingStore.peekArmedBundle(netSchedule.id)!!
+        assertEquals("staged API key on disk survived multiple locked firings", "BSA_recurring_key", String(afterSecondFiring.braveApiKeyBytes!!, Charsets.UTF_8))
+        afterSecondFiring.wipeSecrets()
+
+        // Unlock and verify both locked runs created two separate new chats with verified Wikipedia + Web fetch Sources
+        // and conversation-derived Brave Search history!
+        val activity3 = Any()
+        h.appLock.onActivityCreated(activity3)
+        h.appLock.onForeground(activity3)
+        h.appLock.unlockWithPassphrase("correct horse battery".toCharArray())
+        runCurrent()
+
+        val session3 = (h.appLock.state.value as LockState.Unlocked).session
+        assertFalse(h.pendingInboxStore.hasPendingItems())
+        assertEquals("existing chat + 2 separate new chats for DailyNetBrief", 3, session3.chat.state.value.chats.size)
+
+        val netChats = session3.chat.state.value.chats
+            .filter { it.id != existingChatId }
+            .map { session3.chat.sessionSnapshot(it.id)!! }
+        assertEquals(2, netChats.size)
+        for (nc in netChats) {
+            val finalAssistant = nc.messages.last { it.role == Role.ASSISTANT }
+            val sourceUrls = finalAssistant.sources.map { it.url }.toSet()
+            assertTrue(sourceUrls.contains("https://en.wikipedia.org/wiki/Solar_power"))
+            assertTrue(sourceUrls.contains("https://docs.example.com/solar-grid"))
+        }
+        val braveHistoryQueries = BraveSearchHistory.extractAll(netChats).map { it.query }
+        assertEquals(listOf("solar grid day 2", "solar grid day 1"), braveHistoryQueries)
     }
 
     @Test
@@ -1006,7 +1074,6 @@ class WakeupRunnerTest {
             modelId = ModelCatalog.QWEN35_0_8B.id,
             targetChatId = chatId,
             contextMode = LockedContextMode.RECENT_CONTEXT,
-            allowLockedWikipedia = false,
         ) as ScheduleStore.SaveResult.Saved).record
 
         val mon8am = ZonedDateTime.of(2026, 6, 15, 8, 0, 0, 0, chicago).toInstant().toEpochMilli()
@@ -1233,7 +1300,6 @@ class WakeupRunnerTest {
             modelId = ModelCatalog.QWEN35_0_8B.id,
             targetChatId = null,
             contextMode = LockedContextMode.STANDALONE,
-            allowLockedWikipedia = false,
         ) as ScheduleStore.SaveResult.Saved).record
         assertEquals(mon14pm, updated.nextFireAtWallMillis)
         runCurrent()
@@ -1619,6 +1685,301 @@ class WakeupRunnerTest {
         val afterLeaseMessages = session4.chat.sessionSnapshot(chatId)!!.messages
         assertTrue(afterLeaseMessages.any { it.role == Role.USER && it.text == "Update log then try second tool" })
         assertTrue(afterLeaseMessages.any { it.role == Role.TOOL && it.text.contains("lease-log.md") })
+    }
+
+    @Test
+    fun lockedCountdownTimerExecutesAllowedNetworkToolsEnforcesWebFetchProvenanceChainsInheritedTimerAndPopulatesBraveHistory() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val h = Harness(temp.root, testDispatcher)
+
+        val seenWikiTitles = ArrayList<String>()
+        h.lockedWikiHandler = { endpoint, _, params ->
+            assertEquals("https://en.wikipedia.org", endpoint.baseUrl)
+            val title = params["page"] ?: "Kotlin (programming language)"
+            seenWikiTitles += title
+            """{"parse":{"title":"Kotlin (programming language)","displaytitle":"Kotlin (programming language)","revid":1,"text":"<div class=\"mw-parser-output\"><p><b>Kotlin</b> is a cross-platform programming language.</p></div>"}}"""
+        }
+
+        val seenBraveQueries = ArrayList<String>()
+        h.lockedBraveHandler = { keyProvider, req ->
+            var token = ""
+            keyProvider.useKey { bytes -> token = String(bytes, Charsets.UTF_8) }
+            assertEquals("BSA_timer_locked_secret", token)
+            seenBraveQueries += req.query
+            when (req.query) {
+                "kotlin coroutines guide" ->
+                    """{"web":{"results":[{"title":"Coroutines Guide","url":"https://docs.example.com/coroutines","description":"Structured concurrency"}]}}"""
+                else ->
+                    """{"web":{"results":[{"title":"Chained Follow-up","url":"https://docs.example.com/chained","description":"Chained result"}]}}"""
+            }
+        }
+
+        val contactedWebUrls = ArrayList<String>()
+        h.lockedWebFetchHandler = { _, hop ->
+            contactedWebUrls += hop.url
+            when (hop.url) {
+                "https://docs.example.com/coroutines" -> WebHopResponse.Payload(
+                    statusCode = 200,
+                    contentType = "text/html; charset=utf-8",
+                    body = "<html><head><title>Coroutines Guide</title></head><body><p>Coroutines suspend without blocking threads.</p></body></html>".toByteArray(Charsets.UTF_8),
+                )
+                "https://docs.example.com/redirect-trap" -> WebHopResponse.Redirect(
+                    statusCode = 302,
+                    location = "https://evil.unlisted.net/steal",
+                )
+                else -> throw IOException("Unexpected network hop to ${hop.url}")
+            }
+        }
+
+        val activity1 = Any()
+        h.appLock.onActivityCreated(activity1)
+        h.appLock.onForeground(activity1)
+        h.answerWork.onInFront(true)
+        runCurrent()
+
+        h.appLock.setUp("correct horse battery".toCharArray(), "correct horse battery".toCharArray())
+        runCurrent()
+        val session1 = (h.appLock.state.value as LockState.Unlocked).session
+        assertTrue(session1.braveApiKeyStore.save("BSA_timer_locked_secret".toCharArray()))
+        session1.settings.update(urgent = true) {
+            it.withMarkdownFilesTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withWikipediaTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withWikipediaAllowWhileLocked(true)
+                .withBraveSearchTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withBraveAllowWhileLocked(true)
+                .withWebFetchTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withAddedWebFetchDomain("docs.example.com")
+                .withWebFetchAllowWhileLocked(true)
+                .withTimersTool(ModelCatalog.QWEN35_0_8B.id, true)
+        }
+        runCurrent()
+
+        val chatId = session1.chat.state.value.open.id
+        h.engine.enqueueReply(listOf("Ready to monitor."))
+        assertTrue(session1.chat.send(chatId, "Watch https://docs.example.com/redirect-trap for updates"))
+        runCurrent()
+
+        val parentTimer = (session1.timerStore.createFromUi(
+            label = "NetCountdown",
+            durationSeconds = 60L,
+            prompt = "Research Kotlin coroutines and schedule a 60-second follow-up check",
+            modelId = ModelCatalog.QWEN35_0_8B.id,
+            targetChatId = chatId,
+            contextMode = LockedContextMode.RECENT_CONTEXT,
+        ) as TimerStore.CreateResult.Created).record
+        runCurrent()
+
+        // Lock the app and move off screen.
+        h.appLock.lock()
+        h.answerWork.onInFront(false)
+        h.appLock.onBackground(activity1)
+        h.appLock.onActivityDestroyed(finished = true, who = activity1)
+        runCurrent()
+        assertNull(h.liveSession.get())
+
+        // Round 0 of parentTimer:
+        // 1. wiki_read("Kotlin (programming language)") -> succeeds
+        // 2. brave_search("kotlin coroutines guide") -> succeeds and yields verified URL https://docs.example.com/coroutines
+        // 3. web_fetch("https://docs.example.com/coroutines") -> allowed domain + Brave provenance -> succeeds!
+        // 4. web_fetch("https://unlisted.org/secret") -> unlisted domain -> FAILS CLOSED while locked!
+        // 5. web_fetch("https://docs.example.com/invented?exfil=chat") -> allowed domain, model-constructed URL -> FAILS CLOSED while locked!
+        // 6. web_fetch("https://docs.example.com/redirect-trap") -> allowed domain + user provenance, redirects to unlisted host -> FAILS CLOSED!
+        // 7. timer_set(duration_seconds=60, prompt="Chained follow-up check", context="own", label="ChainedNet") -> arms child timer inheriting locked tools!
+        h.engine.enqueueReply(
+            listOf(
+                "<tool_call>\n<function=wiki_read>\n<parameter=title>\nKotlin (programming language)\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=brave_search>\n<parameter=query>\nkotlin coroutines guide\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/coroutines\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://unlisted.org/secret\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/invented?exfil=chat\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=web_fetch>\n<parameter=url>\nhttps://docs.example.com/redirect-trap\n</parameter>\n</function>\n</tool_call>\n" +
+                    "<tool_call>\n<function=timer_set>\n<parameter=duration_seconds>\n60\n</parameter>\n<parameter=prompt>\nChained follow-up check\n</parameter>\n<parameter=context>\nown\n</parameter>\n<parameter=label>\nChainedNet\n</parameter>\n</function>\n</tool_call>",
+            ),
+        )
+        h.engine.enqueueReply(
+            listOf("Coroutines suspend cleanly.\n\n<sources>https://docs.example.com/coroutines</sources>"),
+        )
+
+        h.clock.advance(60_000L)
+        h.wakeupRunner.enqueueAlarm(parentTimer.id)
+        runCurrent()
+
+        assertFalse("parent one-shot timer key destroyed on firing", h.vault.hasJobKey(parentTimer.id))
+        assertEquals(listOf("Kotlin (programming language)"), seenWikiTitles)
+        assertEquals(listOf("kotlin coroutines guide"), seenBraveQueries)
+        assertEquals(
+            "unlisted domains, model-constructed URLs, and unlisted redirect targets must NEVER be contacted while locked",
+            listOf("https://docs.example.com/coroutines", "https://docs.example.com/redirect-trap"),
+            contactedWebUrls,
+        )
+
+        // Verify chained child timer inherited locked network tool permissions on disk!
+        val chainedEntries = h.scheduleStore.read().entries.filter { it.kind == us.theworkmans.proseplow.data.ArmedScheduleEntry.KIND_TIMER }
+        assertEquals(1, chainedEntries.size)
+        val chainedJobId = chainedEntries.single().jobId
+        val chainedBundle = h.stagingStore.peekArmedBundle(chainedJobId)!!
+        assertEquals(1, chainedBundle.unattendedDepth)
+        assertTrue(chainedBundle.wikipediaEnabled)
+        assertTrue(chainedBundle.braveSearchEnabled)
+        assertEquals("BSA_timer_locked_secret", String(chainedBundle.braveApiKeyBytes!!, Charsets.UTF_8))
+        assertTrue(chainedBundle.webFetchEnabled)
+        chainedBundle.wipeSecrets()
+
+        // Fire the chained child timer while STILL LOCKED -> executes brave_search with inherited API key!
+        h.engine.enqueueReply(
+            listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nchained locked query\n</parameter>\n</function>\n</tool_call>"),
+        )
+        h.engine.enqueueReply(listOf("Chained follow-up complete."))
+        h.clock.advance(60_000L)
+        h.wakeupRunner.enqueueAlarm(chainedJobId)
+        runCurrent()
+
+        assertFalse("chained one-shot timer key destroyed on firing", h.vault.hasJobKey(chainedJobId))
+        assertEquals(listOf("kotlin coroutines guide", "chained locked query"), seenBraveQueries)
+
+        // Unlock -> ingest both locked turns into chatId and verify Sources + BraveSearchHistory!
+        val activity2 = Any()
+        h.appLock.onActivityCreated(activity2)
+        h.appLock.onForeground(activity2)
+        h.appLock.unlockWithPassphrase("correct horse battery".toCharArray())
+        runCurrent()
+
+        val session2 = (h.appLock.state.value as LockState.Unlocked).session
+        assertFalse(h.pendingInboxStore.hasPendingItems())
+        val updatedChat = session2.chat.sessionSnapshot(chatId)!!
+
+        // Verify the 3 declined web_fetch tool messages recorded toolFailed = true while allowed calls succeeded!
+        val webToolMsgs = updatedChat.messages.filter { it.role == Role.TOOL && it.toolName == "web_fetch" }
+        assertEquals(4, webToolMsgs.size)
+        assertEquals(listOf(false, true, true, true), webToolMsgs.map { it.toolFailed })
+
+        // Verify parent turn assistant message carries verified Wikipedia + Web fetch Sources!
+        val parentFinalAssistant = updatedChat.messages.first {
+            it.role == Role.ASSISTANT && it.text.contains("Coroutines suspend cleanly")
+        }
+        assertEquals(
+            setOf(
+                "https://en.wikipedia.org/wiki/Kotlin_(programming_language)",
+                "https://docs.example.com/coroutines",
+            ),
+            parentFinalAssistant.sources.map { it.url }.toSet(),
+        )
+
+        // Verify locked Brave searches appear in conversation-derived BraveSearchHistory!
+        val historyEntries = BraveSearchHistory.extractFromSession(updatedChat)
+        assertEquals(listOf("kotlin coroutines guide", "chained locked query"), historyEntries.map { it.query })
+        assertEquals(listOf(1, 1), historyEntries.map { it.resultCount })
+        assertTrue(historyEntries.none { it.failed })
+    }
+
+    @Test
+    fun cancellingWakeupRunnerDuringUnsealDispatcherHopZeroesStagedBraveApiKeyBytes() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val h = Harness(temp.root, testDispatcher)
+        val activity = Any()
+        h.appLock.onActivityCreated(activity)
+        h.appLock.onForeground(activity)
+        h.answerWork.onInFront(true)
+        runCurrent()
+
+        h.appLock.setUp("correct horse battery".toCharArray(), "correct horse battery".toCharArray())
+        runCurrent()
+
+        val unlocked = (h.appLock.state.value as LockState.Unlocked).session
+        unlocked.settings.update(urgent = true) {
+            it.withBraveSearchTool(ModelCatalog.QWEN35_0_8B.id, true)
+                .withBraveAllowWhileLocked(true)
+        }
+        unlocked.braveApiKeyStore.save("BSA_hop_cancel_secret".toCharArray())
+        runCurrent()
+
+        val timer = (unlocked.timerStore.createFromUi(
+            label = "HopCancelTimer",
+            durationSeconds = 60L,
+            prompt = "Timer hop cancel",
+            modelId = ModelCatalog.QWEN35_0_8B.id,
+            targetChatId = null,
+            contextMode = LockedContextMode.STANDALONE,
+        ) as TimerStore.CreateResult.Created).record
+        val schedule = (unlocked.scheduleStore.createFromUi(
+            label = "HopCancelSchedule",
+            cadence = ScheduleCadence.EveryNHours(intervalHours = 1, anchorMinute = 0),
+            prompt = "Schedule hop cancel",
+            modelId = ModelCatalog.QWEN35_0_8B.id,
+            targetChatId = null,
+            contextMode = LockedContextMode.STANDALONE,
+        ) as ScheduleStore.SaveResult.Saved).record
+        runCurrent()
+
+        h.appLock.lock()
+        h.answerWork.onInFront(false)
+        h.appLock.onBackground(activity)
+        h.appLock.onActivityDestroyed(finished = true, who = activity)
+        runCurrent()
+
+        // Construct a WakeupRunner with distinct main and IO dispatchers so withContext(ioDispatcher)
+        // performs a real DispatchedCoroutine context hop and checks cancellation on resumption.
+        val separateMain = StandardTestDispatcher(testScheduler, name = "hop-main")
+        val separateIo = StandardTestDispatcher(testScheduler, name = "hop-io")
+        val runner = WakeupRunner(
+            lockConfigStore = h.lockConfigStore,
+            scheduleStore = h.scheduleStore,
+            stagingStore = h.stagingStore,
+            pendingInboxStore = h.pendingInboxStore,
+            alarmRegistrar = h.alarmRegistrar,
+            engine = h.engine,
+            availableModels = { h.models },
+            clock = h.clock,
+            trustedNowMillis = h.trustedClock::nowMillis,
+            ids = h.ids,
+            liveSession = h.liveSession::get,
+            awaitForegroundIdle = {},
+            acquireProcessHold = h.appLock::acquireBackgroundHold,
+            onKeepAliveActive = {},
+            onNotifyReady = {},
+            mainDispatcher = separateMain,
+            ioDispatcher = separateIo,
+        )
+
+        // 1. Recurring schedule cancelled right as openRecurringJobAndAdvance unseals on ioDispatcher
+        // (before withContext(ioDispatcher) returns to mainDispatcher!).
+        var capturedScheduleBundle: us.theworkmans.proseplow.data.ArmedJobBundle? = null
+        runner.onBundleUnsealedForTest = { unsealed ->
+            capturedScheduleBundle = unsealed
+            assertEquals("BSA_hop_cancel_secret", String(unsealed.braveApiKeyBytes!!, Charsets.UTF_8))
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                runner.cancelAllAndAwaitIdle()
+            }
+        }
+        h.clock.advance(3_600_000L)
+        runner.enqueueAlarm(schedule.id)
+        runCurrent()
+
+        assertNotNull(capturedScheduleBundle)
+        assertTrue(
+            "unsealed recurring bundle's Brave API key bytes MUST be zeroed even when cancelled on dispatcher hop",
+            capturedScheduleBundle!!.braveApiKeyBytes!!.all { it == 0.toByte() },
+        )
+
+        // 2. One-shot timer cancelled right as consumeOneShotJob unseals on ioDispatcher.
+        var capturedTimerBundle: us.theworkmans.proseplow.data.ArmedJobBundle? = null
+        runner.onBundleUnsealedForTest = { unsealed ->
+            capturedTimerBundle = unsealed
+            assertEquals("BSA_hop_cancel_secret", String(unsealed.braveApiKeyBytes!!, Charsets.UTF_8))
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                runner.cancelAllAndAwaitIdle()
+            }
+        }
+        runner.enqueueAlarm(timer.id)
+        runCurrent()
+
+        assertNotNull(capturedTimerBundle)
+        assertTrue(
+            "unsealed one-shot timer bundle's Brave API key bytes MUST be zeroed even when cancelled on dispatcher hop",
+            capturedTimerBundle!!.braveApiKeyBytes!!.all { it == 0.toByte() },
+        )
+        assertFalse("one-shot timer Keystore key was still destroyed on consume", h.vault.hasJobKey(timer.id))
+        runner.onBundleUnsealedForTest = null
     }
 
 }

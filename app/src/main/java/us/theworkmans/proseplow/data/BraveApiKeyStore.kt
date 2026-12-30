@@ -40,6 +40,11 @@ class BraveApiKeyStore private constructor(
     /** True while a valid non-empty Brave Search API token is sealed on disk. */
     val hasKey: StateFlow<Boolean> = _hasKey.asStateFlow()
 
+    private val _mutationVersion = MutableStateFlow(0L)
+
+    /** Monotonic counter incremented on every successful [save] or [clear] so armed job bundles re-stage live. */
+    val mutationVersion: StateFlow<Long> = _mutationVersion.asStateFlow()
+
     override val isConfigured: Boolean
         get() = _hasKey.value
 
@@ -82,6 +87,7 @@ class BraveApiKeyStore private constructor(
             file.write(bytes)
             _hasKey.value = true
             _loadIssue.value = null
+            _mutationVersion.value += 1L
             return true
         } finally {
             chars.fill('\u0000')
@@ -105,6 +111,7 @@ class BraveApiKeyStore private constructor(
             file.write(slice)
             _hasKey.value = true
             _loadIssue.value = null
+            _mutationVersion.value += 1L
             return true
         } finally {
             keyBytes.fill(0)
@@ -122,6 +129,7 @@ class BraveApiKeyStore private constructor(
         file.delete()
         _hasKey.value = false
         _loadIssue.value = null
+        _mutationVersion.value += 1L
     }
 
     @Synchronized

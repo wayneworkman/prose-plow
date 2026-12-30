@@ -9,7 +9,9 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -20,15 +22,33 @@ import us.theworkmans.proseplow.close
 import us.theworkmans.proseplow.core.brave.BraveFreshness
 import us.theworkmans.proseplow.core.brave.BraveSafeSearch
 import us.theworkmans.proseplow.core.brave.BraveSearchTransport
+import us.theworkmans.proseplow.core.chat.ChatMessage
+import us.theworkmans.proseplow.core.chat.ChatSession
+import us.theworkmans.proseplow.core.chat.MessageLifetime
+import us.theworkmans.proseplow.core.chat.SequentialIds
+import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.engine.DeviceContextLimits
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.model.ModelSpec
+import us.theworkmans.proseplow.core.tools.ScheduleCadence
+import us.theworkmans.proseplow.core.wikipedia.CertificateDetails
+import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.core.wikipedia.WikipediaEndpoint
 import us.theworkmans.proseplow.core.wikipedia.WikipediaProbeStatus
+import us.theworkmans.proseplow.data.ArmedJobStagingStore
+import us.theworkmans.proseplow.data.ArmedScheduleStore
+import us.theworkmans.proseplow.data.LockedContextMode
 import us.theworkmans.proseplow.data.ModelOverrides
+import us.theworkmans.proseplow.data.ScheduleStore
 import us.theworkmans.proseplow.data.SettingsStore
+import us.theworkmans.proseplow.data.TimerStore
 import us.theworkmans.proseplow.openSession
+import us.theworkmans.proseplow.security.DataCipher
+import us.theworkmans.proseplow.security.KeyDestroyedException
+import us.theworkmans.proseplow.security.SoftwareKeyVault
+import us.theworkmans.proseplow.security.TestKeys
 import java.io.File
+import java.util.Base64
 import java.util.Locale
 
 /** The Settings screen's ViewModel over the real session: edits are saved as they are made. */
@@ -798,14 +818,18 @@ class SettingsViewModelTest {
             val failedProbe = keyVm.testStatus.value as BraveSearchSettingsViewModel.KeyTestStatus.Failed
             assertTrue("HTTP 401" in failedProbe.detail)
 
-            // Search preference pickers update settings.enc urgently.
+            // Search preference pickers and Always allow switch update settings.enc urgently.
             braveSettingsVm.onBraveResultCountChange(10)
             braveSettingsVm.onBraveResultCountChange(7) // Ignored invalid choice
             braveSettingsVm.onBraveSafeSearchChange(BraveSafeSearch.STRICT)
             braveSettingsVm.onBraveFreshnessChange(BraveFreshness.PAST_MONTH)
+            braveSettingsVm.onBraveAlwaysAllowChange(true)
             assertEquals(10, settingsPage.stored.value.braveSearch.defaultCount)
             assertEquals(BraveSafeSearch.STRICT, settingsPage.stored.value.braveSearch.safeSearch)
             assertEquals(BraveFreshness.PAST_MONTH, settingsPage.stored.value.braveSearch.freshness)
+            assertTrue(settingsPage.stored.value.braveSearch.alwaysAllow)
+            braveSettingsVm.onBraveAlwaysAllowChange(false)
+            assertFalse(settingsPage.stored.value.braveSearch.alwaysAllow)
 
             // Per-model Brave Search toggle ignores non-tool models, syncs across screens, survives restoreDefaults, and invalidates model memory.
             braveSettingsVm.onBraveSearchChange(peacebell, true)
@@ -951,5 +975,697 @@ class SettingsViewModelTest {
         runCurrent()
         assertFalse("disabling Web fetch deletes saved model memory at once", memory2.exists())
         session.close()
+    }
+
+    @Test
+    fun braveSearchHistoryViewModelDerivesEntriesAcrossLoadedAndUnloadedChatsModelsDeletionsAndExpiry() = runTest {
+        val secondToolModel = ModelCatalog.QWEN35_0_8B.copy(
+            id = "qwen-second",
+            displayName = "Qwen Second",
+            supportsTools = true,
+        )
+        val app = SessionFixture(temp.root, testScheduler).apply {
+            models = listOf(ModelCatalog.QWEN35_0_8B, secondToolModel, ModelCatalog.PEACEBELL_V1_291M)
+            braveSearchTransport = BraveSearchTransport { request ->
+                when (request.query) {
+                    "failing network query" -> throw java.io.IOException("Brave Search HTTP 503")
+                    "empty results query" -> """{"web":{"results":[]}}"""
+                    else -> """
+                        {"web":{"results":[
+                          {"title":"Hit 1","url":"https://example.org/1","description":"First"},
+                          {"title":"Hit 2","url":"https://example.org/2","description":"Second"}
+                        ]}}
+                    """.trimIndent()
+                }
+            }
+        }
+        Dispatchers.setMain(app.dispatcher)
+        try {
+            // Session 1: run an early search in chat A (at t = 1_000_000L), then start chat B so
+            // chat A becomes an unloaded encrypted session on disk at the next unlock!
+            app.clock.now = 1_000_000L
+            var session = app.open()
+            runCurrent()
+            assertTrue(session.braveApiKeyStore.save("BSA_history_key".toCharArray()))
+            val settingsVm1 = viewModelOver(session)
+            settingsVm1.onBraveSearchChange(qwen, true)
+            settingsVm1.onBraveSearchChange(secondToolModel.id, true)
+            settingsVm1.onBraveAlwaysAllowChange(true)
+
+            val chatAId = session.openSession.id
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nolder unloaded query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Answered in chat A."))
+            session.chat.send(chatAId, "First chat question")
+            runCurrent()
+
+            // Advance 2 hours (t = 1_000_000 + 2h) and run two searches in chat B across a mid-chat model switch.
+            app.clock.advance(2 * MessageLifetime.HOUR_MILLIS)
+            session.chat.newChat()
+            runCurrent()
+            val chatBId = session.openSession.id
+
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nchat b qwen query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("First reply in chat B."))
+            session.chat.send(chatBId, "Second chat question")
+            runCurrent()
+
+            app.clock.advance(10_000L)
+            session.chat.selectModel(chatBId, secondToolModel.id)
+            runCurrent()
+            app.engine.enqueueReply(
+                listOf(
+                    "<tool_call>\n<function=brave_search>\n<parameter=query>\nempty results query\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=brave_search>\n<parameter=query>\nfailing network query\n</parameter>\n</function>\n</tool_call>",
+                ),
+            )
+            app.engine.enqueueReply(listOf("Second reply in chat B."))
+            session.chat.send(chatBId, "Follow up with second model")
+            runCurrent()
+
+            // Lock and verify zero separate search-history file or cleartext query exists on disk.
+            session.close()
+            assertTrue("no separate history store exists on disk", app.fileNames().none { "history" in it })
+            assertFalse(app.diskContains("older unloaded query"))
+            assertFalse(app.diskContains("chat b qwen query"))
+
+            // Session 2: chat B was active last so chat A stays unloaded on disk (`!chat.isLoaded(chatAId)`).
+            session = app.open()
+            runCurrent()
+            assertFalse("chat A starts unloaded on disk", session.chat.isLoaded(chatAId))
+            assertTrue("chat B is open in memory", session.chat.isLoaded(chatBId))
+
+            // Turn off Always allow and decline a query in chat C -> declined search MUST NOT enter history!
+            val settingsVm2 = viewModelOver(session)
+            settingsVm2.onBraveAlwaysAllowChange(false)
+            session.chat.newChat()
+            runCurrent()
+            val chatCId = session.openSession.id
+            app.clock.advance(5_000L)
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\ndeclined secret query\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Skipped declined query."))
+            session.chat.send(chatCId, "Third chat with declined search")
+            runCurrent()
+            session.chat.decideBraveSearch(us.theworkmans.proseplow.core.brave.BraveSearchDecision.DENY)
+            runCurrent()
+
+            val historyVm = BraveSearchHistoryViewModel(
+                chat = session.chat,
+                settings = session.settings,
+                clock = session.sessionClock,
+                formatTimestamp = { millis -> "ts:$millis" },
+                ioDispatcher = app.dispatcher,
+            )
+            runCurrent()
+
+            assertFalse(historyVm.state.value.loading)
+            val items = historyVm.state.value.items
+            assertEquals(
+                listOf(
+                    "failing network query",
+                    "empty results query",
+                    "chat b qwen query",
+                    "older unloaded query",
+                ),
+                items.map { it.query },
+            )
+            assertEquals(
+                listOf(secondToolModel.id, secondToolModel.id, qwen, qwen),
+                items.map { it.modelId },
+            )
+            assertTrue(items[0].failed)
+            assertNull(items[0].resultCount)
+            assertFalse(items[1].failed)
+            assertEquals(0, items[1].resultCount)
+            assertEquals(2, items[2].resultCount)
+            assertEquals(2, items[3].resultCount)
+            assertEquals("First chat question", items[3].chatTitle)
+            assertEquals("ts:${items[3].timestampMillis}", items[3].formattedTime)
+
+            // Shortening "Delete chats after" to 1 hour expires unloaded chat A (2+ hours old) while chat B survives!
+            session.changeMessageLifetime(MessageLifetime.ONE_HOUR)
+            runCurrent()
+            assertEquals(
+                listOf("failing network query", "empty results query", "chat b qwen query"),
+                historyVm.state.value.items.map { it.query },
+            )
+
+            // Deleting chat B removes all remaining entries immediately!
+            session.chat.deleteChat(chatBId)
+            runCurrent()
+            assertTrue(historyVm.state.value.items.isEmpty())
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun braveSearchHistoryNormalisesUnloadedFileDatedAndPartialSessionsAndAbortsOnKeyDestruction() = runTest {
+        val app = SessionFixture(temp.root, testScheduler)
+        Dispatchers.setMain(app.dispatcher)
+        try {
+            app.clock.now = 6_000_000L
+            // 1. Plant an unloaded legacy file-dated session (createdAtMillis = 0, updatedAtMillis = 0,
+            // undated message timestamps = 0) whose on-disk .enc mtime is 5_000_000L (1,000 s ago).
+            val legacyFileTime = 5_000_000L
+            val legacySession = ChatSession(
+                id = "legacy-file-dated",
+                title = "Legacy File Chat",
+                createdAtMillis = 0L,
+                updatedAtMillis = 0L,
+                modelId = qwen,
+                messages = listOf(
+                    ChatMessage(id = "lu1", role = Role.USER, text = "Old question", createdAtMillis = 0L),
+                    ChatMessage(
+                        id = "lt1",
+                        role = Role.TOOL,
+                        text = "results",
+                        createdAtMillis = 0L,
+                        toolName = "brave_search",
+                        toolSummary = "Searched Brave: legacy file dated query (1)",
+                        toolFailed = false,
+                    ),
+                ),
+            )
+            app.plant(legacySession)
+            assertTrue(File(app.layout.sessions, "${legacySession.id}.enc").setLastModified(legacyFileTime))
+
+            // 2. Plant an unloaded partially-readable session (schemaVersion 2 -> incomplete != null)
+            // whose first message (1_000_000L) is older than 1 hour at t = 6_000_000L, while its
+            // on-disk file mtime (5_500_000L) is only 500 s old.
+            val partialFileTime = 5_500_000L
+            val partialSession = ChatSession(
+                id = "partial-newer-schema",
+                title = "Newer Schema Chat",
+                createdAtMillis = 1_000_000L,
+                updatedAtMillis = 1_000_000L,
+                modelId = qwen,
+                messages = listOf(
+                    ChatMessage(id = "pu1", role = Role.USER, text = "Question", createdAtMillis = 1_000_000L),
+                    ChatMessage(
+                        id = "pt1",
+                        role = Role.TOOL,
+                        text = "results",
+                        createdAtMillis = 1_005_000L,
+                        toolName = "brave_search",
+                        toolSummary = "Searched Brave: partial schema query (4)",
+                        toolFailed = false,
+                    ),
+                ),
+            )
+            app.plant(partialSession) { json -> json.replace("\"schemaVersion\":1", "\"schemaVersion\":2") }
+
+            // Create an active foreground chat so both planted sessions stay unloaded on disk.
+            val session = app.open()
+            runCurrent()
+            assertTrue(File(app.layout.sessions, "${partialSession.id}.enc").setLastModified(partialFileTime))
+            app.engine.enqueueReply(listOf("Active chat reply."))
+            session.chat.send(session.openSession.id, "Keep foreground chat active")
+            runCurrent()
+            assertFalse(session.chat.isLoaded(legacySession.id))
+            assertFalse(session.chat.isLoaded(partialSession.id))
+
+            val historyVm = BraveSearchHistoryViewModel(
+                chat = session.chat,
+                settings = session.settings,
+                clock = session.sessionClock,
+                formatTimestamp = { millis -> "ts:$millis" },
+                ioDispatcher = app.dispatcher,
+            )
+            runCurrent()
+
+            val initialItems = historyVm.state.value.items
+            assertEquals(
+                listOf("legacy file dated query", "partial schema query"),
+                initialItems.map { it.query },
+            )
+            assertEquals("undated message takes on-disk file mtime, not 0L", legacyFileTime, initialItems[0].timestampMillis)
+            assertEquals(1_005_000L, initialItems[1].timestampMillis)
+
+            // Under a 1-hour lifetime at t = 6_000_000L:
+            // - legacySession (file mtime 5_000_000L, age 1,000 s < 3,600 s) survives;
+            // - partialSession (incomplete = true, file mtime 5_500_000L, age 500 s < 3,600 s) also survives!
+            session.changeMessageLifetime(MessageLifetime.ONE_HOUR)
+            runCurrent()
+            assertEquals(
+                listOf("legacy file dated query", "partial schema query"),
+                historyVm.state.value.items.map { it.query },
+            )
+
+            // Advance 2 hours so both file mtimes are now > 1 hour old -> refresh() drops both!
+            app.clock.advance(2 * MessageLifetime.HOUR_MILLIS)
+            historyVm.refresh()
+            runCurrent()
+            assertTrue(historyVm.state.value.items.isEmpty())
+            session.close()
+
+            // 3. Verify KeyDestroyedException propagates from readSessionForHistory and aborts
+            // BraveSearchHistoryViewModel's unloaded scan cleanly without crashing.
+            val ephemeralCipher = TestKeys.cipher()
+            val kSession = ChatSession(
+                id = "destroyed-key-chat",
+                title = "Locked Mid-Scan",
+                createdAtMillis = app.clock.now,
+                updatedAtMillis = app.clock.now,
+                modelId = qwen,
+                messages = listOf(
+                    ChatMessage(id = "ku1", role = Role.USER, text = "Hi", createdAtMillis = app.clock.now),
+                    ChatMessage(
+                        id = "kt1",
+                        role = Role.TOOL,
+                        text = "hits",
+                        createdAtMillis = app.clock.now,
+                        toolName = "brave_search",
+                        toolSummary = "Searched Brave: key destroyed query (1)",
+                        toolFailed = false,
+                    ),
+                ),
+            )
+            app.layout.sessions.mkdirs()
+            File(app.layout.sessions, "${kSession.id}.enc").writeBytes(
+                ephemeralCipher.seal(
+                    us.theworkmans.proseplow.DataLayout.sessionPurpose(kSession.id),
+                    us.theworkmans.proseplow.core.chat.SessionCodec.encode(kSession).toByteArray(),
+                ),
+            )
+            // Remove index/chats from previous cipher so open(ephemeralCipher) adopts kSession cleanly,
+            // plus a second newer chat so kSession starts unloaded on disk.
+            app.layout.sessionIndex.delete()
+            File(app.layout.sessions, "${legacySession.id}.enc").delete()
+            File(app.layout.sessions, "${partialSession.id}.enc").delete()
+            app.layout.sessions.listFiles()?.filter { it.name != "${kSession.id}.enc" }?.forEach { it.delete() }
+            app.layout.settings.delete()
+
+            val sessionWithKey = app.open(cipher = ephemeralCipher)
+            runCurrent()
+            sessionWithKey.chat.newChat()
+            app.engine.enqueueReply(listOf("New chat active."))
+            sessionWithKey.chat.send(sessionWithKey.openSession.id, "Foreground message")
+            runCurrent()
+            sessionWithKey.close()
+
+            val reopened = app.open(cipher = ephemeralCipher)
+            runCurrent()
+            assertFalse("kSession must start unloaded on disk", reopened.chat.isLoaded(kSession.id))
+
+            // Start BraveSearchHistoryViewModel (queues ioDispatcher scan), then destroy the key before scan runs!
+            val abortedHistoryVm = BraveSearchHistoryViewModel(
+                chat = reopened.chat,
+                settings = reopened.settings,
+                clock = reopened.sessionClock,
+                formatTimestamp = { "ts:$it" },
+                ioDispatcher = app.dispatcher,
+            )
+            ephemeralCipher.destroy()
+            assertThrows(KeyDestroyedException::class.java) {
+                reopened.chat.readSessionForHistory(kSession.id)
+            }
+            runCurrent()
+            assertFalse(abortedHistoryVm.state.value.loading)
+            assertTrue(abortedHistoryVm.state.value.items.isEmpty())
+            reopened.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun togglingAllowWhileLockedAndMutatingBraveApiKeyLiveRestagesArmedTimersAndSchedulesWhileUnlocked() = runTest {
+        val vault = SoftwareKeyVault()
+        val app = SessionFixture(temp.root, testScheduler)
+        val scheduleIndex = ArmedScheduleStore(app.layout.armedJobs)
+        val staging = ArmedJobStagingStore(app.layout.armedJobs, vault, scheduleIndex)
+        Dispatchers.setMain(app.dispatcher)
+        try {
+            val session = AppSession(
+                cipher = app.cipher,
+                layout = app.layout,
+                engine = app.engine,
+                models = app.models,
+                mainDispatcher = app.dispatcher,
+                ioDispatcher = app.dispatcher,
+                clock = app.clock,
+                ids = SequentialIds("u1-"),
+                keyVault = vault,
+                armedScheduleStore = scheduleIndex,
+                armedJobStagingStore = staging,
+            )
+            runCurrent()
+
+            val vm = viewModelOver(session)
+            val keyVm = BraveSearchSettingsViewModel(
+                keyStore = session.braveApiKeyStore,
+                transport = session.braveSearchTransport,
+                ioDispatcher = app.dispatcher,
+            )
+
+            // Enable per-model switches for Wikipedia, Brave Search, and Web fetch on Qwen;
+            // all three "Allow while locked" toggles start OFF by default.
+            vm.enableWikipediaWithoutEmail(qwen)
+            vm.onBraveSearchChange(qwen, true)
+            vm.onWebFetchChange(qwen, true)
+            vm.addWebFetchAllowedDomain("docs.example.com")
+            keyVm.saveApiKey("BSA_initial_token".toCharArray())
+            runCurrent()
+
+            assertFalse(vm.stored.value.wikipediaAllowWhileLocked)
+            assertFalse(vm.stored.value.braveSearch.allowWhileLocked)
+            assertFalse(vm.stored.value.webFetch.allowWhileLocked)
+
+            // Arm both a countdown timer and an enabled recurring schedule while unlocked.
+            val timer = (session.timerStore.createFromUi(
+                label = "LiveTimer",
+                durationSeconds = 300L,
+                prompt = "Check updates",
+                modelId = qwen,
+                targetChatId = null,
+                contextMode = LockedContextMode.STANDALONE,
+            ) as TimerStore.CreateResult.Created).record
+            val schedule = (session.scheduleStore.createFromUi(
+                label = "LiveSchedule",
+                cadence = ScheduleCadence.Daily(9, 0),
+                prompt = "Daily briefing",
+                modelId = qwen,
+                targetChatId = null,
+                contextMode = LockedContextMode.STANDALONE,
+            ) as ScheduleStore.SaveResult.Saved).record
+            runCurrent()
+
+            // Initially, neither staged bundle carries any locked network tool permissions or API key bytes!
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val initial = staging.peekArmedBundle(jobId)!!
+                assertFalse(initial.wikipediaEnabled)
+                assertNull(initial.wikipediaEndpointUrl)
+                assertFalse(initial.braveSearchEnabled)
+                assertNull(initial.braveApiKeyBytes)
+                assertFalse(initial.webFetchEnabled)
+                assertTrue(initial.webFetchPreferences.allowedDomains.isEmpty())
+                initial.wipeSecrets()
+            }
+
+            // Toggle "Allow while locked" ON for all three network tools while still unlocked ->
+            // AppSession live-restages both files/armed-jobs/<id>.enc bundles immediately!
+            vm.onWikipediaAllowWhileLockedChange(true)
+            vm.onBraveAllowWhileLockedChange(true)
+            vm.onWebFetchAllowWhileLockedChange(true)
+            runCurrent()
+
+            assertTrue(vm.stored.value.wikipediaAllowWhileLocked)
+            assertTrue(vm.stored.value.braveSearch.allowWhileLocked)
+            assertTrue(vm.stored.value.webFetch.allowWhileLocked)
+
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val enabled = staging.peekArmedBundle(jobId)!!
+                assertTrue(enabled.wikipediaEnabled)
+                assertEquals("https://en.wikipedia.org", enabled.wikipediaEndpointUrl)
+                assertTrue(enabled.braveSearchEnabled)
+                assertNotNull(enabled.braveApiKeyBytes)
+                assertEquals("BSA_initial_token", String(enabled.braveApiKeyBytes!!, Charsets.UTF_8))
+                assertTrue(enabled.webFetchEnabled)
+                assertEquals(listOf("docs.example.com"), enabled.webFetchPreferences.allowedDomains)
+                enabled.wipeSecrets()
+            }
+
+            // Replace the saved Brave API key with a brand-new key (hasKey stays true -> mutationVersion increments!) ->
+            // both armed bundles immediately update on disk with the new key!
+            keyVm.saveApiKey("BSA_rotated_token_2".toCharArray())
+            runCurrent()
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val rotated = staging.peekArmedBundle(jobId)!!
+                assertTrue(rotated.braveSearchEnabled)
+                assertEquals("BSA_rotated_token_2", String(rotated.braveApiKeyBytes!!, Charsets.UTF_8))
+                rotated.wipeSecrets()
+            }
+
+            // Clear the Brave API key while unlocked -> staged API key is purged from disk IMMEDIATELY even before lock!
+            keyVm.clearApiKey()
+            runCurrent()
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val cleared = staging.peekArmedBundle(jobId)!!
+                assertFalse("clearing API key must disable locked Brave Search immediately", cleared.braveSearchEnabled)
+                assertNull("clearing API key must purge staged API key bytes from disk immediately", cleared.braveApiKeyBytes)
+                assertTrue("Wikipedia stays staged", cleared.wikipediaEnabled)
+                assertTrue("Web fetch stays staged", cleared.webFetchEnabled)
+                cleared.wipeSecrets()
+            }
+
+            // Save a key again, then toggle "Allow while locked" OFF for all three network tools ->
+            // all staged network flags, endpoints, allowed domains and key bytes are purged on disk immediately!
+            keyVm.saveApiKey("BSA_token_3".toCharArray())
+            runCurrent()
+            staging.peekArmedBundle(timer.id)!!.let { restaged ->
+                assertEquals("BSA_token_3", String(restaged.braveApiKeyBytes!!, Charsets.UTF_8))
+                restaged.wipeSecrets()
+            }
+
+            vm.onWikipediaAllowWhileLockedChange(false)
+            vm.onBraveAllowWhileLockedChange(false)
+            vm.onWebFetchAllowWhileLockedChange(false)
+            runCurrent()
+
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val disabled = staging.peekArmedBundle(jobId)!!
+                assertFalse(disabled.wikipediaEnabled)
+                assertNull(disabled.wikipediaEndpointUrl)
+                assertFalse(disabled.braveSearchEnabled)
+                assertNull(disabled.braveApiKeyBytes)
+                assertFalse(disabled.webFetchEnabled)
+                assertTrue(disabled.webFetchPreferences.allowedDomains.isEmpty())
+                disabled.wipeSecrets()
+            }
+
+            session.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun leaseTransitionsRefreshStagedBundlesFilterWebFetchCertsAndDestroyedDataKeyPreservesUnloadedBundles() = runTest {
+        val vault = SoftwareKeyVault()
+        val app = SessionFixture(temp.root, testScheduler)
+        val scheduleIndex = ArmedScheduleStore(app.layout.armedJobs)
+        val staging = ArmedJobStagingStore(app.layout.armedJobs, vault, scheduleIndex)
+        Dispatchers.setMain(app.dispatcher)
+        try {
+            // Session 1: create an unloaded target chat with history on disk, then switch active chat
+            // to a second conversation so the first chat stays unloaded when Session 2 opens.
+            val session1 = app.open()
+            runCurrent()
+            val unloadedChatId = session1.openSession.id
+            app.engine.enqueueReply(listOf("Reply in unloaded chat."))
+            session1.chat.send(unloadedChatId, "Important unloaded turn")
+            runCurrent()
+
+            session1.chat.newChat()
+            runCurrent()
+            val activeChatId = session1.openSession.id
+            app.engine.enqueueReply(listOf("Reply in active chat."))
+            session1.chat.send(activeChatId, "Active chat turn")
+            runCurrent()
+            session1.close()
+
+            var keyDestroyed = false
+            val switchableCipher = object : DataCipher by app.cipher {
+                override fun seal(purpose: String, plaintext: ByteArray): ByteArray {
+                    if (keyDestroyed) throw KeyDestroyedException()
+                    return app.cipher.seal(purpose, plaintext)
+                }
+
+                override fun open(purpose: String, blob: ByteArray): ByteArray {
+                    if (keyDestroyed) throw KeyDestroyedException()
+                    return app.cipher.open(purpose, blob)
+                }
+            }
+
+            // Session 2: activeChatId is open in memory; unloadedChatId remains unloaded on disk.
+            val session2 = AppSession(
+                cipher = switchableCipher,
+                layout = app.layout,
+                engine = app.engine,
+                models = app.models,
+                mainDispatcher = app.dispatcher,
+                ioDispatcher = app.dispatcher,
+                clock = app.clock,
+                ids = SequentialIds("u2-"),
+                keyVault = vault,
+                armedScheduleStore = scheduleIndex,
+                armedJobStagingStore = staging,
+            )
+            runCurrent()
+            assertEquals(activeChatId, session2.openSession.id)
+
+            val vm = viewModelOver(session2)
+            val keyVm = BraveSearchSettingsViewModel(
+                keyStore = session2.braveApiKeyStore,
+                transport = session2.braveSearchTransport,
+                ioDispatcher = app.dispatcher,
+            )
+
+            vm.enableWikipediaWithoutEmail(qwen)
+            vm.onBraveSearchChange(qwen, true)
+            vm.onWebFetchChange(qwen, true)
+            vm.addWebFetchAllowedDomain("example.com")
+            vm.addWebFetchAllowedDomain("192.168.1.50")
+            vm.onWikipediaAllowWhileLockedChange(true)
+            vm.onBraveAllowWhileLockedChange(true)
+            vm.onWebFetchAllowWhileLockedChange(true)
+            keyVm.saveApiKey("BSA_lease_and_key_test".toCharArray())
+            runCurrent()
+
+            fun fakeCert(host: String, port: Int, tag: Byte): TrustedCertificate {
+                val der = byteArrayOf(0x30, 0x03, 0x02, 0x01, tag)
+                val fp = "%02X".format(tag)
+                return TrustedCertificate(
+                    host = host,
+                    port = port,
+                    trustedAtMillis = 1_000L,
+                    derBase64 = Base64.getEncoder().encodeToString(der),
+                    details = CertificateDetails(
+                        subject = "CN=$host",
+                        issuer = "CN=$host",
+                        isSelfSigned = true,
+                        subjectAlternativeNames = listOf(host),
+                        notBeforeMillis = 0L,
+                        notAfterMillis = 2_000_000_000_000L,
+                        notBeforeUtc = "1970-01-01 00:00 UTC",
+                        notAfterUtc = "2033-05-18 03:33 UTC",
+                        publicKeyAlgorithm = "RSA",
+                        publicKeyBits = 2048,
+                        serialNumberHex = fp,
+                        sha256Fingerprint = fp,
+                    ),
+                )
+            }
+
+            // Pin an allowed subdomain cert, an unlisted domain cert, and a private-LAN IP cert.
+            session2.trustedCertificateStore.trust(fakeCert("docs.example.com", 8443, 1))
+            session2.trustedCertificateStore.trust(fakeCert("unlisted.example.org", 8443, 2))
+            session2.trustedCertificateStore.trust(fakeCert("192.168.1.50", 8443, 3))
+            runCurrent()
+
+            val timer = (session2.timerStore.createFromUi(
+                label = "UnloadedCtxTimer",
+                durationSeconds = 600L,
+                prompt = "Timer check",
+                modelId = qwen,
+                targetChatId = unloadedChatId,
+                contextMode = LockedContextMode.RECENT_CONTEXT,
+            ) as TimerStore.CreateResult.Created).record
+            val schedule = (session2.scheduleStore.createFromUi(
+                label = "UnloadedCtxSchedule",
+                cadence = ScheduleCadence.Daily(10, 0),
+                prompt = "Schedule check",
+                modelId = qwen,
+                targetChatId = unloadedChatId,
+                contextMode = LockedContextMode.RECENT_CONTEXT,
+            ) as ScheduleStore.SaveResult.Saved).record
+            runCurrent()
+
+            // Finding 4: only policy-permitted Web fetch certificates are staged while blockPrivateAddresses = true!
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val staged = staging.peekArmedBundle(jobId)!!
+                assertTrue(staged.stagedHistory.any { it.content.contains("Important unloaded turn") })
+                assertEquals("BSA_lease_and_key_test", String(staged.braveApiKeyBytes!!, Charsets.UTF_8))
+                assertEquals(
+                    "unlisted and blocked-private-LAN certs must not be staged into webFetchPinnedCerts",
+                    listOf("docs.example.com"),
+                    staged.webFetchPinnedCerts.map { it.host },
+                )
+                staged.wipeSecrets()
+            }
+
+            // Turning blockPrivateAddresses OFF allows the explicitly allow-listed private LAN cert while still excluding unlisted.example.org!
+            vm.onWebFetchBlockPrivateChange(false)
+            runCurrent()
+            staging.peekArmedBundle(timer.id)!!.let { staged ->
+                assertEquals(
+                    setOf("docs.example.com", "192.168.1.50"),
+                    staged.webFetchPinnedCerts.map { it.host }.toSet(),
+                )
+                staged.wipeSecrets()
+            }
+            vm.onWebFetchBlockPrivateChange(true)
+            runCurrent()
+
+            // Finding 3: revoking "Allow while locked" right before finishOnly() -> resume() still refreshes armed-jobs/*.enc!
+            vm.onBraveAllowWhileLockedChange(false)
+            session2.finishOnly()
+            runCurrent()
+            session2.resume()
+            runCurrent()
+
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val afterLeaseRevoke = staging.peekArmedBundle(jobId)!!
+                assertFalse("revocation before finishOnly/resume must purge braveSearchEnabled", afterLeaseRevoke.braveSearchEnabled)
+                assertNull("revocation before finishOnly/resume must purge staged API key bytes", afterLeaseRevoke.braveApiKeyBytes)
+                assertTrue(afterLeaseRevoke.stagedHistory.any { it.content.contains("Important unloaded turn") })
+                afterLeaseRevoke.wipeSecrets()
+            }
+
+            // Re-enable Brave "Allow while locked" while in finishOnly() (DataKey still live during lease) -> stages cleanly!
+            session2.finishOnly()
+            vm.onBraveAllowWhileLockedChange(true)
+            runCurrent()
+            session2.resume()
+            runCurrent()
+
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val reEnabled = staging.peekArmedBundle(jobId)!!
+                assertTrue(reEnabled.braveSearchEnabled)
+                assertEquals("BSA_lease_and_key_test", String(reEnabled.braveApiKeyBytes!!, Charsets.UTF_8))
+                assertTrue(reEnabled.stagedHistory.any { it.content.contains("Important unloaded turn") })
+                reEnabled.wipeSecrets()
+            }
+
+            // Finding 1: if DataKey is destroyed before a late refreshAllStagedBundles() runs, unloaded stagedHistory
+            // and braveApiKeyBytes on disk MUST remain intact (never overwritten with degraded empty bundles), and
+            // KeyDestroyedException must not escape to writeFailure!
+            keyDestroyed = true
+            session2.timerStore.refreshAllStagedBundles()
+            session2.scheduleStore.refreshAllStagedBundles()
+            assertNull(session2.writeFailure.value)
+
+            for (jobId in listOf(timer.id, schedule.id)) {
+                val preserved = staging.peekArmedBundle(jobId)!!
+                assertTrue(
+                    "destroyed DataKey must not strip unloaded stagedHistory from armed-jobs/$jobId.enc",
+                    preserved.stagedHistory.any { it.content.contains("Important unloaded turn") },
+                )
+                assertTrue(
+                    "destroyed DataKey must not disable staged Brave Search in armed-jobs/$jobId.enc",
+                    preserved.braveSearchEnabled,
+                )
+                assertEquals(
+                    "destroyed DataKey must not strip staged Brave API key bytes from armed-jobs/$jobId.enc",
+                    "BSA_lease_and_key_test",
+                    String(preserved.braveApiKeyBytes!!, Charsets.UTF_8),
+                )
+                preserved.wipeSecrets()
+            }
+
+            // Creating a timer or schedule after DataKey destruction fails closed with Rejected rather than throwing or staging a degraded bundle.
+            assertTrue(
+                session2.timerStore.createFromUi("LateTimer", 60L, "Prompt", qwen, unloadedChatId, LockedContextMode.RECENT_CONTEXT)
+                    is TimerStore.CreateResult.Rejected,
+            )
+            assertTrue(
+                session2.scheduleStore.createFromUi("LateSched", ScheduleCadence.Daily(11, 0), "Prompt", qwen, unloadedChatId, LockedContextMode.RECENT_CONTEXT)
+                    is ScheduleStore.SaveResult.Rejected,
+            )
+
+            keyDestroyed = false
+            session2.trustedCertificateStore.removeAll()
+            runCurrent()
+            session2.close()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

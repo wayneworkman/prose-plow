@@ -15,8 +15,9 @@ stored encrypted behind a lock that cannot be switched off (a passphrase, or a f
 the passphrase has set up, and never a PIN), and nothing leaves the phone unless you turn on the
 Wikipedia tool for a model (sending only its lookups to the configured MediaWiki endpoint,
 `https://en.wikipedia.org` by default), the Brave Search tool for a model (sending single-line
-search queries of at most 120 characters to `https://api.search.brave.com` only after you approve
-them), or the Web fetch tool for a model (fetching web pages only from allowed domains for exact
+search queries of at most 120 characters to `https://api.search.brave.com` after you approve them or
+when "Always allow" is turned on), or the Web fetch tool for a model (fetching web pages only from
+allowed domains for exact
 trusted links or after you approve the full URL).
 
 <p align="center">
@@ -37,7 +38,7 @@ offers corrections by pull request.
 
 | | |
 | --- | --- |
-| Version | 0.4.0 |
+| Version | 0.4.1 |
 | Runs on | Android 9 (API 28) or later, 64-bit ARM (`arm64-v8a`) only |
 | Tested on | One phone: a Samsung Galaxy XCover7 Pro with Android 17 |
 | Built on | Ubuntu 24.04 LTS, x86_64, with command-line tools only (no part of Android Studio) |
@@ -96,8 +97,9 @@ and string item by item.
     A dedicated **Wikipedia** panel under **Settings -> Tools** configures the global MediaWiki
     endpoint (`https://en.wikipedia.org` by default, or self-hosted `http://`/`https://` verified
     by an automatic two-step live search and article check), offers per-model enable switches
-    alongside each model's own page, manages encrypted `host:port`-pinned self-signed TLS leaf
-    certificates (**Trusted certificates**), keeps an optional encrypted contact-email history for
+    alongside each model's own page, an off-by-default **"Allow while locked"** toggle for armed
+    timers and recurring schedules, encrypted `host:port`-pinned self-signed TLS leaf
+    certificates (**Trusted certificates**), and an optional encrypted contact-email history for
     `en.wikipedia.org`'s `User-Agent`, and attaches collapsed app-verified `Sources` links to
     replies.
   - **Calculator:** lets the model evaluate deterministic Python-style arithmetic, powers (`**`,
@@ -109,9 +111,13 @@ and string item by item.
     through the Brave Search API (`https://api.search.brave.com/res/v1/web/search`), configured in a
     dedicated **Brave Search** panel under **Settings -> Tools** (masked API key field stored in its
     own zeroable encrypted file `files/brave-key.enc` with a live "Test API key" check, default
-    result count, SafeSearch, freshness, and per-model switches). Every model-initiated query pauses
-    for an explicit confirmation dialog showing the exact outgoing search string (**Allow once**,
-    **Allow all this session** held in RAM only until lock, or **Deny**), frames snippets as
+    result count, SafeSearch, freshness, off-by-default **"Always allow"** and **"Allow while
+    locked"** toggles, a **"Search
+    history"** sub-panel derived directly from current chats with dates, times and models used so
+    nothing is stored separately and entries follow chat deletions and expiry automatically, and
+    per-model switches). By default every model-initiated query pauses for an explicit confirmation
+    dialog showing the exact outgoing search string (**Always allow**, **Allow all this session**
+    held in RAM only until lock, **Allow once**, or **Deny**), frames snippets as
     untrusted external content, and attaches verified search result URLs to `Sources`.
   - **Web fetch:** lets the model fetch general web pages (`web_fetch`), convert raw HTML
     conservatively into readable text/Markdown without dropping content on non-standard layouts (or
@@ -120,7 +126,8 @@ and string item by item.
     chunks with a heading outline (`web_read`, `web_grep`), and follow in-page `[Anchor][N]` links
     by number (`web_fetch(link=N)`). Configured in **Settings -> Tools -> Web fetch** (15 s connect,
     30 s read, 1 MiB cap, zero cookies or JavaScript, private/LAN SSRF IPv4/IPv6 blocking on by
-    default across redirects, and an encrypted **Allowed domains** sub-panel with `"Allow all
+    default across redirects, an off-by-default **"Allow while locked"** toggle, and an encrypted
+    **Allowed domains** sub-panel with `"Allow all
     domains"` off by default): unlisted domains and any URL constructed or modified by the model
     pause for a full-URL confirmation dialog (**Allow once**, **Always allow `<domain>`**, or
     **Deny**) to defend against indirect prompt-injection URL exfiltration, and verified page URLs
@@ -143,9 +150,10 @@ and string item by item.
     per-job Android Keystore key (deleted immediately on firing for one-shot timers, or retained
     across firings while a recurring schedule stays enabled and destroyed immediately when paused,
     deleted or reset), queues FIFO behind any active generation under a 10-minute cap with `.md`
-    vault, Brave Search, Web fetch and schedule tools off (and Wikipedia off unless explicitly
-    allowed per schedule), seals its output into a 16 KiB-padded NIST P-256 ECDH + HKDF-SHA256 +
-    AES-256-GCM drop-box (`files/pending-inbox/`), posts the fixed `"Your answer is ready."`
+    vault and schedule tools off (and Wikipedia, Brave Search and Web fetch off unless **"Allow
+    while locked"** is explicitly turned on in each tool's settings), seals its output into a
+    16 KiB-padded NIST P-256 ECDH + HKDF-SHA256 + AES-256-GCM drop-box (`files/pending-inbox/`),
+    posts the fixed `"Your answer is ready."`
     notification, wipes native buffers, and ends the process (`END-01`) until next unlock ingests
     the reply.
 - **Growing context and background completion.** Context starts at 4,096 tokens (2,048 for

@@ -54,6 +54,7 @@ import us.theworkmans.proseplow.R
 import us.theworkmans.proseplow.chat.modelName
 import us.theworkmans.proseplow.core.wikipedia.WikipediaProbeStatus
 import us.theworkmans.proseplow.ui.LocalNetworkPermission
+import us.theworkmans.proseplow.ui.ProtectWindow
 import us.theworkmans.proseplow.ui.SectionTitle
 
 private val ProbeSuccessLight = Color(0xFF1B6E2D)
@@ -64,8 +65,8 @@ private val ProbeSuccessDark = Color(0xFF81C995)
  * endpoint URL (defaulting to `https://en.wikipedia.org`), runs the live two-step connection check
  * (search + retrieval of the first search result) with manual retest and Android 17 local-network
  * permission request when needed, manages the optional `en.wikipedia.org` contact email, links to
- * [TrustedCertificatesScreen], and provides per-model Wikipedia enable switches for every offered
- * tool-capable model.
+ * [TrustedCertificatesScreen], configures `"Allow while locked"`, and provides per-model Wikipedia
+ * enable switches for every offered tool-capable model.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +79,7 @@ fun WikipediaSettingsScreen(
     onBack: () -> Unit,
     onOpenTrustedCertificates: () -> Unit = {},
 ) {
+    ProtectWindow()
     val stored by viewModel.stored.collectAsStateWithLifecycle()
     val emailPrompt by viewModel.wikipediaEmailPrompt.collectAsStateWithLifecycle()
     val endpointText = viewModel.wikipediaEndpointText
@@ -233,6 +235,13 @@ fun WikipediaSettingsScreen(
             TrustedCertificatesRow(
                 count = trustedCertificateCount,
                 onClick = onOpenTrustedCertificates,
+            )
+
+            ToolSwitchRow(
+                title = stringResource(R.string.tool_allow_while_locked_title),
+                support = stringResource(R.string.wikipedia_allow_locked_support),
+                checked = stored.wikipediaAllowWhileLocked,
+                onCheckedChange = viewModel::onWikipediaAllowWhileLockedChange,
             )
 
             SectionTitle(stringResource(R.string.section_models))
