@@ -492,7 +492,7 @@ it. `tools/sign-release.sh` signs such an APK later with
 your key, in the same way as the build (v3 only, alignment kept), and verifies it:
 
 ```sh
-tools/sign-release.sh app/build/outputs/apk/release/app-release-unsigned.apk prose-plow-0.4.0.apk
+tools/sign-release.sh app/build/outputs/apk/release/app-release-unsigned.apk prose-plow-0.4.1.apk
 ```
 
 `PROSEPLOW_SIGN=false` does the same as the property. A key made in another way works as well: a PKCS12 keystore, named with `PROSEPLOW_KEYSTORE`, whose

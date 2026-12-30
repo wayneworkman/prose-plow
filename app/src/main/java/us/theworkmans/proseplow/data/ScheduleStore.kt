@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.IdSource
 import us.theworkmans.proseplow.core.chat.RandomIds
@@ -21,6 +22,7 @@ import us.theworkmans.proseplow.core.tools.ScheduleCreateRequest
 import us.theworkmans.proseplow.core.tools.ScheduleTargetContext
 import us.theworkmans.proseplow.core.tools.ScheduleTools
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
+import us.theworkmans.proseplow.security.KeyDestroyedException
 import us.theworkmans.proseplow.security.KeyId
 import java.io.IOException
 import java.time.ZoneId
@@ -41,7 +43,6 @@ data class RecurringScheduleRecord(
     val createsNewChat: Boolean = false,
     val ownerChatId: String? = null,
     val contextMode: LockedContextMode = LockedContextMode.RECENT_CONTEXT,
-    val allowLockedWikipedia: Boolean = false,
     val createdAtWallMillis: Long,
     val nextFireAtWallMillis: Long,
 ) {
@@ -71,9 +72,8 @@ data class RecurringScheduleRecord(
  * - Disabling (`enabled = false`) or deleting a schedule immediately cancels its OS alarm and
  *   destroys `proseplow.job.<scheduleId>`, `files/armed-jobs/<scheduleId>.enc`, and its
  *   `schedule.json` entry.
- * - Model tool calls ([ScheduleBackend]) are strictly scoped to the calling conversation and
- *   always keep `allowLockedWikipedia = false`; only the user UI can opt a schedule into locked
- *   Wikipedia lookups.
+ * - Model tool calls ([ScheduleBackend]) are strictly scoped to the calling conversation and are
+ *   refused during unattended background wakeups.
  */
 class ScheduleStore private constructor(
     private val file: SealedFile,
@@ -82,6 +82,7 @@ class ScheduleStore private constructor(
     private val alarmRegistrar: TimerAlarmRegistrar,
     private val settingsProvider: () -> AppSettings,
     private val trustedCertificatesProvider: () -> List<TrustedCertificate>,
+    private val braveApiKeyProvider: BraveApiKeyProvider,
     private val models: List<ModelSpec>,
     private val contextLimits: DeviceContextLimits,
     private val loadChatSession: (String) -> ChatSession?,
@@ -116,7 +117,6 @@ class ScheduleStore private constructor(
         modelId: String,
         targetChatId: String?,
         contextMode: LockedContextMode,
-        allowLockedWikipedia: Boolean = false,
         enabled: Boolean = true,
     ): SaveResult {
         val cleanPrompt = PromptWhitespace.strip(prompt)
@@ -152,7 +152,6 @@ class ScheduleStore private constructor(
             createsNewChat = createsNew,
             ownerChatId = null,
             contextMode = if (createsNew) LockedContextMode.STANDALONE else contextMode,
-            allowLockedWikipedia = chosenModel.supportsTools && allowLockedWikipedia,
             createdAtWallMillis = now,
             nextFireAtWallMillis = nextFire,
         )
@@ -179,7 +178,6 @@ class ScheduleStore private constructor(
         modelId: String,
         targetChatId: String?,
         contextMode: LockedContextMode,
-        allowLockedWikipedia: Boolean,
     ): SaveResult {
         val current = _schedules.value
         val existing = current.firstOrNull { it.id == scheduleId }
@@ -210,7 +208,6 @@ class ScheduleStore private constructor(
             targetChatId = resolvedTargetChatId,
             createsNewChat = createsNew,
             contextMode = if (createsNew) LockedContextMode.STANDALONE else contextMode,
-            allowLockedWikipedia = chosenModel.supportsTools && allowLockedWikipedia,
             createdAtWallMillis = if (cadence != existing.cadence) now else existing.createdAtWallMillis,
             nextFireAtWallMillis = nextFire,
         )
@@ -304,7 +301,6 @@ class ScheduleStore private constructor(
             createsNewChat = createsNew,
             ownerChatId = request.chatId,
             contextMode = if (createsNew) LockedContextMode.STANDALONE else LockedContextMode.RECENT_CONTEXT,
-            allowLockedWikipedia = false,
             createdAtWallMillis = now,
             nextFireAtWallMillis = nextFire,
         )
@@ -380,18 +376,27 @@ class ScheduleStore private constructor(
                     contextMode = if (targetsRemoved) LockedContextMode.STANDALONE else record.contextMode,
                 )
                 if (targetsRemoved && detached.enabled) {
-                    val refreshedBundle = ArmedJobStagingStore.buildScheduleBundle(
-                        record = detached,
-                        settings = currentSettings,
-                        models = models,
-                        contextLimits = contextLimits,
-                        targetSession = null,
-                        trustedCertificates = certs,
-                    )
-                    try {
-                        stagingStore.refreshExistingJob(refreshedBundle, recurrence = detached.cadence)
-                    } catch (_: IOException) {
-                        // Best-effort disk update; refreshAllStagedBundles also sees createsNewChat = true.
+                    val refreshedBundle = try {
+                        ArmedJobStagingStore.buildScheduleBundle(
+                            record = detached,
+                            settings = currentSettings,
+                            models = models,
+                            contextLimits = contextLimits,
+                            targetSession = null,
+                            trustedCertificates = certs,
+                            braveApiKey = braveApiKeyProvider,
+                        )
+                    } catch (_: KeyDestroyedException) {
+                        null
+                    }
+                    if (refreshedBundle != null) {
+                        try {
+                            stagingStore.refreshExistingJob(refreshedBundle, recurrence = detached.cadence)
+                        } catch (_: IOException) {
+                            // Best-effort disk update; refreshAllStagedBundles also sees createsNewChat = true.
+                        } finally {
+                            refreshedBundle.wipeSecrets()
+                        }
                     }
                 }
                 detached
@@ -414,23 +419,30 @@ class ScheduleStore private constructor(
         val certs = trustedCertificatesProvider()
         for (record in _schedules.value) {
             if (!record.enabled) continue
-            val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
-                loadChatSession(record.targetChatId)
-            } else {
-                null
+            val bundle = try {
+                val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
+                    loadChatSession(record.targetChatId)
+                } else {
+                    null
+                }
+                ArmedJobStagingStore.buildScheduleBundle(
+                    record = record,
+                    settings = currentSettings,
+                    models = models,
+                    contextLimits = contextLimits,
+                    targetSession = targetSession,
+                    trustedCertificates = certs,
+                    braveApiKey = braveApiKeyProvider,
+                )
+            } catch (_: KeyDestroyedException) {
+                return
             }
-            val bundle = ArmedJobStagingStore.buildScheduleBundle(
-                record = record,
-                settings = currentSettings,
-                models = models,
-                contextLimits = contextLimits,
-                targetSession = targetSession,
-                trustedCertificates = certs,
-            )
             try {
                 stagingStore.refreshExistingJob(bundle, recurrence = record.cadence)
             } catch (_: IOException) {
                 // Keep previously staged bundle if disk is temporarily full.
+            } finally {
+                bundle.wipeSecrets()
             }
         }
     }
@@ -466,19 +478,24 @@ class ScheduleStore private constructor(
                     } else {
                         record
                     }
-                    val targetSession = if (!moved.createsNewChat && moved.contextMode == LockedContextMode.RECENT_CONTEXT) {
-                        loadChatSession(moved.targetChatId)
-                    } else {
-                        null
+                    val bundle = try {
+                        val targetSession = if (!moved.createsNewChat && moved.contextMode == LockedContextMode.RECENT_CONTEXT) {
+                            loadChatSession(moved.targetChatId)
+                        } else {
+                            null
+                        }
+                        ArmedJobStagingStore.buildScheduleBundle(
+                            record = moved,
+                            settings = currentSettings,
+                            models = models,
+                            contextLimits = contextLimits,
+                            targetSession = targetSession,
+                            trustedCertificates = certs,
+                            braveApiKey = braveApiKeyProvider,
+                        )
+                    } catch (_: KeyDestroyedException) {
+                        return
                     }
-                    val bundle = ArmedJobStagingStore.buildScheduleBundle(
-                        record = moved,
-                        settings = currentSettings,
-                        models = models,
-                        contextLimits = contextLimits,
-                        targetSession = targetSession,
-                        trustedCertificates = certs,
-                    )
                     try {
                         stagingStore.refreshExistingJob(
                             bundle,
@@ -488,6 +505,8 @@ class ScheduleStore private constructor(
                         )
                     } catch (_: IOException) {
                         // Best effort.
+                    } finally {
+                        bundle.wipeSecrets()
                     }
                     moved
                 }
@@ -526,19 +545,24 @@ class ScheduleStore private constructor(
             ?: ModelCatalog.default
 
     private fun stageAndSchedule(record: RecurringScheduleRecord, isNew: Boolean): Boolean {
-        val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
-            loadChatSession(record.targetChatId)
-        } else {
-            null
+        val bundle = try {
+            val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
+                loadChatSession(record.targetChatId)
+            } else {
+                null
+            }
+            ArmedJobStagingStore.buildScheduleBundle(
+                record = record,
+                settings = settingsProvider(),
+                models = models,
+                contextLimits = contextLimits,
+                targetSession = targetSession,
+                trustedCertificates = trustedCertificatesProvider(),
+                braveApiKey = braveApiKeyProvider,
+            )
+        } catch (_: IOException) {
+            return false
         }
-        val bundle = ArmedJobStagingStore.buildScheduleBundle(
-            record = record,
-            settings = settingsProvider(),
-            models = models,
-            contextLimits = contextLimits,
-            targetSession = targetSession,
-            trustedCertificates = trustedCertificatesProvider(),
-        )
         try {
             if (isNew) {
                 stagingStore.stageNewJob(
@@ -556,6 +580,8 @@ class ScheduleStore private constructor(
             }
         } catch (_: IOException) {
             return false
+        } finally {
+            bundle.wipeSecrets()
         }
         if (alarmRegistrar.canScheduleExactAlarms()) {
             onExactAlarmUsed()
@@ -626,6 +652,7 @@ class ScheduleStore private constructor(
             alarmRegistrar: TimerAlarmRegistrar,
             settingsProvider: () -> AppSettings,
             trustedCertificatesProvider: () -> List<TrustedCertificate> = { emptyList() },
+            braveApiKeyProvider: BraveApiKeyProvider = BraveApiKeyProvider.None,
             models: List<ModelSpec>,
             contextLimits: DeviceContextLimits,
             loadChatSession: (String) -> ChatSession?,
@@ -727,10 +754,16 @@ class ScheduleStore private constructor(
                         stagedEntry == null ||
                         stagedEntry.fireAtWallMillis != resolvedNextFire ||
                         !stagingStore.jobFile(updatedRecord.id).isFile ||
-                        stagingStore.peekArmedBundle(updatedRecord.id) == null
+                        stagingStore.peekArmedBundle(updatedRecord.id)?.also { it.wipeSecrets() } == null
                     if (needsRestage) {
                         val targetSession = if (!updatedRecord.createsNewChat && updatedRecord.contextMode == LockedContextMode.RECENT_CONTEXT) {
-                            loadChatSession(updatedRecord.targetChatId)
+                            try {
+                                loadChatSession(updatedRecord.targetChatId)
+                            } catch (e: KeyDestroyedException) {
+                                throw e
+                            } catch (_: IOException) {
+                                null
+                            }
                         } else {
                             null
                         }
@@ -741,6 +774,7 @@ class ScheduleStore private constructor(
                             contextLimits = contextLimits,
                             targetSession = targetSession,
                             trustedCertificates = certs,
+                            braveApiKey = braveApiKeyProvider,
                         )
                         try {
                             stagingStore.refreshExistingJob(
@@ -750,6 +784,8 @@ class ScheduleStore private constructor(
                             )
                         } catch (_: IOException) {
                             // Best effort on open.
+                        } finally {
+                            bundle.wipeSecrets()
                         }
                     }
                     updatedRecord
@@ -770,6 +806,7 @@ class ScheduleStore private constructor(
                 alarmRegistrar = alarmRegistrar,
                 settingsProvider = settingsProvider,
                 trustedCertificatesProvider = trustedCertificatesProvider,
+                braveApiKeyProvider = braveApiKeyProvider,
                 models = models,
                 contextLimits = contextLimits,
                 loadChatSession = loadChatSession,

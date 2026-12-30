@@ -11,7 +11,8 @@
          solely by network/WikipediaHttpClient.kt (when a model's Wikipedia tool is switched on or
          when inspecting a TLS certificate in Settings), network/BraveSearchHttpClient.kt (pinned to
          https://api.search.brave.com when a model's Brave Search tool is switched on and the user
-         approves the query, or when testing the API key in Settings) and
+         approves the query or turns on Always allow / Allow while locked, or when testing the API
+         key in Settings) and
          network/WebFetchHttpClient.kt, ACCESS_LOCAL_NETWORK lets Android 17 reach a
          user-configured local-network endpoint when granted, and RECORD_AUDIO is requested only
          when the user taps the voice-input microphone button and queued for OS self-revocation on
@@ -36,7 +37,9 @@
     <!-- Used solely by network/WikipediaHttpClient.kt (configured MediaWiki endpoint and
          user-initiated TLS certificate inspection), network/BraveSearchHttpClient.kt
          (https://api.search.brave.com/res/v1/web/search when Brave Search is enabled and approved
-         by the user, or when testing the API key in Settings) and network/WebFetchHttpClient.kt
+         by the user or allowed via Always allow / Allow while locked, or when testing the API key
+         in Settings) and
+         network/WebFetchHttpClient.kt
          (when Web fetch is enabled and the target URL satisfies Allowed domains and URL provenance,
          or is explicitly approved by the user). -->
     <uses-permission android:name="android.permission.INTERNET" />

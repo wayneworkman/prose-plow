@@ -6,6 +6,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -13,6 +14,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import us.theworkmans.proseplow.DataLayout
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.Clock
 import us.theworkmans.proseplow.core.chat.Role
@@ -77,12 +79,33 @@ class ScheduleStoreTest {
         ).withUserMessage("Prior question in A", Clock { nowMillis }, ids)
         chats["chat-a"] = chatA
 
+        var activeSettings = AppSettings()
+            .withWikipediaTool(ModelCatalog.QWEN35_0_8B.id, true)
+            .withWikipediaAllowWhileLocked(true)
+            .withBraveSearchTool(ModelCatalog.QWEN35_0_8B.id, true)
+            .withBraveAllowWhileLocked(true)
+            .withWebFetchTool(ModelCatalog.QWEN35_0_8B.id, true)
+            .withAddedWebFetchDomain("docs.example.com")
+            .withWebFetchAllowWhileLocked(true)
+        val fakeKeyProvider = object : BraveApiKeyProvider {
+            override val isConfigured: Boolean = true
+            override fun <T> useKey(block: (ByteArray) -> T): T {
+                val k = "BSA_sched_key".toByteArray(Charsets.UTF_8)
+                return try {
+                    block(k)
+                } finally {
+                    k.fill(0)
+                }
+            }
+        }
+
         val store = ScheduleStore.open(
             file = SealedFile(layout.schedules, DataLayout.SCHEDULES_PURPOSE, cipher, layout.kept, "schedules"),
             writer = writer,
             stagingStore = stagingStore,
             alarmRegistrar = registrar,
-            settingsProvider = { AppSettings() },
+            settingsProvider = { activeSettings },
+            braveApiKeyProvider = fakeKeyProvider,
             models = listOf(ModelCatalog.QWEN35_0_8B, ModelCatalog.BORIS_2_INSTRUCT),
             contextLimits = DeviceContextLimits(),
             loadChatSession = { chats[it] },
@@ -98,7 +121,6 @@ class ScheduleStoreTest {
             modelId = ModelCatalog.QWEN35_0_8B.id,
             targetChatId = "chat-a",
             contextMode = LockedContextMode.RECENT_CONTEXT,
-            allowLockedWikipedia = true,
         ) as ScheduleStore.SaveResult.Saved
         runCurrent()
 
@@ -119,6 +141,25 @@ class ScheduleStoreTest {
         assertEquals(1, stagedBundle.stagedHistory.size)
         assertTrue(stagedBundle.wikipediaEnabled)
         assertEquals("https://en.wikipedia.org", stagedBundle.wikipediaEndpointUrl)
+        assertTrue(stagedBundle.braveSearchEnabled)
+        assertEquals("BSA_sched_key", String(stagedBundle.braveApiKeyBytes!!, Charsets.UTF_8))
+        assertTrue(stagedBundle.webFetchEnabled)
+        assertEquals(listOf("docs.example.com"), stagedBundle.webFetchPreferences.allowedDomains)
+        // Verify ArmedJobBundle.toString() redacts prompt, label, stagedHistory, domains and API key bytes!
+        val bundleStr = stagedBundle.toString()
+        assertFalse(bundleStr.contains("DailyDigest"))
+        assertFalse(bundleStr.contains("Summarise my action items"))
+        assertFalse(bundleStr.contains("Prior question in A"))
+        assertFalse(bundleStr.contains("BSA_sched_key"))
+        assertFalse(bundleStr.contains("docs.example.com"))
+        // Verify ByteArray value equality/hashCode and wipeSecrets().
+        val secondPeek = stagingStore.peekArmedBundle(id)!!
+        assertEquals(stagedBundle, secondPeek)
+        assertEquals(stagedBundle.hashCode(), secondPeek.hashCode())
+        secondPeek.wipeSecrets()
+        assertTrue(secondPeek.braveApiKeyBytes!!.all { it == 0.toByte() })
+        assertNotEquals(stagedBundle, secondPeek)
+        stagedBundle.wipeSecrets()
 
         // Create an expired pending-inbox item and an expired .tmp file in armed-jobs/, then advance 30 days!
         val inboxPair = InboxCrypto.generateKeyPair()
@@ -190,9 +231,15 @@ class ScheduleStoreTest {
         store.onChatRemoved("chat-a")
         runCurrent()
         assertTrue(store.schedules.value.single().createsNewChat)
-        assertTrue(stagingStore.peekArmedBundle(id)!!.stagedHistory.isEmpty())
+        val afterDetach = stagingStore.peekArmedBundle(id)!!
+        assertTrue(afterDetach.stagedHistory.isEmpty())
+        afterDetach.wipeSecrets()
 
-        // Model-created schedule ALWAYS sets allowLockedWikipedia = false.
+        // Turning off "Allow while locked" in settings leaves new model-created schedules offline while locked.
+        activeSettings = activeSettings
+            .withWikipediaAllowWhileLocked(false)
+            .withBraveAllowWhileLocked(false)
+            .withWebFetchAllowWhileLocked(false)
         store.createSchedule(
             ScheduleCreateRequest(
                 chatId = "chat-m",
@@ -205,8 +252,12 @@ class ScheduleStoreTest {
         )
         runCurrent()
         val modelSched = store.schedules.value.first { it.label == "ModelSched" }
-        assertFalse(modelSched.allowLockedWikipedia)
-        assertFalse(stagingStore.peekArmedBundle(modelSched.id)!!.wikipediaEnabled)
+        val modelBundle = stagingStore.peekArmedBundle(modelSched.id)!!
+        assertFalse(modelBundle.wikipediaEnabled)
+        assertFalse(modelBundle.braveSearchEnabled)
+        assertNull(modelBundle.braveApiKeyBytes)
+        assertFalse(modelBundle.webFetchEnabled)
+        modelBundle.wipeSecrets()
 
         // Deleting all schedules removes files/schedules.enc and destroys all per-schedule keys & staged files!
         assertTrue(store.deleteSchedule(id))
@@ -216,6 +267,43 @@ class ScheduleStoreTest {
         assertFalse("files/schedules.enc must be removed when empty", layout.schedules.exists())
         assertTrue(vault.jobKeyIds().isEmpty())
         assertTrue(scheduleStoreIndex.read().entries.isEmpty())
+
+        // Legacy schedules.enc written with the retired "allowLockedWikipedia":true JSON key still decodes cleanly!
+        val legacyJson = """
+            {"schemaVersion":1,"schedules":[{
+              "id":"legacy-sched-1",
+              "label":"LegacyWiki",
+              "prompt":"Legacy scheduled prompt",
+              "cadence":{"type":"daily","hour":9,"minute":15},
+              "enabled":true,
+              "modelId":"${ModelCatalog.QWEN35_0_8B.id}",
+              "targetChatId":"legacy-chat",
+              "createsNewChat":true,
+              "contextMode":"STANDALONE",
+              "allowLockedWikipedia":true,
+              "createdAtWallMillis":$nowMillis,
+              "nextFireAtWallMillis":${nowMillis + 3_600_000L}
+            }]}
+        """.trimIndent()
+        layout.schedules.writeBytes(cipher.seal(DataLayout.SCHEDULES_PURPOSE, legacyJson.toByteArray(Charsets.UTF_8)))
+        val legacyStore = ScheduleStore.open(
+            file = SealedFile(layout.schedules, DataLayout.SCHEDULES_PURPOSE, cipher, layout.kept, "schedules"),
+            writer = writer,
+            stagingStore = stagingStore,
+            alarmRegistrar = registrar,
+            settingsProvider = { activeSettings },
+            models = listOf(ModelCatalog.QWEN35_0_8B),
+            contextLimits = DeviceContextLimits(),
+            loadChatSession = { null },
+            wallClockMillis = { nowMillis },
+            zoneProvider = { chicago },
+            ids = ids,
+        )
+        assertEquals(1, legacyStore.schedules.value.size)
+        assertEquals("LegacyWiki", legacyStore.schedules.value.single().label)
+        assertTrue("legacy schedules.enc must be understood without keeping an unreadable backup copy", layout.kept.listFiles().isNullOrEmpty())
+        assertTrue(legacyStore.deleteSchedule("legacy-sched-1"))
+        runCurrent()
     }
 
     @Test

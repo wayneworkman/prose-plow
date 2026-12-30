@@ -7,9 +7,12 @@ user-confirmed web searches via the Brave Search API, fetch and inspect general 
 on Allowed domains, URL provenance and SSRF checks, measure monotonic elapsed time with a
 stopwatch or schedule countdown wakeup timers in the current chat or a new chat, and create, list
 or delete recurring background prompt schedules during a user turn. All seven tool
-groups default to off for every model; Markdown file tools, Brave Search, Web fetch and Recurring
-schedules run strictly inside an unlocked session, while offline `Calculator`, bounded `Timers` and
-(only when explicitly opted in on a recurring schedule) `Wikipedia` may also run inside a background
+groups default to off for every model; Markdown file tools (`save_article_to_local_storage`
+included) and Recurring schedules run strictly inside an unlocked session, while offline
+`Calculator`, bounded `Timers`, and — only when `"Allow while locked"` is explicitly turned on in
+each network tool's settings (`Settings -> Tools -> Wikipedia`, `Brave Search`, `Web fetch`) —
+`Wikipedia`, `Brave Search` and `Web fetch` (failing closed to `Deny` on any URL or redirect that
+would require a confirmation prompt) may also run inside a countdown timer or recurring scheduled
 wakeup job while locked.
 
 This document specifies the exact prompt layout, tokeniser contract, tool-schema preamble,
@@ -20,7 +23,8 @@ This document specifies the exact prompt layout, tokeniser contract, tool-schema
   `SessionToolExecutor.kt`, `MarkdownTools.kt`, `CalculatorTools.kt`, `TimerTools.kt`,
   `ScheduleTools.kt`)
 - `core/src/main/kotlin/us/theworkmans/proseplow/core/wikipedia/WikipediaTools.kt`
-- `core/src/main/kotlin/us/theworkmans/proseplow/core/brave/BraveSearchTools.kt`
+- `core/src/main/kotlin/us/theworkmans/proseplow/core/brave/` (`BraveSearchTools.kt`,
+  `BraveSearchHistory.kt`)
 - `core/src/main/kotlin/us/theworkmans/proseplow/core/web/` (`WebDomainPolicy.kt`,
   `WebHtmlExtractor.kt`, `WebFetchTools.kt`)
 - `core/src/main/kotlin/us/theworkmans/proseplow/core/prompt/` (`Qwen35ChatMlFormat.kt`,
@@ -332,7 +336,7 @@ wikipedia, calculator, braveSearch, webFetch, timers, schedules)`, always in the
 | 9 | Wikipedia | `wiki_grep` | `title*` (`string`), `pattern*` (`string`), `case_sensitive` (`boolean`) | Regex or literal search inside rendered article Markdown with section labels; records article in `sources` |
 | 10 | Markdown + Wikipedia | `save_article_to_local_storage` | `title*` (`string`), `path` (`string`) | Saves full rendered Wikipedia Markdown directly into the encrypted vault (`wikipedia/<Title>.md` by default; also accepts `article_name` or `article` aliases for `title`); records article in `sources` |
 | 11 | Calculator | `calculate` | `expression*` (`string`) | Pure-Kotlin 34-digit `BigDecimal` (`DECIMAL128`) evaluator for Python-style expressions and newline/semicolon variable scripts (`+`, `-`, `*`, `/`, `//`, `%`, `**`/`^`, `pi`, `e`, `sqrt`, `abs`, `round`, `floor`, `ceil`, `min`, `max`, `sin`, `cos`, `tan`, `ln`, `log10`); bounded at 4,096 chars, 512 tokens, depth 64, 64 statements, 1,024 steps, and `10^+-1000` magnitude |
-| 12 | Brave Search | `brave_search` | `query*` (`string`), `count` (`integer`), `freshness` (`string`) | Single-line sanitised query capped at `<= 120` chars (`count` 1..10 defaulting to user preference; `freshness` `'any'`, `'pd'`, `'pw'`, `'pm'`, `'py'`); checks `BraveApiKeyProvider.isConfigured` first, pauses for mandatory user confirmation (`Allow once`, RAM-only `Allow all this session`, or `Deny`, failing closed behind the lock), and records validated `http(s)://` hit URLs in `candidateSources` and `BraveSearchService.verifiedUrls()` |
+| 12 | Brave Search | `brave_search` | `query*` (`string`), `count` (`integer`), `freshness` (`string`) | Single-line sanitised query capped at `<= 120` chars (`count` 1..10 defaulting to user preference; `freshness` `'any'`, `'pd'`, `'pw'`, `'pm'`, `'py'`); checks `BraveApiKeyProvider.isConfigured` first, pauses for user confirmation (`Always allow` persisted in `settings.enc`, RAM-only `Allow all this session`, `Allow once`, or `Deny`, failing closed behind the lock) unless `BraveSearchPreferences.alwaysAllow` is true, and records validated `http(s)://` hit URLs in `candidateSources` and `BraveSearchService.verifiedUrls()` |
 | 13 | Web fetch | `web_fetch` | `url` (`string`), `link` (`integer`), `page_id` (`string`) | Fetches an `http(s)://` `url` or follows 1-based numbered `link` `[N]` from `page_id` (defaulting to the most recently fetched page); blocks SSRF private/local addresses by default (`WebAddressGuard`), auto-fetches when `allowAllDomains` is true or when the domain is in `allowedDomains` **and** the exact URL has trusted provenance (user message, verified Brave hit, or session `[Anchor][N]` link), pauses for full-URL approval (`Allow once`, `Always allow {domain}`, `Deny`) otherwise or on cross-host unlisted redirects, returns the whole page if `<= 7,000` chars or `Chunk 1 of N` (`~6,000` chars) + heading outline + numbered links, caches up to 16 pages in session memory, and records `WikiSource(title, effectiveUrl)` in `sources` |
 | 14 | Web fetch | `web_read` | `page_id*` (`string`), `chunk*` (`integer`) | Reads 1-based `chunk` (`1..N`) of an already-fetched page from session memory along with the numbered links referenced in that chunk; records the page in `sources` |
 | 15 | Web fetch | `web_grep` | `page_id*` (`string`), `pattern*` (`string`) | Case-insensitive regex (with literal fallback) search across all chunks of `page_id` (pattern `<= 256` chars, up to 40 displayed hits), annotating matching lines with `[Chunk K]`; records the page in `sources` |
@@ -550,8 +554,9 @@ and `WebFetchTools` prefixes `web_fetch`, `web_read`, and `web_grep` outputs wit
    Brave web search and Web fetch sources are resolved and attached, and the turn ends.
 4. Otherwise each `ToolCall` is executed in order on `ioDispatcher` (`TurnPhase.UsingTool` updates
    the UI status to `"Using Markdown files…"`, `"Reading Wikipedia…"`, `"Calculating…"`,
-   `"Searching the web…"`, `"Fetching web page…"`, `"Using timers…"`, or `"Using schedules…"`). When `brave_search` is called and `"Allow all
-   this session"` is not yet active, or when `web_fetch` targets an unlisted domain, a cross-host
+   `"Searching the web…"`, `"Fetching web page…"`, `"Using timers…"`, or `"Using schedules…"`). When `brave_search` is called while neither
+   persistent `"Always allow"` nor `"Allow all
+   this session"` is active, or when `web_fetch` targets an unlisted domain, a cross-host
    unlisted redirect, or a model-constructed/modified URL while `"Allow all domains"` is off,
    execution suspends on the main-thread confirmation dialog, or fails closed immediately with
    `Deny` if the session enters `finishingOnly` behind the lock.

@@ -251,26 +251,23 @@ class SchedulesTimersViewModelTest {
             vm.onScheduleCronChange("0,30 9 * * 1-5")
             assertNull(vm.scheduleCadenceError)
 
-            // Create schedule targeting existingChatId with locked Wikipedia opt-in ON.
+            // Create schedule targeting existingChatId.
             vm.onScheduleLabelChange("WeekdayBrief")
             vm.onSelectScheduleTargetChat(existingChatId)
             vm.onSelectScheduleContextMode(LockedContextMode.RECENT_CONTEXT)
-            vm.onScheduleAllowLockedWikipediaChange(true)
             assertTrue(vm.canSaveSchedule)
             assertTrue(vm.saveSchedule())
             runCurrent()
 
             assertEquals("", vm.schedulePromptText)
             assertEquals("", vm.scheduleLabelText)
-            assertFalse(vm.scheduleAllowLockedWikipedia)
             assertEquals(1, vm.state.value.savedSchedules.size)
             val saved = vm.state.value.savedSchedules.single()
             assertEquals("WeekdayBrief", saved.label)
             assertTrue(saved.enabled)
-            assertTrue(saved.allowLockedWikipedia)
             assertTrue(scheduledAlarms.containsKey(saved.id))
 
-            // Edit the saved schedule to Every 6 hours on Boris-2 (non-tool model automatically clears allowLockedWikipedia!).
+            // Edit the saved schedule to Every 6 hours on Boris-2.
             vm.startEditingSchedule(saved.id)
             assertEquals(saved.id, vm.editingScheduleId)
             assertEquals("WeekdayBrief", vm.scheduleLabelText)
@@ -278,7 +275,6 @@ class SchedulesTimersViewModelTest {
             vm.onScheduleIntervalHoursChange("6")
             vm.onScheduleAnchorMinuteChange("15")
             vm.onSelectScheduleModel(ModelCatalog.BORIS_2_INSTRUCT.id)
-            assertFalse("switching to non-tool model clears locked Wikipedia opt-in", vm.scheduleAllowLockedWikipedia)
             vm.onSchedulePromptChange("Updated 6-hour check")
             assertTrue(vm.saveSchedule())
             runCurrent()
@@ -287,7 +283,7 @@ class SchedulesTimersViewModelTest {
             val edited = vm.state.value.savedSchedules.single()
             assertEquals(ScheduleCadence.EveryNHours(6, 15), edited.cadence)
             assertEquals("Updated 6-hour check", edited.prompt)
-            assertFalse(edited.allowLockedWikipedia)
+            assertEquals(ModelCatalog.BORIS_2_INSTRUCT.id, edited.modelId)
 
             // Pause and re-enable schedule.
             assertTrue(vm.setScheduleEnabled(edited.id, false))

@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import us.theworkmans.proseplow.core.brave.BraveApiKeyProvider
+import us.theworkmans.proseplow.core.brave.BraveSearchPreferences
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.Clock
 import us.theworkmans.proseplow.core.chat.IdSource
@@ -26,8 +28,11 @@ import us.theworkmans.proseplow.core.tools.TimerSetOutcome
 import us.theworkmans.proseplow.core.tools.TimerSetRequest
 import us.theworkmans.proseplow.core.tools.TimerTargetContext
 import us.theworkmans.proseplow.core.tools.TimerTools
+import us.theworkmans.proseplow.core.web.WebAddressGuard
+import us.theworkmans.proseplow.core.web.WebFetchPreferences
 import us.theworkmans.proseplow.core.wikipedia.TrustedCertificate
 import us.theworkmans.proseplow.security.AppFiles
+import us.theworkmans.proseplow.security.KeyDestroyedException
 import us.theworkmans.proseplow.security.KeyId
 import us.theworkmans.proseplow.security.KeyUnavailableException
 import us.theworkmans.proseplow.security.KeyVault
@@ -221,14 +226,23 @@ data class StagedPromptMessage(
     }
 }
 
+/** One `host:port`-pinned leaf certificate staged inside an [ArmedJobBundle] for locked Web fetch TLS verification. */
+@Serializable
+data class StagedPinnedCertificate(
+    val host: String,
+    val port: Int,
+    val derBase64: String,
+)
+
 /**
  * Self-contained payload of one armed background wakeup job, stored in
  * `files/armed-jobs/<jobId>.enc` sealed under the non-user-authenticated per-job Keystore key
  * `proseplow.job.<jobId>`.
  *
- * Network tools and `.md` vault access are never staged for locked runs by default; only pure
- * offline `calculatorEnabled` and bounded `timersEnabled` flags are carried when enabled on the
- * selected model.
+ * `.md` vault and recurring schedule creation/deletion tools are never staged for locked runs;
+ * network tools (`wikipediaEnabled`, `braveSearchEnabled`, `webFetchEnabled`) and their credentials
+ * or allow-lists are staged only when both the model's tool switch and that network tool's own
+ * `"Allow while locked"` toggle in `settings.enc` are turned on.
  */
 @Serializable
 data class ArmedJobBundle(
@@ -252,10 +266,97 @@ data class ArmedJobBundle(
     val wikipediaEnabled: Boolean = false,
     val wikipediaEndpointUrl: String? = null,
     val wikipediaPinnedCertDersBase64: List<String> = emptyList(),
+    val braveSearchEnabled: Boolean = false,
+    val braveApiKeyBytes: ByteArray? = null,
+    val bravePreferences: BraveSearchPreferences = BraveSearchPreferences(),
+    val webFetchEnabled: Boolean = false,
+    val webFetchPreferences: WebFetchPreferences = WebFetchPreferences(),
+    val webFetchPinnedCerts: List<StagedPinnedCertificate> = emptyList(),
     val createdAtWallMillis: Long,
     val fireAtWallMillis: Long,
     val unattendedDepth: Int = 0,
 ) {
+    /** Overwrites any staged API token bytes in memory with zeros. */
+    fun wipeSecrets() {
+        braveApiKeyBytes?.fill(0)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ArmedJobBundle) return false
+        return schemaVersion == other.schemaVersion &&
+            jobId == other.jobId &&
+            kind == other.kind &&
+            label == other.label &&
+            prompt == other.prompt &&
+            modelId == other.modelId &&
+            targetChatId == other.targetChatId &&
+            createsNewChat == other.createsNewChat &&
+            ownerChatId == other.ownerChatId &&
+            contextMode == other.contextMode &&
+            stagedHistory == other.stagedHistory &&
+            systemPrompt == other.systemPrompt &&
+            sampling == other.sampling &&
+            maxNewTokens == other.maxNewTokens &&
+            maxContextTokens == other.maxContextTokens &&
+            calculatorEnabled == other.calculatorEnabled &&
+            timersEnabled == other.timersEnabled &&
+            wikipediaEnabled == other.wikipediaEnabled &&
+            wikipediaEndpointUrl == other.wikipediaEndpointUrl &&
+            wikipediaPinnedCertDersBase64 == other.wikipediaPinnedCertDersBase64 &&
+            braveSearchEnabled == other.braveSearchEnabled &&
+            ((braveApiKeyBytes == null && other.braveApiKeyBytes == null) ||
+                (braveApiKeyBytes != null && other.braveApiKeyBytes != null && braveApiKeyBytes.contentEquals(other.braveApiKeyBytes))) &&
+            bravePreferences == other.bravePreferences &&
+            webFetchEnabled == other.webFetchEnabled &&
+            webFetchPreferences == other.webFetchPreferences &&
+            webFetchPinnedCerts == other.webFetchPinnedCerts &&
+            createdAtWallMillis == other.createdAtWallMillis &&
+            fireAtWallMillis == other.fireAtWallMillis &&
+            unattendedDepth == other.unattendedDepth
+    }
+
+    override fun hashCode(): Int {
+        var result = schemaVersion
+        result = 31 * result + jobId.hashCode()
+        result = 31 * result + kind.hashCode()
+        result = 31 * result + label.hashCode()
+        result = 31 * result + prompt.hashCode()
+        result = 31 * result + modelId.hashCode()
+        result = 31 * result + targetChatId.hashCode()
+        result = 31 * result + createsNewChat.hashCode()
+        result = 31 * result + (ownerChatId?.hashCode() ?: 0)
+        result = 31 * result + contextMode.hashCode()
+        result = 31 * result + stagedHistory.hashCode()
+        result = 31 * result + (systemPrompt?.hashCode() ?: 0)
+        result = 31 * result + sampling.hashCode()
+        result = 31 * result + maxNewTokens
+        result = 31 * result + (maxContextTokens ?: 0)
+        result = 31 * result + calculatorEnabled.hashCode()
+        result = 31 * result + timersEnabled.hashCode()
+        result = 31 * result + wikipediaEnabled.hashCode()
+        result = 31 * result + (wikipediaEndpointUrl?.hashCode() ?: 0)
+        result = 31 * result + wikipediaPinnedCertDersBase64.hashCode()
+        result = 31 * result + braveSearchEnabled.hashCode()
+        result = 31 * result + (braveApiKeyBytes?.contentHashCode() ?: 0)
+        result = 31 * result + bravePreferences.hashCode()
+        result = 31 * result + webFetchEnabled.hashCode()
+        result = 31 * result + webFetchPreferences.hashCode()
+        result = 31 * result + webFetchPinnedCerts.hashCode()
+        result = 31 * result + createdAtWallMillis.hashCode()
+        result = 31 * result + fireAtWallMillis.hashCode()
+        result = 31 * result + unattendedDepth
+        return result
+    }
+
+    /** Redacts prompt, label, staged chat history, system prompt, endpoints/domains and API key bytes. */
+    override fun toString(): String =
+        "ArmedJobBundle(jobId=$jobId, kind=$kind, modelId=$modelId, createsNewChat=$createsNewChat, " +
+            "contextMode=$contextMode, stagedMessages=${stagedHistory.size}, " +
+            "calculator=$calculatorEnabled, timers=$timersEnabled, wikipedia=$wikipediaEnabled, " +
+            "braveSearch=$braveSearchEnabled, webFetch=$webFetchEnabled, " +
+            "fireAtWallMillis=$fireAtWallMillis, unattendedDepth=$unattendedDepth)"
+
     companion object {
         const val SCHEMA_VERSION: Int = 1
     }
@@ -388,13 +489,19 @@ class ArmedJobStagingStore(
         val recurrence = entry.recurrence ?: return null
         if (!vault.hasJobKey(jobId) || !jobFile(jobId).isFile) return null
         val bundle = peekArmedBundle(jobId) ?: return null
-        if (bundle.createdAtWallMillis != entry.createdAtWallMillis) return null
+        if (bundle.createdAtWallMillis != entry.createdAtWallMillis) {
+            bundle.wipeSecrets()
+            return null
+        }
         val nextFireAt = recurrence.nextFireAfterReArm(
             nowMillis = nowWallMillis,
             scheduledFireMillis = entry.fireAtWallMillis,
             zone = zone,
             anchorWallMillis = entry.createdAtWallMillis,
-        ) ?: return null
+        ) ?: run {
+            bundle.wipeSecrets()
+            return null
+        }
         val updatedEntry = entry.copy(fireAtWallMillis = nextFireAt)
         val updatedBundle = bundle.copy(fireAtWallMillis = nextFireAt)
         return try {
@@ -409,15 +516,18 @@ class ArmedJobStagingStore(
             )
         } catch (e: IOException) {
             if (isKeyFailure(e) || !vault.hasJobKey(jobId) || !jobFile(jobId).isFile) {
+                bundle.wipeSecrets()
                 return null
             }
             val stillMatching = scheduleStore.read().entries.firstOrNull { it.jobId == jobId } == entry
             if (!stillMatching) {
+                bundle.wipeSecrets()
                 return null
             }
             try {
                 scheduleStore.upsert(updatedEntry)
             } catch (_: IOException) {
+                bundle.wipeSecrets()
                 return null
             }
             val seq = nextMutationSeq++
@@ -526,28 +636,32 @@ class ArmedJobStagingStore(
                 anchorWallMillis = current.createdAtWallMillis,
             ) ?: current.fireAtWallMillis.coerceAtLeast(nowWallMillis)
             val existingBundle = peekArmedBundle(jobId) ?: return null
-            if (existingBundle.createdAtWallMillis != current.createdAtWallMillis) return null
             try {
-                writeSealedBundle(existingBundle.copy(fireAtWallMillis = nextFire))
-            } catch (e: IOException) {
-                if (isKeyFailure(e) || !vault.hasJobKey(jobId) || !jobFile(jobId).isFile) {
+                if (existingBundle.createdAtWallMillis != current.createdAtWallMillis) return null
+                try {
+                    writeSealedBundle(existingBundle.copy(fireAtWallMillis = nextFire))
+                } catch (e: IOException) {
+                    if (isKeyFailure(e) || !vault.hasJobKey(jobId) || !jobFile(jobId).isFile) {
+                        return null
+                    }
+                }
+                val updatedEntry = current.copy(fireAtWallMillis = nextFire)
+                try {
+                    scheduleStore.upsert(updatedEntry)
+                } catch (_: IOException) {
                     return null
                 }
+                val seq = nextMutationSeq++
+                jobMutationSeq[jobId] = seq
+                alarmRegistrar.schedule(jobId, nextFire)
+                return RetimedScheduleOutcome(
+                    jobId = jobId,
+                    nextFireAtWallMillis = nextFire,
+                    mutationSeq = seq,
+                )
+            } finally {
+                existingBundle.wipeSecrets()
             }
-            val updatedEntry = current.copy(fireAtWallMillis = nextFire)
-            try {
-                scheduleStore.upsert(updatedEntry)
-            } catch (_: IOException) {
-                return null
-            }
-            val seq = nextMutationSeq++
-            jobMutationSeq[jobId] = seq
-            alarmRegistrar.schedule(jobId, nextFire)
-            return RetimedScheduleOutcome(
-                jobId = jobId,
-                nextFireAtWallMillis = nextFire,
-                mutationSeq = seq,
-            )
         }
         alarmRegistrar.schedule(jobId, current.fireAtWallMillis.coerceAtLeast(nowWallMillis))
         return null
@@ -573,7 +687,12 @@ class ArmedJobStagingStore(
             val wrapped = file.readBytes()
             plaintext = vault.openWithJobKey(jobId, aadFor(jobId), wrapped)
             val decoded = json.decodeFromString(ArmedJobBundle.serializer(), plaintext.toString(Charsets.UTF_8))
-            decoded.takeIf { it.jobId == jobId }
+            if (decoded.jobId == jobId) {
+                decoded
+            } else {
+                decoded.wipeSecrets()
+                null
+            }
         } catch (_: KeyUnavailableException) {
             null
         } catch (_: UndecryptableException) {
@@ -604,7 +723,12 @@ class ArmedJobStagingStore(
             val wrapped = file.readBytes()
             plaintext = vault.openWithJobKey(jobId, aadFor(jobId), wrapped)
             val decoded = json.decodeFromString(ArmedJobBundle.serializer(), plaintext.toString(Charsets.UTF_8))
-            decoded.takeIf { it.jobId == jobId }
+            if (decoded.jobId == jobId) {
+                decoded
+            } else {
+                decoded.wipeSecrets()
+                null
+            }
         } catch (_: KeyUnavailableException) {
             null
         } catch (_: UndecryptableException) {
@@ -711,8 +835,9 @@ class ArmedJobStagingStore(
         fun aadFor(jobId: String): ByteArray = "proseplow:job:$jobId:v1".toByteArray(Charsets.UTF_8)
 
         /**
-         * Builds an [ArmedJobBundle] for [record] from current [settings], [models], [contextLimits]
-         * and optional [targetSession] (for [LockedContextMode.RECENT_CONTEXT] staging).
+         * Builds an [ArmedJobBundle] for [record] from current [settings], [models], [contextLimits],
+         * optional [targetSession] (for [LockedContextMode.RECENT_CONTEXT] staging),
+         * [trustedCertificates] and [braveApiKey].
          */
         fun buildBundle(
             record: ArmedTimerRecord,
@@ -720,61 +845,33 @@ class ArmedJobStagingStore(
             models: List<ModelSpec>,
             contextLimits: DeviceContextLimits,
             targetSession: ChatSession?,
-        ): ArmedJobBundle {
-            val model = models.firstOrNull { it.id == record.modelId }
-                ?: models.firstOrNull { it.id == ModelCatalog.default.id }
-                ?: models.firstOrNull()
-                ?: ModelCatalog.default
-            val chosen = contextLimits.chosen(model, settings.contextTokens(model.id))
-            val contextLimit = contextLimits.limit(model, chosen)
-            val maxNewTokens = settings.maxNewTokens(model, contextLimit)
-            val modelTools = if (model.supportsTools) settings.tools(model.id) else null
-            val stagedHistory = if (!record.createsNewChat &&
-                record.contextMode == LockedContextMode.RECENT_CONTEXT &&
-                targetSession != null
-            ) {
-                val history = targetSession.promptHistory(
-                    exactText = model.family.continuesText,
-                    includeTools = model.supportsTools,
-                ).messages
-                val charBudget = minOf(MAX_STAGED_CONTEXT_CHARS, (contextLimit.toLong() * 4L).coerceAtMost(MAX_STAGED_CONTEXT_CHARS.toLong()).toInt())
-                stageRecentPromptMessages(
-                    messages = history,
-                    maxChars = charBudget,
-                    maxMessages = MAX_STAGED_CONTEXT_MESSAGES,
-                ).map(StagedPromptMessage::from)
-            } else {
-                emptyList()
-            }
-            return ArmedJobBundle(
-                jobId = record.id,
-                kind = ArmedScheduleEntry.KIND_TIMER,
-                label = record.label,
-                prompt = record.prompt,
-                modelId = model.id,
-                targetChatId = record.targetChatId,
-                createsNewChat = record.createsNewChat,
-                ownerChatId = record.ownerChatId,
-                contextMode = record.contextMode,
-                stagedHistory = stagedHistory,
-                systemPrompt = settings.systemPrompt(model.id).ifEmpty { null },
-                sampling = settings.sampling(model),
-                maxNewTokens = maxNewTokens,
-                maxContextTokens = chosen,
-                calculatorEnabled = modelTools?.calculator == true,
-                timersEnabled = modelTools?.timers == true,
-                createdAtWallMillis = record.createdAtWallMillis,
-                fireAtWallMillis = record.fireAtWallMillis,
-                unattendedDepth = record.unattendedDepth,
-            )
-        }
+            trustedCertificates: List<TrustedCertificate> = emptyList(),
+            braveApiKey: BraveApiKeyProvider = BraveApiKeyProvider.None,
+        ): ArmedJobBundle = buildUnifiedBundle(
+            jobId = record.id,
+            kind = ArmedScheduleEntry.KIND_TIMER,
+            label = record.label,
+            prompt = record.prompt,
+            requestedModelId = record.modelId,
+            targetChatId = record.targetChatId,
+            createsNewChat = record.createsNewChat,
+            ownerChatId = record.ownerChatId,
+            contextMode = record.contextMode,
+            createdAtWallMillis = record.createdAtWallMillis,
+            fireAtWallMillis = record.fireAtWallMillis,
+            unattendedDepth = record.unattendedDepth,
+            settings = settings,
+            models = models,
+            contextLimits = contextLimits,
+            targetSession = targetSession,
+            trustedCertificates = trustedCertificates,
+            braveApiKey = braveApiKey,
+        )
 
         /**
          * Builds an [ArmedJobBundle] for an enabled [RecurringScheduleRecord] from current
          * [settings], [models], [contextLimits], optional [targetSession] (for
-         * [LockedContextMode.RECENT_CONTEXT] staging), and optional [trustedCertificates] (staging
-         * matching `host:port` pins only when [RecurringScheduleRecord.allowLockedWikipedia] is
-         * explicitly enabled).
+         * [LockedContextMode.RECENT_CONTEXT] staging), [trustedCertificates] and [braveApiKey].
          */
         fun buildScheduleBundle(
             record: RecurringScheduleRecord,
@@ -783,8 +880,49 @@ class ArmedJobStagingStore(
             contextLimits: DeviceContextLimits,
             targetSession: ChatSession?,
             trustedCertificates: List<TrustedCertificate> = emptyList(),
+            braveApiKey: BraveApiKeyProvider = BraveApiKeyProvider.None,
+        ): ArmedJobBundle = buildUnifiedBundle(
+            jobId = record.id,
+            kind = ArmedScheduleEntry.KIND_SCHEDULE,
+            label = record.label,
+            prompt = record.prompt,
+            requestedModelId = record.modelId,
+            targetChatId = record.targetChatId,
+            createsNewChat = record.createsNewChat,
+            ownerChatId = record.ownerChatId,
+            contextMode = record.contextMode,
+            createdAtWallMillis = record.createdAtWallMillis,
+            fireAtWallMillis = record.nextFireAtWallMillis,
+            unattendedDepth = 0,
+            settings = settings,
+            models = models,
+            contextLimits = contextLimits,
+            targetSession = targetSession,
+            trustedCertificates = trustedCertificates,
+            braveApiKey = braveApiKey,
+        )
+
+        private fun buildUnifiedBundle(
+            jobId: String,
+            kind: String,
+            label: String,
+            prompt: String,
+            requestedModelId: String,
+            targetChatId: String,
+            createsNewChat: Boolean,
+            ownerChatId: String?,
+            contextMode: LockedContextMode,
+            createdAtWallMillis: Long,
+            fireAtWallMillis: Long,
+            unattendedDepth: Int,
+            settings: AppSettings,
+            models: List<ModelSpec>,
+            contextLimits: DeviceContextLimits,
+            targetSession: ChatSession?,
+            trustedCertificates: List<TrustedCertificate>,
+            braveApiKey: BraveApiKeyProvider,
         ): ArmedJobBundle {
-            val model = models.firstOrNull { it.id == record.modelId }
+            val model = models.firstOrNull { it.id == requestedModelId }
                 ?: models.firstOrNull { it.id == ModelCatalog.default.id }
                 ?: models.firstOrNull()
                 ?: ModelCatalog.default
@@ -792,8 +930,8 @@ class ArmedJobStagingStore(
             val contextLimit = contextLimits.limit(model, chosen)
             val maxNewTokens = settings.maxNewTokens(model, contextLimit)
             val modelTools = if (model.supportsTools) settings.tools(model.id) else null
-            val stagedHistory = if (!record.createsNewChat &&
-                record.contextMode == LockedContextMode.RECENT_CONTEXT &&
+            val stagedHistory = if (!createsNewChat &&
+                contextMode == LockedContextMode.RECENT_CONTEXT &&
                 targetSession != null
             ) {
                 val history = targetSession.promptHistory(
@@ -809,25 +947,71 @@ class ArmedJobStagingStore(
             } else {
                 emptyList()
             }
-            val allowWiki = model.supportsTools && record.allowLockedWikipedia
+
+            val allowWiki = model.supportsTools && modelTools?.wikipedia == true && settings.wikipediaAllowWhileLocked
             val endpoint = settings.wikipediaEndpoint
-            val pinnedDers = if (allowWiki && endpoint.isHttps) {
+            val wikiPinnedDers = if (allowWiki && endpoint.isHttps) {
                 trustedCertificates
                     .filter { it.host.equals(endpoint.host, ignoreCase = true) && it.port == endpoint.effectivePort }
                     .map { it.derBase64 }
             } else {
                 emptyList()
             }
+
+            val braveKeyCopy: ByteArray? = if (
+                model.supportsTools &&
+                modelTools?.braveSearch == true &&
+                settings.braveSearch.allowWhileLocked &&
+                braveApiKey.isConfigured
+            ) {
+                try {
+                    braveApiKey.useKey { keyBytes ->
+                        if (keyBytes.isNotEmpty()) keyBytes.copyOf() else null
+                    }
+                } catch (e: KeyDestroyedException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            val allowBrave = braveKeyCopy != null && braveKeyCopy.isNotEmpty()
+            val stagedBravePrefs = if (allowBrave) {
+                settings.braveSearch.copy(alwaysAllow = true)
+            } else {
+                BraveSearchPreferences()
+            }
+
+            val allowWeb = model.supportsTools && modelTools?.webFetch == true && settings.webFetch.allowWhileLocked
+            val stagedWebPrefs = if (allowWeb) settings.webFetch else WebFetchPreferences()
+            val stagedWebCerts = if (allowWeb) {
+                trustedCertificates
+                    .filter { cert ->
+                        (stagedWebPrefs.allowAllDomains || stagedWebPrefs.isDomainAllowed(cert.host)) &&
+                            (!stagedWebPrefs.blockPrivateAddresses || !WebAddressGuard.isBlockedHostLiteral(cert.host))
+                    }
+                    .map { cert ->
+                        StagedPinnedCertificate(
+                            host = cert.host,
+                            port = cert.port,
+                            derBase64 = cert.derBase64,
+                        )
+                    }
+            } else {
+                emptyList()
+            }
+
             return ArmedJobBundle(
-                jobId = record.id,
-                kind = ArmedScheduleEntry.KIND_SCHEDULE,
-                label = record.label,
-                prompt = record.prompt,
+                jobId = jobId,
+                kind = kind,
+                label = label,
+                prompt = prompt,
                 modelId = model.id,
-                targetChatId = record.targetChatId,
-                createsNewChat = record.createsNewChat,
-                ownerChatId = record.ownerChatId,
-                contextMode = record.contextMode,
+                targetChatId = targetChatId,
+                createsNewChat = createsNewChat,
+                ownerChatId = ownerChatId,
+                contextMode = contextMode,
                 stagedHistory = stagedHistory,
                 systemPrompt = settings.systemPrompt(model.id).ifEmpty { null },
                 sampling = settings.sampling(model),
@@ -837,10 +1021,16 @@ class ArmedJobStagingStore(
                 timersEnabled = modelTools?.timers == true,
                 wikipediaEnabled = allowWiki,
                 wikipediaEndpointUrl = if (allowWiki) endpoint.baseUrl else null,
-                wikipediaPinnedCertDersBase64 = pinnedDers,
-                createdAtWallMillis = record.createdAtWallMillis,
-                fireAtWallMillis = record.nextFireAtWallMillis,
-                unattendedDepth = 0,
+                wikipediaPinnedCertDersBase64 = wikiPinnedDers,
+                braveSearchEnabled = allowBrave,
+                braveApiKeyBytes = if (allowBrave) braveKeyCopy else null,
+                bravePreferences = stagedBravePrefs,
+                webFetchEnabled = allowWeb,
+                webFetchPreferences = stagedWebPrefs,
+                webFetchPinnedCerts = stagedWebCerts,
+                createdAtWallMillis = createdAtWallMillis,
+                fireAtWallMillis = fireAtWallMillis,
+                unattendedDepth = unattendedDepth,
             )
         }
 
@@ -884,6 +1074,8 @@ class TimerStore private constructor(
     private val stagingStore: ArmedJobStagingStore,
     private val alarmRegistrar: TimerAlarmRegistrar,
     private val settingsProvider: () -> AppSettings,
+    private val trustedCertificatesProvider: () -> List<TrustedCertificate>,
+    private val braveApiKeyProvider: BraveApiKeyProvider,
     private val models: List<ModelSpec>,
     private val contextLimits: DeviceContextLimits,
     private val loadChatSession: (String) -> ChatSession?,
@@ -1017,6 +1209,7 @@ class TimerStore private constructor(
         val current = _timers.value
         if (current.isEmpty()) return
         val currentSettings = settingsProvider()
+        val certs = trustedCertificatesProvider()
         var changed = false
         val updated = current.map { record ->
             val targetsRemoved = !record.createsNewChat && record.targetChatId == chatId
@@ -1032,17 +1225,27 @@ class TimerStore private constructor(
                     contextMode = if (targetsRemoved) LockedContextMode.STANDALONE else record.contextMode,
                 )
                 if (targetsRemoved) {
-                    val refreshedBundle = ArmedJobStagingStore.buildBundle(
-                        record = detached,
-                        settings = currentSettings,
-                        models = models,
-                        contextLimits = contextLimits,
-                        targetSession = null,
-                    )
-                    try {
-                        stagingStore.refreshExistingJob(refreshedBundle)
-                    } catch (_: IOException) {
-                        // Best-effort disk update; refreshAllStagedBundles will also see createsNewChat = true.
+                    val refreshedBundle = try {
+                        ArmedJobStagingStore.buildBundle(
+                            record = detached,
+                            settings = currentSettings,
+                            models = models,
+                            contextLimits = contextLimits,
+                            targetSession = null,
+                            trustedCertificates = certs,
+                            braveApiKey = braveApiKeyProvider,
+                        )
+                    } catch (_: KeyDestroyedException) {
+                        null
+                    }
+                    if (refreshedBundle != null) {
+                        try {
+                            stagingStore.refreshExistingJob(refreshedBundle)
+                        } catch (_: IOException) {
+                            // Best-effort disk update; refreshAllStagedBundles will also see createsNewChat = true.
+                        } finally {
+                            refreshedBundle.wipeSecrets()
+                        }
                     }
                 }
                 detached
@@ -1061,23 +1264,32 @@ class TimerStore private constructor(
     @Synchronized
     fun refreshAllStagedBundles() {
         val currentSettings = settingsProvider()
+        val certs = trustedCertificatesProvider()
         for (record in _timers.value) {
-            val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
-                loadChatSession(record.targetChatId)
-            } else {
-                null
+            val bundle = try {
+                val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
+                    loadChatSession(record.targetChatId)
+                } else {
+                    null
+                }
+                ArmedJobStagingStore.buildBundle(
+                    record = record,
+                    settings = currentSettings,
+                    models = models,
+                    contextLimits = contextLimits,
+                    targetSession = targetSession,
+                    trustedCertificates = certs,
+                    braveApiKey = braveApiKeyProvider,
+                )
+            } catch (_: KeyDestroyedException) {
+                return
             }
-            val bundle = ArmedJobStagingStore.buildBundle(
-                record = record,
-                settings = currentSettings,
-                models = models,
-                contextLimits = contextLimits,
-                targetSession = targetSession,
-            )
             try {
                 stagingStore.refreshExistingJob(bundle)
             } catch (_: IOException) {
                 // Keep previously staged bundle if disk is temporarily full.
+            } finally {
+                bundle.wipeSecrets()
             }
         }
     }
@@ -1133,22 +1345,30 @@ class TimerStore private constructor(
             fireAtWallMillis = fireAt,
             unattendedDepth = unattendedDepth,
         )
-        val targetSession = if (!createsNewChat && contextMode == LockedContextMode.RECENT_CONTEXT) {
-            loadChatSession(targetChatId)
-        } else {
-            null
+        val bundle = try {
+            val targetSession = if (!createsNewChat && contextMode == LockedContextMode.RECENT_CONTEXT) {
+                loadChatSession(targetChatId)
+            } else {
+                null
+            }
+            ArmedJobStagingStore.buildBundle(
+                record = record,
+                settings = settingsProvider(),
+                models = models,
+                contextLimits = contextLimits,
+                targetSession = targetSession,
+                trustedCertificates = trustedCertificatesProvider(),
+                braveApiKey = braveApiKeyProvider,
+            )
+        } catch (_: IOException) {
+            return CreateResult.Rejected("Timer could not be saved to encrypted storage.")
         }
-        val bundle = ArmedJobStagingStore.buildBundle(
-            record = record,
-            settings = settingsProvider(),
-            models = models,
-            contextLimits = contextLimits,
-            targetSession = targetSession,
-        )
         try {
             stagingStore.stageNewJob(bundle, alarmRegistrar = alarmRegistrar)
         } catch (_: IOException) {
             return CreateResult.Rejected("Timer could not be saved to encrypted storage.")
+        } finally {
+            bundle.wipeSecrets()
         }
         if (alarmRegistrar.canScheduleExactAlarms()) {
             onExactAlarmUsed()
@@ -1247,6 +1467,8 @@ class TimerStore private constructor(
             stagingStore: ArmedJobStagingStore,
             alarmRegistrar: TimerAlarmRegistrar,
             settingsProvider: () -> AppSettings,
+            trustedCertificatesProvider: () -> List<TrustedCertificate> = { emptyList() },
+            braveApiKeyProvider: BraveApiKeyProvider = BraveApiKeyProvider.None,
             models: List<ModelSpec>,
             contextLimits: DeviceContextLimits,
             loadChatSession: (String) -> ChatSession?,
@@ -1323,21 +1545,25 @@ class TimerStore private constructor(
                 }
                 val adopted = try {
                     val plain = stagingStore.peekArmedBundle(jobId)
-                    plain?.let { bundle ->
-                        ArmedTimerRecord(
-                            id = bundle.jobId,
-                            label = bundle.label,
-                            prompt = bundle.prompt,
-                            modelId = bundle.modelId,
-                            targetChatId = bundle.targetChatId,
-                            createsNewChat = bundle.createsNewChat,
-                            ownerChatId = bundle.ownerChatId,
-                            contextMode = bundle.contextMode,
-                            durationSeconds = ((bundle.fireAtWallMillis - bundle.createdAtWallMillis).coerceAtLeast(30_000L)) / 1_000L,
-                            createdAtWallMillis = bundle.createdAtWallMillis,
-                            fireAtWallMillis = bundle.fireAtWallMillis,
-                            unattendedDepth = bundle.unattendedDepth,
-                        )
+                    try {
+                        plain?.let { bundle ->
+                            ArmedTimerRecord(
+                                id = bundle.jobId,
+                                label = bundle.label,
+                                prompt = bundle.prompt,
+                                modelId = bundle.modelId,
+                                targetChatId = bundle.targetChatId,
+                                createsNewChat = bundle.createsNewChat,
+                                ownerChatId = bundle.ownerChatId,
+                                contextMode = bundle.contextMode,
+                                durationSeconds = ((bundle.fireAtWallMillis - bundle.createdAtWallMillis).coerceAtLeast(30_000L)) / 1_000L,
+                                createdAtWallMillis = bundle.createdAtWallMillis,
+                                fireAtWallMillis = bundle.fireAtWallMillis,
+                                unattendedDepth = bundle.unattendedDepth,
+                            )
+                        }
+                    } finally {
+                        plain?.wipeSecrets()
                     }
                 } catch (_: Exception) {
                     null
@@ -1357,6 +1583,7 @@ class TimerStore private constructor(
                 surviving
             } else {
                 val currentSettings = settingsProvider()
+                val certs = trustedCertificatesProvider()
                 surviving.map { record ->
                     val targetsMissing = !record.createsNewChat && record.targetChatId !in survivingChatIds
                     val ownerMissing = record.ownerChatId != null && record.ownerChatId !in survivingChatIds
@@ -1381,11 +1608,15 @@ class TimerStore private constructor(
                                 models = models,
                                 contextLimits = contextLimits,
                                 targetSession = null,
+                                trustedCertificates = certs,
+                                braveApiKey = braveApiKeyProvider,
                             )
                             try {
                                 stagingStore.refreshExistingJob(refreshedBundle)
                             } catch (_: IOException) {
                                 // Best effort on open.
+                            } finally {
+                                refreshedBundle.wipeSecrets()
                             }
                         }
                         detached
@@ -1395,28 +1626,42 @@ class TimerStore private constructor(
 
             if (reprovisionRestored) {
                 val currentSettings = settingsProvider()
+                val certs = trustedCertificatesProvider()
                 var allRestaged = true
                 for (record in reconciled) {
                     val needsRestage = record.id !in activeTimerScheduleById ||
                         !stagingStore.jobFile(record.id).isFile ||
-                        stagingStore.peekArmedBundle(record.id) == null
+                        stagingStore.peekArmedBundle(record.id)?.also { it.wipeSecrets() } == null
                     if (needsRestage) {
-                        val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
-                            loadChatSession(record.targetChatId)
-                        } else {
-                            null
-                        }
-                        val bundle = ArmedJobStagingStore.buildBundle(
-                            record = record,
-                            settings = currentSettings,
-                            models = models,
-                            contextLimits = contextLimits,
-                            targetSession = targetSession,
-                        )
-                        try {
-                            stagingStore.stageNewJob(bundle)
+                        val bundle = try {
+                            val targetSession = if (!record.createsNewChat && record.contextMode == LockedContextMode.RECENT_CONTEXT) {
+                                loadChatSession(record.targetChatId)
+                            } else {
+                                null
+                            }
+                            ArmedJobStagingStore.buildBundle(
+                                record = record,
+                                settings = currentSettings,
+                                models = models,
+                                contextLimits = contextLimits,
+                                targetSession = targetSession,
+                                trustedCertificates = certs,
+                                braveApiKey = braveApiKeyProvider,
+                            )
+                        } catch (e: KeyDestroyedException) {
+                            throw e
                         } catch (_: Exception) {
                             allRestaged = false
+                            null
+                        }
+                        if (bundle != null) {
+                            try {
+                                stagingStore.stageNewJob(bundle)
+                            } catch (_: Exception) {
+                                allRestaged = false
+                            } finally {
+                                bundle.wipeSecrets()
+                            }
                         }
                     }
                 }
@@ -1431,6 +1676,8 @@ class TimerStore private constructor(
                 stagingStore = stagingStore,
                 alarmRegistrar = alarmRegistrar,
                 settingsProvider = settingsProvider,
+                trustedCertificatesProvider = trustedCertificatesProvider,
+                braveApiKeyProvider = braveApiKeyProvider,
                 models = models,
                 contextLimits = contextLimits,
                 loadChatSession = loadChatSession,

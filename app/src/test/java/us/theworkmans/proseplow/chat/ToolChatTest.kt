@@ -960,6 +960,72 @@ class ToolChatTest {
             settingsVm = SettingsViewModel(session.settings, session.models)
             assertTrue(settingsVm.braveSearchEnabled(qwen, settingsVm.stored.value))
             session.close()
+
+            // 8. Re-open and test "Always allow" from the outgoing confirmation dialog:
+            // persists braveSearch.alwaysAllow = true in settings.enc so subsequent searches in this
+            // session AND across lock/unlock run without prompting until switched off in Settings.
+            session = app.open()
+            runCurrent()
+            chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            runCurrent()
+            chatId = session.openSession.id
+            assertFalse(session.settings.settings.value.braveSearch.alwaysAllow)
+
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nalways allow first\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nalways allow second\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Ran both queries after Always allow."))
+            session.chat.send(chatId, "Test Always allow.")
+            runCurrent()
+
+            assertEquals("always allow first", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+            chatVm.alwaysAllowBraveSearch()
+            runCurrent()
+
+            assertTrue(session.settings.settings.value.braveSearch.alwaysAllow)
+            assertNull("second query ran automatically without prompting", chatVm.state.value.braveSearchRequest)
+            assertEquals("Ran both queries after Always allow.", session.openSession.messages.last().text)
+            assertEquals(
+                listOf("always allow first", "always allow second"),
+                transportRequests.takeLast(2).map { it.query },
+            )
+
+            // Lock and unlock: unlike session-only approval, Always allow persists in settings.enc!
+            session.close()
+            assertFalse(app.diskContains("always allow first"))
+            session = app.open()
+            runCurrent()
+            assertTrue(session.settings.settings.value.braveSearch.alwaysAllow)
+            chatVm = ChatViewModel(session.chat, session.settings, session.writeFailure, session::writeFailureShown)
+            settingsVm = SettingsViewModel(session.settings, session.models)
+            runCurrent()
+            chatId = session.openSession.id
+
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nalways allow after unlock\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Ran automatically after unlock."))
+            session.chat.send(chatId, "Search after unlock.")
+            runCurrent()
+            assertNull("Always allow skips confirmation across unlock", chatVm.state.value.braveSearchRequest)
+            assertEquals("always allow after unlock", transportRequests.last().query)
+
+            // Turning Always allow off in Settings restores per-query confirmation immediately.
+            settingsVm.onBraveAlwaysAllowChange(false)
+            assertFalse(session.settings.settings.value.braveSearch.alwaysAllow)
+            app.engine.enqueueReply(
+                listOf("<tool_call>\n<function=brave_search>\n<parameter=query>\nprompts again after toggle off\n</parameter>\n</function>\n</tool_call>"),
+            )
+            app.engine.enqueueReply(listOf("Declined after toggle off."))
+            session.chat.send(chatId, "Search after turning Always allow off.")
+            runCurrent()
+            assertEquals("prompts again after toggle off", checkNotNull(chatVm.state.value.braveSearchRequest).query)
+            chatVm.denyBraveSearch()
+            runCurrent()
+            session.close()
         } finally {
             Dispatchers.resetMain()
         }

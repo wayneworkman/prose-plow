@@ -83,11 +83,14 @@ built and is kept apart from everything else.
   fails when name and code disagree.
 - **APP-02** The app holds conversations with small language models that run on the device's
   own processor. By default it opens no network connection at all; only when the user turns on the
-  Wikipedia tool for a model (MSET-23) does the app send that model's Wikipedia lookups to the
+  Wikipedia tool for a model (MSET-23; and, while locked, turns on "Allow while locked" in
+  MSET-24) does the app send that model's Wikipedia lookups to the
   configured MediaWiki endpoint (`https://en.wikipedia.org` by default, MSET-24), only when the user
-  turns on Brave Search for a model (MSET-23, MSET-25) and approves a search query (or taps
+  turns on Brave Search for a model (MSET-23, MSET-25) and approves a search query (or turns on
+  "Always allow", turns on "Allow while locked" for armed timers and recurring schedules, or taps
   "Test API key") does the app contact `https://api.search.brave.com/res/v1/web/search`, only when
-  the user turns on Web fetch for a model (MSET-23, MSET-26) does the app fetch web pages from
+  the user turns on Web fetch for a model (MSET-23, MSET-26; and, while locked, turns on
+  "Allow while locked") does the app fetch web pages from
   allowed domains (for exact URLs with trusted provenance) or addresses the user approves, or fetch a
   server TLS certificate when explicitly asked in Trusted certificates (STORE-35, NOT-01, BUILD-01).
 - **APP-03** The models are part of the installed app. Which of them an installation offers is
@@ -106,7 +109,8 @@ built and is kept apart from everything else.
   - Unlocked: the chat screen, which is the home screen and carries the list of chats as a
     drawer; Schedules & Timers (MSET-27); the Markdown files workspace (STORE-34); Settings; the
     Wikipedia settings page
-    (MSET-24); Trusted certificates (STORE-35); the Brave Search settings page (MSET-25); the Web
+    (MSET-24); Trusted certificates (STORE-35); the Brave Search settings page and its Search
+    history page (MSET-25); the Web
     fetch settings page and its Allowed domains page (MSET-26); Permissions (SECSET-17); Share app
     over USB (SECSET-19); a page for
     each model; About; the third-party notices; the terms that were agreed to (TERMS-16).
@@ -142,13 +146,15 @@ built and is kept apart from everything else.
   unsaved changes), steps up to the parent folder when inside a subfolder, and returns to the
   screen before when at the root of the vault. On Schedules & Timers, Settings, the Wikipedia
   settings page, Trusted
-  certificates, the Brave Search settings page, the Web fetch settings page, Allowed domains,
+  certificates, the Brave Search settings page, Search history, the Web fetch settings page,
+  Allowed domains,
   Permissions, Share app over USB, a model's page, About, the notices and the terms
   that were agreed to it returns to the screen before (for example, from Schedules & Timers opened
   from the drawer or chat menu to the chat screen, from Schedules & Timers opened from a model's
   page back to that model's page, from Share app over USB back to Settings or About, from Trusted
   certificates to
-  Wikipedia, from Allowed domains to Web fetch, and from Wikipedia, Brave Search, Web fetch or
+  Wikipedia, from Search history to Brave Search, from Allowed domains to Web fetch, and from
+  Wikipedia, Brave Search, Web fetch or
   Permissions to Settings). In the terms flow it does what
   TERMS-08 says. On the chat screen with the drawer closed it leaves the app, as the platform
   defines that.
@@ -1101,6 +1107,7 @@ tests `security/AppLockTest.kt`, `security/AppFilesTest.kt`, `security/LockManag
 `core/.../core/tools/MarkdownTools.kt`, `core/.../core/tools/MarkdownTar.kt`,
 `core/.../core/tools/TimerTools.kt`, `core/.../core/tools/ScheduleTools.kt`,
 `core/.../core/wikipedia/TrustedCertificates.kt`, `core/.../core/brave/BraveSearchTools.kt`,
+`core/.../core/brave/BraveSearchHistory.kt`,
 `chat/ChatController.kt` (`keepsSavedMemory`), `app/src/main/res/xml/data_extraction_rules.xml`;
 tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFilesViewModelTest.kt`,
 `timers/SchedulesTimersViewModelTest.kt`,
@@ -1122,12 +1129,12 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
   | `trusted-certs.enc` | User-trusted TLS leaf certificates pinned strictly to `host:port` (STORE-35) | Encrypted, purpose `trusted-certs` |
   | `brave-key.enc` | The user's Brave Search API subscription token as raw UTF-8 bytes, read into a zeroed buffer only while building an outgoing `X-Subscription-Token` header (STORE-36, MSET-25) | Encrypted, purpose `brave-key` |
   | `timers.enc` | The canonical list of armed countdown wakeup timers: id, optional label, wakeup prompt, model id, target chat id or `"new"`, locked-context mode, fire timestamp and unattended chain depth (STORE-37, MSET-27) | Encrypted, purpose `timers` |
-  | `schedules.enc` | The canonical list of recurring background prompt schedules: id, optional label, cadence (`daily`, `weekly`, `every_n_hours` or `cron`), scheduled prompt, model id, target chat id or `"new"`, locked-context mode, enabled flag, per-schedule locked Wikipedia flag and next fire timestamp (STORE-38, MSET-27) | Encrypted, purpose `schedules` |
+  | `schedules.enc` | The canonical list of recurring background prompt schedules: id, optional label, cadence (`daily`, `weekly`, `every_n_hours` or `cron`), scheduled prompt, model id, target chat id or `"new"`, locked-context mode, enabled flag and next fire timestamp (STORE-38, MSET-27) | Encrypted, purpose `schedules` |
   | `inbox-priv.enc` | The PKCS#8 private key bytes of the NIST P-256 (`secp256r1`) wakeup drop-box keypair, decrypted into a zeroed buffer only while ingesting `pending-inbox/*.enc` on unlock (KEY-10, STORE-37) | Encrypted, purpose `inbox-priv` |
-  | `armed-jobs/<jobId>.enc` | One armed countdown timer's or enabled recurring schedule's staged locked-run bundle (wakeup prompt, model parameters, locked tool flags, optional staged Wikipedia endpoint/pinned leaf certificates when opted in on a recurring schedule, and optional recent turns of the target chat): deleted immediately when a one-shot timer fires or is cancelled, and retained across firings while a recurring schedule stays enabled until paused, deleted or reset (KEY-10, STORE-37, STORE-38, BG-17) | Encrypted under scoped per-job Keystore AES-256-GCM key `proseplow.job.<jobId>` (FMT-23) |
+  | `armed-jobs/<jobId>.enc` | One armed countdown timer's or enabled recurring schedule's staged locked-run bundle (wakeup prompt, model parameters, locked tool flags, optional staged Wikipedia endpoint/pinned leaf certificates, Brave Search API key bytes/preferences and Web fetch preferences/pinned leaf certificates when allowed while locked in each tool's settings, and optional recent turns of the target chat): deleted immediately when a one-shot timer fires or is cancelled, and retained across firings while a recurring schedule stays enabled until paused, deleted or reset (KEY-10, STORE-37, STORE-38, BG-17, DEC-73) | Encrypted under scoped per-job Keystore AES-256-GCM key `proseplow.job.<jobId>` (FMT-23) |
   | `armed-jobs/schedule.json` | Minimal alarm index (`jobId`, `kind`, `fireAtWallMillis`, `createdAtWallMillis`, plus non-secret `recurrence` cadence fields for recurring schedules) used to advance recurring fire times and re-register surviving alarms across reboots, locked multi-day runs and clock/time-zone changes without exposing prompts, labels, chat titles or model names (STORE-37, STORE-38, BG-17, FMT-23) | Plain JSON without a secret or user text |
   | `pending-inbox/<id>.enc` | One finished countdown or recurring scheduled wakeup turn written while locked, padded to an exact positive multiple of 16 KiB (`16,384` bytes), ingested into `sessions/` or `pinned-sessions/` and deleted at next unlock (KEY-10, STORE-37, STORE-38, FMT-23) | `"PPI"` v1 envelope sealed with ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM against `inboxPublicKey` |
-  | `settings.enc` | The settings: the system prompt of each model; the tools turned on for each model, the global Wikipedia MediaWiki endpoint, the optional Wikipedia contact email and its history, the non-secret Brave Search defaults (default result count, SafeSearch, freshness), and the Web fetch preferences (`allowedDomains`, `allowAllDomains`, `blockPrivateAddresses`; MSET-23 to MSET-27); the temperature, the longest reply and the size chosen for the context of each model (MSET-22); whether the question about notifications has been asked, whether optional notifications, microphone voice input or exact alarms are blocked in-app, and the last-used timestamps of audited permissions (SECSET-17); and how long unpinned and pinned chats are kept (SECSET-13, SECSET-16) | Encrypted, purpose `settings` |
+  | `settings.enc` | The settings: the system prompt of each model; the tools turned on for each model, the global Wikipedia MediaWiki endpoint, `"Allow while locked"` for Wikipedia, the optional Wikipedia contact email and its history, the non-secret Brave Search preferences (default result count, SafeSearch, freshness, `"Always allow"`, `"Allow while locked"`), and the Web fetch preferences (`allowedDomains`, `allowAllDomains`, `blockPrivateAddresses`, `"Allow while locked"`; MSET-23 to MSET-27); the temperature, the longest reply and the size chosen for the context of each model (MSET-22); whether the question about notifications has been asked, whether optional notifications, microphone voice input or exact alarms are blocked in-app, and the last-used timestamps of audited permissions (SECSET-17); and how long unpinned and pinned chats are kept (SECSET-13, SECSET-16) | Encrypted, purpose `settings` |
   | `kept/*.enc` | Exact copies of files that could not be read completely, made before they were replaced (STORE-09) | Encrypted, as the original was |
   | `model-memory/<chat id>.enc` | The model's saved memory of one conversation, at most one such file (STORE-24), written as STORE-28 describes. The file's last-modified time is the date of the oldest message it was made from | A sealed stream (FMT-21) for the purpose `model-memory:<chat id>`, with the store's header (FMT-22) |
   | `security/lock.json` | The lock configuration (FMT-06), including the NIST P-256 `inboxPublicKey` (KEY-10), readable copies of how long unpinned and pinned chats are kept (SECSET-13, SECSET-16) and of SECSET-15, the trusted time (CHAT-24), and the version of the terms that were accepted with the date and time they were (TERMS-12) | Plain JSON without a secret in the clear |
@@ -1590,10 +1597,21 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
   - **Per-job staged bundle (`armed-jobs/<jobId>.enc`) and minimal schedule index
     (`armed-jobs/schedule.json`):** arming a timer generates `proseplow.job.<jobId>` in `KeyVault`,
     seals an `ArmedJobBundle` (wakeup prompt, model id, system prompt, temperature, longest reply,
-    context limit, offline `calculator` and `timers` tool flags, `unattendedDepth`, target chat id
+    context limit, offline `calculator` and `timers` tool flags, optional locked network tool
+    configurations whenever the model supports tools, has that tool turned on and `"Allow while
+    locked"` is turned on in that tool's settings — `wikipediaEnabled`, `wikipediaEndpointUrl` and
+    matching `host:port` `wikipediaPinnedCertDersBase64` for Wikipedia in MSET-24;
+    `braveSearchEnabled`, a temporary `ByteArray` copy of `brave-key.enc` wiped from RAM immediately
+    after sealing via `ArmedJobBundle.wipeSecrets()`, and `bravePreferences` with `alwaysAllow =
+    true` for Brave Search in MSET-25; and `webFetchEnabled`, `webFetchPreferences` and
+    policy-permitted `webFetchPinnedCerts` for Web fetch in MSET-26; never `wikipediaEmail` or `.md`
+    vault access —
+    `unattendedDepth`, target chat id
     or `"new"`, `LockedContextMode`, and — when `LockedContextMode.RECENT_CONTEXT` is chosen for an
     existing chat — the recent context-fitting turns of that chat, refreshed again when the session
-    locks in LOCK-17 step 6; under `LockedContextMode.STANDALONE` no prior chat turns are staged)
+    locks in LOCK-17 step 6 and live whenever `settings.enc`, `trusted-certs.enc` or
+    `brave-key.enc` changes while unlocked, DEC-73; under `LockedContextMode.STANDALONE` no prior
+    chat turns are staged)
     atomically into `armed-jobs/<jobId>.enc`, and records only `jobId`, `kind = "timer"`,
     `fireAtWallMillis` and `createdAtWallMillis` in `armed-jobs/schedule.json` so alarms can be
     re-registered after a device restart without any prompt, chat title or model name in the clear.
@@ -1628,19 +1646,27 @@ tests in `app/src/test/java/us/theworkmans/proseplow/data/`, `files/MarkdownFile
     stored encrypted under the data key in `schedules.enc` (purpose `schedules`, FMT-02, FMT-08).
     When the last schedule is deleted, `schedules.enc` is removed
     (keeping any unread damaged copy in `kept/schedules.<digest>.enc`, STORE-09).
-  - **Per-schedule staging (`armed-jobs/<scheduleId>.enc`), target-chat purge and locked Wikipedia
-    opt-in:** each *enabled* recurring schedule stages an `ArmedJobBundle` under
+  - **Per-schedule staging (`armed-jobs/<scheduleId>.enc`), target-chat purge and live locked-tool
+    re-staging:** each *enabled* recurring schedule stages an `ArmedJobBundle` under
     `proseplow.job.<scheduleId>` alongside a `kind = "schedule"` entry in
     `armed-jobs/schedule.json` carrying only `jobId`, `kind`, `fireAtWallMillis`,
     `createdAtWallMillis` and the non-secret polymorphic `recurrence` cadence object
     (`{"type": "daily", "hour": <h>, "minute": <m>}`,
     `{"type": "weekly", "daysIso": [...], "hour": <h>, "minute": <m>}`,
     `{"type": "every_n_hours", "intervalHours": <h>, "anchorMinute": <m>}`, or
-    `{"type": "cron", "expression": "<expr>"}`). When "Allow Wikipedia while locked" is turned on
-    for a schedule (off by default, MSET-27), the bundle also stages `wikipediaEnabled = true`, the
-    active `wikipediaEndpointUrl` and any `host:port`-matching DER certificates in
-    `wikipediaPinnedCertDersBase64` from `trusted-certs.enc` (never `wikipediaEmail`,
-    `brave-key.enc` or `.md` vault access). Whenever an existing target chat is deleted or expires
+    `{"type": "cron", "expression": "<expr>"}`). Using the same unified staging rules as countdown
+    timers (STORE-37, DEC-73), the bundle stages locked Wikipedia (`wikipediaEnabled`,
+    `wikipediaEndpointUrl`, matching `host:port` `wikipediaPinnedCertDersBase64`), Brave Search
+    (`braveSearchEnabled`, `braveApiKeyBytes` wiped from RAM immediately after sealing via
+    `wipeSecrets()`, `bravePreferences`) and Web fetch (`webFetchEnabled`, `webFetchPreferences`,
+    policy-permitted `webFetchPinnedCerts`) only when the schedule's model supports tools, has that
+    tool turned on,
+    and `"Allow while locked"` is turned on in that tool's settings (MSET-24 to MSET-26; never
+    `wikipediaEmail` or `.md` vault access). Whenever `settings.enc`, `trusted-certs.enc` or
+    `brave-key.enc` changes while unlocked, `AppSession` immediately re-stages all armed timers and
+    enabled recurring schedules so turning `"Allow while locked"` off or clearing the Brave API key
+    purges staged endpoints, allowed domains and API key bytes from `armed-jobs/*.enc` on disk even
+    before lock. Whenever an existing target chat is deleted or expires
     while unlocked (`onChatRemoved` or unlock reconciliation), any schedule targeting that chat is
     immediately detached to `"new"` (`createsNewChat = true`, `contextMode = STANDALONE`) and its
     staged `armed-jobs/<scheduleId>.enc` bundle is refreshed at once so deleted chat turns never
@@ -1828,13 +1854,16 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   en.wikipedia.org." under the default endpoint or "{model} answers on this phone. Wikipedia is on
   for this model: lookups it makes are sent to {endpoint}." under a custom endpoint (MSET-24); when
   Brave Search alone is on, "{model} answers on this phone. Brave Search is on for this model:
-  search queries you approve are sent to api.search.brave.com." (MSET-25); when Web fetch alone is
+  search queries you approve (or all queries when Always allow is on) are sent to
+  api.search.brave.com." (MSET-25); when Web fetch alone is
   on, "{model} answers on this phone. Web fetch is on for this model: web pages it fetches go to
   allowed domains or addresses you approve." (MSET-26); when Wikipedia and Brave Search are on,
   "{model} answers on this phone. Wikipedia and Brave Search are on for this model: Wikipedia
-  lookups go to en.wikipedia.org, and search queries you approve go to api.search.brave.com." under
+  lookups go to en.wikipedia.org, and search queries you approve (or all queries when Always allow
+  is on) go to api.search.brave.com." under
   the default Wikipedia endpoint or "{model} answers on this phone. Wikipedia and Brave Search are
-  on for this model: Wikipedia lookups go to {endpoint}, and search queries you approve go to
+  on for this model: Wikipedia lookups go to {endpoint}, and search queries you approve (or all
+  queries when Always allow is on) go to
   api.search.brave.com." under a custom Wikipedia endpoint; when Wikipedia and Web fetch are on,
   "{model} answers on this phone. Wikipedia and Web fetch are on for this model: Wikipedia lookups
   go to en.wikipedia.org, and fetched web pages go to allowed domains or addresses you approve."
@@ -1842,13 +1871,16 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   are on for this model: Wikipedia lookups go to {endpoint}, and fetched web pages go to allowed
   domains or addresses you approve." under a custom Wikipedia endpoint; when Brave Search and Web
   fetch are on, "{model} answers on this phone. Brave Search and Web fetch are on for this model:
-  search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains
+  search queries you approve (or all queries when Always allow is on) go to api.search.brave.com,
+  and fetched web pages go to allowed domains
   or addresses you approve."; or when all three are on, "{model} answers on this phone. Wikipedia,
   Brave Search and Web fetch are on for this model: Wikipedia lookups go to en.wikipedia.org, search
-  queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains or
+  queries you approve (or all queries when Always allow is on) go to api.search.brave.com, and
+  fetched web pages go to allowed domains or
   addresses you approve." under the default Wikipedia endpoint or "{model} answers on this phone.
   Wikipedia, Brave Search and Web fetch are on for this model: Wikipedia lookups go to {endpoint},
-  search queries you approve go to api.search.brave.com, and fetched web pages go to allowed domains
+  search queries you approve (or all queries when Always allow is on) go to api.search.brave.com,
+  and fetched web pages go to allowed domains
   or addresses you approve." under a custom Wikipedia endpoint — followed by
   the one-sentence
   description of the model (MODEL-01). When the chat's model cannot answer (it is not in this
@@ -2149,11 +2181,15 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   spaces, strips control and Unicode format characters, rejects blank queries or queries longer than
   120 characters, verifies that an API key is saved in `brave-key.enc` (returning an actionable
   error `TOOL` result without prompting or contacting the network when none is saved), and — unless
+  persistent "Always allow" is turned on in `settings.enc` (MSET-25) or
   "Allow all this session" is already active in memory for the current unlocked session — pauses to
   show a confirmation dialog titled "Allow web search?" reading "The model wants to send this search
   query to api.search.brave.com with your Brave Search API key:" above the selectable monospace
-  `<= 120`-character query string, with buttons "Allow once", "Allow all this session" and "Deny"
-  ("Allow all this session" lives in memory only on the current `AppSession` and resets whenever the
+  `<= 120`-character query string, with buttons "Always allow", "Allow all this session",
+  "Allow once" and "Deny"
+  ("Always allow" stores `braveSearch.alwaysAllow = true` urgently in `settings.enc` and skips
+  confirmation on subsequent searches until turned off in Settings -> Tools -> Brave Search;
+  "Allow all this session" lives in memory only on the current `AppSession` and resets whenever the
   app locks; if the session has entered background lease mode behind the lock where no dialog can be
   shown, LEASE-02, an unapproved search fails closed immediately as denied without blocking the
   lease; DEC-64). Approved queries are sent over HTTPS to
@@ -2836,7 +2872,8 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     or disk access (MSG-24, DEC-63).
   - "Brave Search", with the line "Lets this model search the web through Brave Search
     (api.search.brave.com). Off by default. Needs an API key in Settings -> Tools -> Brave Search,
-    and asks before sending each search query." Enables `brave_search` against
+    and asks before sending each search query unless Always allow is turned on." Enables
+    `brave_search` against
     `https://api.search.brave.com/res/v1/web/search` (MSG-24, MSET-25, STORE-36, DEC-64).
   - "Web fetch", with the line "Lets this model fetch web pages and read extracted text, numbered
     links and page search results. Off by default. Unlisted domains and model-written URLs ask for
@@ -2912,15 +2949,20 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     "{n} trusted certificate · inspect or manage HTTPS certificates" for one, or
     "{n} trusted certificates · inspect or manage HTTPS certificates" for several, opening the
     Trusted certificates panel (STORE-35; Back returns to Wikipedia).
+  - A switch "Allow while locked" (off by default, stored in `settings.enc`, FMT-08, DEC-73), with
+    the line "Lets countdown timers and recurring schedules for models with Wikipedia turned on
+    search and read the configured Wikipedia endpoint while the app is locked. Off by default."
   - Under the heading "Models", one per-model Wikipedia switch for each offered model that supports
     tools (titled with the model's name and carrying the same supporting line, urgent storage,
     optional "Wikipedia contact email" prompt on `en.wikipedia.org` and STORE-27 saved model-memory
     invalidation as MSET-23, so toggling on either screen stays in step), or
     "No model in this build uses tools." when the build offers no tool-capable model.
-- **MSET-25** Dedicated Brave Search settings panel under Settings -> Tools
+- **MSET-25** Dedicated Brave Search settings panel and Search history sub-panel under
+  Settings -> Tools
   (`settings/BraveSearchSettings.kt`, `settings/SettingsScreen.kt`,
   `settings/SettingsViewModel.kt`, `data/BraveApiKeyStore.kt`,
-  `network/BraveSearchHttpClient.kt`, `core/.../core/brave/BraveSearchTools.kt`).
+  `network/BraveSearchHttpClient.kt`, `core/.../core/brave/BraveSearchTools.kt`,
+  `core/.../core/brave/BraveSearchHistory.kt`).
   - **Summary row in Settings:** under the heading "Tools" on the main Settings screen (directly
     below "Wikipedia", MSET-24) stands a row titled "Brave Search" (click label
     "open Brave Search settings") that opens the dedicated Brave Search settings page. Its summary
@@ -2929,8 +2971,9 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     (where `{status}` is "off", "on for {n} model", or "on for {n} models").
   - **Brave Search settings page:** titled "Brave Search" with a back button described as "Back",
     beginning with "Used by every model that has Brave Search turned on. Search queries are
-    single-line, at most 120 characters, and sent over HTTPS to api.search.brave.com only after you
-    approve them." If `brave-key.enc` could not be read at unlock (STORE-36), a notice card titled
+    single-line, at most 120 characters, and sent over HTTPS to api.search.brave.com after you
+    approve them or when Always allow is turned on." If `brave-key.enc` could not be read at unlock
+    (STORE-36), a notice card titled
     "Brave Search API key could not be read" says "The stored API key could not be read, so no key
     is active. The old file has been kept." until dismissed with "OK".
   - **API key management and live test:** a status line shows "API key saved" or
@@ -2955,13 +2998,44 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     "API key check: connected ({n} results returned)." otherwise; on failure (HTTP 401/403 invalid
     subscription token, HTTP 429 rate limit, or network error, never echoing the token) it shows
     red "API key check failed: {detail}".
-  - **Search preferences:** three dropdown selectors stored in `settings.enc` (FMT-08):
+  - **Search preferences, Always allow and Allow while locked:** three dropdown selectors and two
+    switches stored in `settings.enc` (FMT-08):
     - "Default result count" ("3 results", "5 results" by default, or "10 results"), with
       "Number of results requested when a model does not specify count.";
     - "SafeSearch" ("Off", "Moderate" by default, or "Strict"), with
       "Filtering level sent to Brave Search with every query.";
     - "Default freshness" ("Any time" by default, "Past 24 hours", "Past week", "Past month", or
-      "Past year"), with "Time range used when a model does not specify freshness."
+      "Past year"), with "Time range used when a model does not specify freshness.";
+    - a switch "Always allow" (off by default, also turned on when the user chooses "Always allow"
+      on the outgoing confirmation dialog, MSG-24), with the warning
+      "Warning: allows models with Brave Search turned on to send single-line search queries (up to
+      120 characters) to api.search.brave.com without asking each time. Untrusted text in a web page
+      or file could instruct the model to include conversation text in a search query. Leave off
+      unless you accept this risk.";
+    - a switch "Allow while locked" (off by default, DEC-73), with the line
+      "Lets countdown timers and recurring schedules for models with Brave Search turned on search
+      the web while the app is locked, without a confirmation prompt, by staging your saved API key
+      under each armed job's hardware key. Off by default.";
+    - a row titled "Search history" (click label "open search history"), reading
+      "View Brave searches from your current chats, with dates, times and models", opening the
+      Search history sub-panel (Back returns to Brave Search).
+  - **Search history sub-panel:** titled "Search history" with a back button described as "Back",
+    beginning with
+    "Read directly from your current chats and never stored separately. Deleting a chat, editing or
+    regenerating an earlier turn, or automatic chat expiry removes its searches from here as well."
+    Rather than maintaining a separate log file or writing history into `settings.enc`,
+    `BraveSearchHistoryViewModel` extracts executed `brave_search` calls directly from in-memory and
+    unloaded encrypted conversations (`sessions/*.enc` and `pinned-sessions/*.enc`, skipping any
+    chat already expired under SECSET-13 or SECSET-16, and ignoring pre-network rejections for
+    invalid arguments, a missing API key or a declined query). While unloaded encrypted chats are
+    being read, a progress bar and polite live-region line show
+    "Reading search history from chats…"; when no executed searches exist in current chats, the page
+    shows "No Brave searches in your current chats." Otherwise entries appear newest-first, each
+    showing the selectable monospace query string, "{dateTime} · {model}" (using the stamped
+    `modelId` of the assistant step that issued the search, so mid-chat model switches keep exact
+    per-search attribution), and "{outcome} · Chat: {chatTitle}" (where `{outcome}` is "{n} result"
+    for one, "{n} results" otherwise, or "Search failed" in the error colour when the network or API
+    request failed, and `{chatTitle}` falls back to "Untitled chat" when empty).
   - **Per-model switches:** under the heading "Models", one per-model Brave Search switch for each
     offered model that supports tools (titled with the model's name and carrying the same
     supporting line, urgent storage and STORE-27 saved model-memory invalidation as MSET-23, so
@@ -2989,6 +3063,10 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     - a row titled "Allowed domains" (click label "open allowed domains"), showing
       "All domains allowed", "No allowed domains", "{n} allowed domain" or "{n} allowed domains",
       opening the Allowed domains sub-panel (Back returns to Web fetch);
+    - a switch "Allow while locked" (off by default, stored in `settings.enc`, FMT-08, DEC-73), with
+      the line "Lets countdown timers and recurring schedules for models with Web fetch turned on
+      fetch web pages while the app is locked for URLs permitted without a prompt (trusted links on
+      Allowed domains, or any address when Allow all domains is on). Off by default.";
     - under the heading "Models", one per-model Web fetch switch for each offered model that
       supports tools (titled with the model's name and carrying the same supporting line, urgent
       storage and STORE-27 saved model-memory invalidation as MSET-23, so toggling on either screen
@@ -3022,11 +3100,12 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   - **Header, two-tab selector and exact-alarm notice:** titled "Schedules & Timers" with a back
     button described as "Back" and a top tab row with two tabs, "Timers" and "Schedules". The
     "Timers" tab begins with "Countdown timers wake a model in the background when their time is up
-    and post a fixed generic notification when the answer is ready. While locked, network tools and
-    Markdown files stay off.", while the "Schedules" tab begins with
+    and post a fixed generic notification when the answer is ready. While locked, Markdown files
+    stay off, and network tools run only when allowed while locked in their settings.", while the
+    "Schedules" tab begins with
     "Recurring schedules wake a model in the background on a repeating schedule and post a fixed
-    generic notification when the answer is ready. While locked, Markdown files, Brave Search and
-    Web fetch stay off, and Wikipedia stays off unless allowed for a schedule." On Android 12 and
+    generic notification when the answer is ready. While locked, Markdown files stay off, and
+    network tools run only when allowed while locked in their settings." On Android 12 and
     later (API 31+), whenever exact alarms are not
     currently active (`!AlarmManager.canScheduleExactAlarms()` or blocked in-app via Permissions,
     SECSET-17; refreshed on `ON_RESUME`), a banner card titled "Exact alarm access is off" says
@@ -3108,11 +3187,6 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     - the "Model" and "Conversation" dropdowns ("New chat" or any stored readable chat) and, when an
       existing chat is selected, the "Locked context" radio group ("Include recent chat context" by
       default, or "Standalone prompt only");
-    - whenever the selected model supports tools, a per-schedule switch titled
-      "Allow Wikipedia while locked" (off by default; cleared automatically if switched to a
-      non-tool model), with the line
-      "Lets locked runs of this schedule search and read the configured Wikipedia endpoint. Off by
-      default; Markdown files, Brave Search and Web fetch stay off while locked.";
     - the button "Save schedule" (plus "Cancel edit" while editing an existing schedule), which
       persists the schedule to `schedules.enc`, stages or refreshes `armed-jobs/<scheduleId>.enc`
       and its alarm when enabled, resets the form, and announces "Schedule saved."
@@ -3122,8 +3196,7 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
     ("Daily at {time}", "Weekly on {days} at {time}", "Every {n} hour (at :{minute})" for 1 hour or
     "Every {n} hours (at :{minute})" for 2 to 168 hours, or "Cron: {expression}"), its status line
     ("Next run: {time}" when enabled, or "Paused" when disabled), its target summary
-    ("{model} · New chat" or "{model} · {chat}"), an optional badge
-    "Wikipedia allowed while locked" when opted in, its prompt snippet, an enable/pause switch
+    ("{model} · New chat" or "{model} · {chat}"), its prompt snippet, an enable/pause switch
     (spoken description "Pause schedule {name}" when enabled or "Enable schedule {name}" when
     paused, announcing "Schedule paused." or "Schedule enabled." and immediately destroying or
     re-creating `proseplow.job.<scheduleId>`, `armed-jobs/<scheduleId>.enc` and the OS alarm), an
@@ -3761,7 +3834,8 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
   Android 12 and later (falling back cleanly to inexact `AlarmManager.setAndAllowWhileIdle` alarms
   whenever unavailable or blocked in Permissions, BG-17, SECSET-17, DEC-69), `INTERNET` solely for
   MediaWiki API GET requests to the configured
-  Wikipedia endpoint while a model's Wikipedia tool is switched on, approved Brave Search queries,
+  Wikipedia endpoint while a model's Wikipedia tool is switched on, approved or allowed Brave Search
+  queries,
   allowed or approved Web fetch pages and user-initiated TLS certificate inspection in Settings
   (MSET-23 to MSET-26, STORE-35, BUILD-01), `ACCESS_LOCAL_NETWORK` (a runtime permission on Android
   17, off until requested when the user configures or inspects a local-network MediaWiki,
@@ -3905,14 +3979,24 @@ tests `chat/ChatControllerTest.kt`, `chat/ChatViewModelTest.kt`, `chat/AiNoticeT
       posts `"Your answer is ready."` when the app is not in front (BG-06).
     - If the app is locked, `WakeupRunner` loads the job's bundled model if needed and runs
       generation under a hard **10-minute wall-clock timeout** with `.md` vault tools (`Markdown
-      files`), `Brave Search`, `Web fetch` and `Recurring schedules` forced **off**, and `Wikipedia`
-      forced **off** unless the job is a recurring schedule on which the user explicitly enabled
-      "Allow Wikipedia while locked" (MSET-27, in which case only `wiki_search`, `wiki_read` and
-      `wiki_grep` against the staged MediaWiki endpoint and pinned leaf certificates may run, never
-      `save_article_to_local_storage`), alongside offline `Calculator` and bounded `Timers` if
-      enabled on that job (`MAX_UNATTENDED_CHAIN = 3`). When the turn finishes (or stops at the
-      10-minute limit), `WakeupRunner` resolves any verified Wikipedia sources, seals the
-      16 KiB-padded result into `pending-inbox/<id>.enc` using `inboxPublicKey` from `lock.json`
+      files`) and `Recurring schedules` forced **off**, and all three network tools (`Wikipedia`,
+      `Brave Search` and `Web fetch`) forced **off** by default unless staged as allowed while
+      locked for that job (that is, the job's model supports tools, has that tool turned on, and
+      "Allow while locked" is turned on in that tool's settings, MSET-24 to MSET-26, DEC-73:
+      `wiki_search`, `wiki_read` and `wiki_grep` against the staged MediaWiki endpoint and matching
+      `host:port` pinned leaf certificates, never `save_article_to_local_storage`; `brave_search`
+      using a per-call zeroed copy of the staged API key bytes with confirmation failing closed to
+      `Deny` if not pre-authorised; and `web_fetch`, `web_read` and `web_grep` against staged
+      `WebFetchPreferences` and pinned leaf certificates, deriving trusted URL provenance from
+      staged `USER` messages, the wakeup prompt, verified Brave Search hits and `[Anchor][N]` page
+      links and failing closed with `Deny` on any unlisted domain, unlisted cross-host redirect or
+      model-constructed URL when `Allow all domains` is off), alongside offline `Calculator` and
+      bounded `Timers` if enabled on that job (`MAX_UNATTENDED_CHAIN = 3`, with any chained
+      `timer_set` wakeup inheriting the parent job's staged locked tool permissions and wiping its
+      temporary child key buffer immediately after sealing). When the turn finishes (or stops at the
+      10-minute limit), `WakeupRunner` resolves any verified Wikipedia, Brave Search and Web fetch
+      sources, clears all per-run tool caches and zeroes staged API key bytes in `finally`, seals
+      the 16 KiB-padded result into `pending-inbox/<id>.enc` using `inboxPublicKey` from `lock.json`
       (or delivers directly if the user unlocked while the wakeup was running), calls
       `engine.forget()` to wipe native KV, recurrent and token buffers (NAT-13), posts
       `"Your answer is ready."` if the turn produced non-failed output while off screen (BG-06,
@@ -4802,7 +4886,8 @@ tests `settings/ThirdPartyNoticesTextTest.kt`, `ThirdPartyNoticesTest.kt`.
     domains and any saved Brave Search API key are stored encrypted on the device; nothing leaves
     the phone unless Wikipedia is turned on for a model (sending lookups to the configured
     Wikipedia endpoint, en.wikipedia.org by default), Brave Search is turned on for a model
-    (sending only search queries you approve to api.search.brave.com), or Web fetch is turned on
+    (sending search queries you approve, or all queries when Always allow is on, to
+    api.search.brave.com), or Web fetch is turned on
     for a model (fetching web pages from allowed domains or addresses you approve).";
   - the outlined button "Share app over USB" (SECSET-19);
   - the heading "Models in this build", and for each model the build offers: its name, its
@@ -4904,7 +4989,7 @@ tests `settings/ThirdPartyNoticesTextTest.kt`, `ThirdPartyNoticesTest.kt`.
 - **A11Y-04** The line "This app uses AI, and AI can make mistakes." is never announced by
   itself, only when the user moves to it (CHAT-20).
 - **A11Y-05** The titles of Schedules & Timers, Settings, Wikipedia, Trusted certificates, Brave
-  Search, Web fetch,
+  Search, Search history, Web fetch,
   Allowed domains, Permissions, Share app over USB and a model's
   page, the headings of the groups in Schedules & Timers ("New timer", "New schedule",
   "Edit schedule", "Locked context", "Active timers", "Saved schedules", "Model tool access"),
@@ -4920,7 +5005,8 @@ tests `settings/ThirdPartyNoticesTextTest.kt`, `ThirdPartyNoticesTest.kt`.
 - **A11Y-06** A row that is one action is read as one thing with what a tap does: a model's row
   in Settings ("open its settings"), the "Wikipedia" row under Tools in Settings
   ("open Wikipedia settings"), the "Brave Search" row under Tools in Settings
-  ("open Brave Search settings"), the "Web fetch" row under Tools in Settings
+  ("open Brave Search settings"), the "Search history" row in Brave Search
+  ("open search history"), the "Web fetch" row under Tools in Settings
   ("open Web fetch settings"), the "Allowed domains" row in Web fetch
   ("open allowed domains"), the "Permissions" row under Security in Settings
   ("open Permissions settings"), the model card row and each verified source row
@@ -4967,7 +5053,8 @@ its own means for each of them.
   the configured MediaWiki endpoint (`https://en.wikipedia.org` by default, MSET-24, supplementing
   system CAs only with leaf certificates explicitly pinned for `host:port` inside the app's
   encrypted store, STORE-35), `BraveSearchHttpClient` confines web search requests strictly to
-  `https://api.search.brave.com/res/v1/web/search` over HTTPS with system CAs only (MSET-25), and
+  `https://api.search.brave.com/res/v1/web/search` over HTTPS with system CAs only for user-approved
+  or "Always allow"-permitted queries and API-key checks (MSET-25), and
   `WebFetchHttpClient` confines general web page fetches to `Allowed domains` + URL provenance or
   user-approved URLs with SSRF private/local address blocking by default (MSET-26, trusting system
   CAs plus `host:port` pins from STORE-35). The
@@ -5291,8 +5378,9 @@ This section is exact where the others describe. Each item carries one of three 
     `{"type": "weekly", "daysIso": [...], "hour": <h>, "minute": <m>}`,
     `{"type": "every_n_hours", "intervalHours": <h>, "anchorMinute": <m>}`, or
     `{"type": "cron", "expression": "<expr>"}`), `enabled`, `modelId`, `targetChatId`,
-    `createsNewChat`, `ownerChatId`, `contextMode`, `allowLockedWikipedia`, `createdAtWallMillis`
-    and `nextFireAtWallMillis`; when `schedules` is empty,
+    `createsNewChat`, `ownerChatId`, `contextMode`, `createdAtWallMillis`
+    and `nextFireAtWallMillis` (legacy `allowLockedWikipedia` keys in older files are ignored on
+    read); when `schedules` is empty,
     `schedules.enc` is deleted. `inbox-priv.enc` holds the binary keypair record
     `"PK" | 0x01 | spkiLen (2 big-endian bytes) | X.509 SPKI | PKCS#8 DER` of the NIST P-256
     keypair sealed directly under purpose `inbox-priv` without JSON wrapping so it can be
@@ -5305,16 +5393,23 @@ This section is exact where the others describe. Each item carries one of three 
     `timers` and `schedules`, each
     omitted when false, MSET-23), the optional string
     `wikipediaEndpoint` (written only when not the default `https://en.wikipedia.org`, MSET-24),
+    the optional boolean `wikipediaAllowWhileLocked` (written only when `true`, failing closed to
+    `false` on damaged non-boolean input, MSET-24),
     the optional string
     `wikipediaEmail` and optional array `wikipediaEmailHistory` (up to 10 validated email strings
     in most-recently-used order, MSET-23), the optional object `braveSearch` (written only when a
     field differs from the defaults: `defaultCount` in `3, 5, 10`, default `5`; `safeSearch` in
     `"off", "moderate", "strict"`, default `"moderate"`; `freshness` in `"any", "pd", "pw", "pm",
-    "py"`, default `"any"`, MSET-25), the optional object `webFetch` (written only when a field
+    "py"`, default `"any"`; `alwaysAllow` boolean, written only when `true`, failing closed to
+    `false` on damaged non-boolean input; `allowWhileLocked` boolean, written only when `true`,
+    failing closed to `false` on damaged non-boolean input, MSET-25), the optional object `webFetch`
+    (written only when a field
     differs from the defaults: `allowedDomains` array of up to 500 normalised lowercase ASCII /
     Punycode domains, omitted when empty; `allowAllDomains` boolean, written only when `true`,
     failing closed to `false` on damaged non-boolean input; `blockPrivateAddresses` boolean, written
-    only when `false`, failing closed to `true` on damaged non-boolean input, MSET-26), the boolean
+    only when `false`, failing closed to `true` on damaged non-boolean input; `allowWhileLocked`
+    boolean, written only when `true`, failing closed to `false` on damaged non-boolean input,
+    MSET-26), the boolean
     `notificationsAsked`, the optional booleans `notificationsSuppressed`,
     `microphoneSuppressed` and `exactAlarmsSuppressed` (each written only when `true` for in-app
     permission
@@ -5326,9 +5421,10 @@ This section is exact where the others describe. Each item carries one of three 
     the number `messageLifetimeHours` (SECSET-13, as in FMT-06), the number
     `pinnedLifetimeHours` (SECSET-16, as in FMT-06) and the boolean `keepModelMemory`
     (SECSET-15). A value that is not set is not written, a model with nothing set has no entry,
-    `wikipediaEndpoint` is written only when non-default,
+    `wikipediaEndpoint` is written only when non-default, `wikipediaAllowWhileLocked` only when
+    true,
     `wikipediaEmail` and `wikipediaEmailHistory` are written only when non-empty,
-    `braveSearch` and each of its three fields are written only when non-default,
+    `braveSearch` and each of its five fields are written only when non-default,
     `notificationsAsked` is written only once it is true, `messageLifetimeHours` only when it is
     not 168 (7 days; on reading, when `messageLifetimeHours` is absent, legacy
     `messageLifetimeDays` of 1, 7, 30, 90 or 0 is migrated cleanly without marking the file
@@ -5449,9 +5545,11 @@ This section is exact where the others describe. Each item carries one of three 
   - **Per-job staged bundle (`armed-jobs/<jobId>.enc`):** 12-byte random GCM nonce followed by the
     AES-256-GCM ciphertext and 16-byte authentication tag of the UTF-8 `ArmedJobBundle` JSON
     (carrying prompt, model parameters, offline `calculatorEnabled`/`timersEnabled` flags, optional
-    `wikipediaEnabled`, `wikipediaEndpointUrl` and `wikipediaPinnedCertDersBase64` for
-    opted-in recurring schedules, target chat / `LockedContextMode` and `stagedHistory`) sealed
-    by hardware key `proseplow.job.<jobId>` with AAD `proseplow:job:<jobId>:v1`. Beside it,
+    locked network tool fields `wikipediaEnabled`, `wikipediaEndpointUrl`,
+    `wikipediaPinnedCertDersBase64`, `braveSearchEnabled`, `braveApiKeyBytes`, `bravePreferences`,
+    `webFetchEnabled`, `webFetchPreferences` and `webFetchPinnedCerts` staged when allowed while
+    locked in each tool's settings, target chat / `LockedContextMode` and `stagedHistory`, DEC-73)
+    sealed by hardware key `proseplow.job.<jobId>` with AAD `proseplow:job:<jobId>:v1`. Beside it,
     `armed-jobs/schedule.json` holds `{"schemaVersion": 1, "entries": [{"jobId": "<uuid>", "kind":
     "timer" | "schedule", "fireAtWallMillis": <ms>, "createdAtWallMillis": <ms>, "recurrence":
     {...}?}]}` (where `recurrence` is present on `"schedule"` entries as the polymorphic
@@ -5855,7 +5953,8 @@ without these properties has not reached parity.
   other apps put into the selection menu, hides what is copied from the clipboard preview, takes
   part in no automatic OS or cloud backup and opens no network connection unless Wikipedia is
   switched on for a model,
-  Brave Search is switched on for a model and the user approves the outgoing search query (or taps
+  Brave Search is switched on for a model and the user approves the outgoing search query (or turns
+  on "Always allow", or taps
   "Test API key"), Web fetch is switched on for a model (gated on `Allowed domains` + URL
   provenance or explicit full-URL user confirmation, and SSRF private-IP blocking by default), or
   the user explicitly fetches a TLS certificate in Trusted certificates
@@ -5895,16 +5994,20 @@ without these properties has not reached parity.
   and the decrypted chats are in the memory of the frozen process (MEM-11), for hours if the
   device is left alone. When an armed countdown wakeup timer or enabled recurring schedule fires
   while the app is locked (BG-17,
-  KEY-10), the master data key and other chats remain locked, and `.md` vault tools, Brave Search,
-  Web fetch and schedule tools stay off (with Wikipedia also off unless the user explicitly enabled
-  "Allow Wikipedia while locked" on that recurring schedule), but for up to 10 minutes while the
-  model writes that job's reply, that single job's
+  KEY-10), the master data key and other chats remain locked, and `.md` vault tools and schedule
+  tools stay off (with Wikipedia, Brave Search and Web fetch also off unless the user explicitly
+  enabled "Allow while locked" in each tool's settings, MSET-24 to MSET-26, DEC-73), but for up to
+  10 minutes while the model writes that job's reply, that single job's
   prompt (plus any recent turns staged under "Include recent chat context"; omitted when "Standalone
-  prompt only" is chosen) and its streaming reply sit in RAM until `pending-inbox/<id>.enc` is
+  prompt only" is chosen), any staged locked-tool configuration (including a zeroable per-job copy
+  of the Brave Search API key when Brave Search is allowed while locked) and its streaming reply sit
+  in RAM until `pending-inbox/<id>.enc` is
   written, `engine.forget()` wipes native buffers, and `END-01` kills the process; live root or
   same-UID execution while timers or enabled recurring schedules are armed could also use
-  `proseplow.job.<jobId>` Keystore keys (before their immediate one-shot deletion on firing for
-  timers, or while a recurring schedule remains enabled).
+  `proseplow.job.<jobId>` Keystore keys to decrypt `armed-jobs/<jobId>.enc` (before their immediate
+  one-shot deletion on firing for timers, or while a recurring schedule remains enabled; turning
+  "Allow while locked" off or clearing the Brave API key while unlocked purges staged key bytes on
+  disk immediately).
 - **THREAT-10** A compromised device. Root access, malware with system privileges or an
   exploited system can read the app's memory while it is unlocked, record what is typed and
   capture the screen whatever the app asks for. The app relies on the platform's separation of
@@ -6023,14 +6126,16 @@ without these properties has not reached parity.
   Wikipedia is turned on for a model, the configured MediaWiki server (`en.wikipedia.org` by
   default) sees the device's IP address and the search queries and article titles that model looks
   up; when Brave Search is turned on for a model and the user approves a search query (or chooses
-  "Allow all this session" in the current unlocked session, or taps "Test API key"),
+  "Allow all this session" in the current unlocked session, turns on persistent "Always allow", or
+  taps "Test API key"),
   `api.search.brave.com` sees the device's IP address, the user's Brave Search subscription token,
   and that single-line (`<= 120`-character) search query, subject to Brave's privacy policy and
   terms. Web search snippets and Wikipedia text are untrusted external content: although tool
   outputs are framed as untrusted data, queries are capped at 120 single-line characters, and each
-  outgoing Brave Search query asks for user confirmation unless session-approved, a user who chooses
-  "Allow all this session" permits the model to issue further `<= 120`-character Brave Search
-  queries without per-query prompts until the app locks. Likewise, when Web fetch is turned on for a
+  outgoing Brave Search query asks for user confirmation by default, a user who chooses
+  "Allow all this session" (until lock) or "Always allow" (persisted in `settings.enc` until
+  switched off) permits the model to issue further `<= 120`-character Brave Search
+  queries without per-query prompts. Likewise, when Web fetch is turned on for a
   model, every fetched web host sees the device's IP address and the full requested URL.
 - **THREAT-28** Indirect prompt-injection URL exfiltration when Web fetch is enabled, and what
   "Allow all domains" waives. Untrusted text inside a web page, search snippet or imported Markdown
@@ -6530,7 +6635,8 @@ only state a rule, the item says so and states its effect instead of inventing a
   throw, hang or exhaust heap memory, returning line-and-column error hints inside `<tool_response>`
   so the model can self-correct within the 8-round tool loop.
 - **DEC-64** *Zeroable encrypted `brave-key.enc` store, confined `BraveSearchHttpClient`,
-  `<= 120`-character single-line query cap, and mandatory outgoing search-string confirmation*
+  `<= 120`-character single-line query cap, default outgoing search-string confirmation with
+  optional "Always allow", and conversation-derived Search history*
   (APP-02, STORE-01, STORE-36, CHAT-21, MSG-06, MSG-24, MSET-23, MSET-25, MEM-02, MEM-05,
   ABOUT-02, A11Y-02, A11Y-03, A11Y-05, A11Y-06, BUILD-01, BUILD-06, FMT-02, FMT-03, FMT-07,
   FMT-08, THREAT-01, THREAT-04, THREAT-18, THREAT-27, TOOL-01, TOOL-09, TOOL-13, NOT-01, NOT-08).
@@ -6544,9 +6650,13 @@ only state a rule, the item says so and states its effect instead of inventing a
   `network/BraveSearchHttpClient.kt` pinned strictly to `https://api.search.brave.com` over system
   CAs with redirects and caches disabled and a 512 KiB response cap; collapse whitespace and cap
   queries at 120 single-line characters while framing tool output as untrusted external text;
-  require user confirmation showing the exact query ("Allow once", RAM-only
-  "Allow all this session" cleared on lock, or "Deny", failing closed immediately when the session
-  is finishing behind the lock screen) to bound prompt-injection exfiltration over search queries;
+  require user confirmation by default showing the exact query ("Always allow" persisted in
+  `settings.enc`, RAM-only "Allow all this session" cleared on lock, "Allow once", or "Deny",
+  failing closed immediately when the session
+  is finishing behind the lock screen) to bound prompt-injection exfiltration over search queries,
+  and derive the "Search history" sub-panel directly from stored conversations rather than writing a
+  separate history file so search entries automatically follow chat deletions, edits, regenerations
+  and expiry;
   and attach only verified `http(s)://` URLs returned by `brave_search` (alongside verified
   Wikipedia URLs) to assistant `Sources` while rejecting model-hallucinated URLs.
 - **DEC-65** *General Web fetch tool in `core/web/` and `network/WebFetchHttpClient.kt` with
@@ -6670,13 +6780,15 @@ only state a rule, the item says so and states its effect instead of inventing a
   bytes immediately), post only the fixed generic `"Your answer is ready."` notice, wipe native
   buffers (`engine.forget()`), and terminate the process via `END-01`.
 - **DEC-70** *Recurring background prompt schedules (`schedule_create`, `schedule_list`,
-  `schedule_delete`), two-tab Schedules & Timers panel (`Timers` and `Schedules`), multi-day locked
-  re-arming without Keystore key deletion, and explicit per-schedule locked Wikipedia opt-in*
+  `schedule_delete`), two-tab Schedules & Timers panel (`Timers` and `Schedules`), and multi-day
+  locked re-arming without Keystore key deletion (initial per-schedule locked Wikipedia opt-in later
+  unified across all three network tools and both timers and schedules in DEC-73)*
   (LOCK-17, LOCK-22, END-01, KEY-01, KEY-02, KEY-10, STORE-01, STORE-22, STORE-37, STORE-38,
   CHAT-05, MSG-04, MSG-06, MSG-24, MSET-23, MSET-27, PRIV-14, BG-01, BG-02, BG-04 to BG-07, BG-17,
   A11Y-01 to A11Y-03, A11Y-05, FMT-02, FMT-03, FMT-08, FMT-23, THREAT-09, THREAT-18, THREAT-19,
-  DEC-01, TOOL-01, TOOL-11, TOOL-14, TOOL-15, NOT-01, NOT-08, NOT-19). The owner's decisions of
-  2026-12-28: expose recurring schedules behind a separate per-model switch ("Recurring schedules",
+  DEC-01, DEC-73, TOOL-01, TOOL-11, TOOL-14, TOOL-15, NOT-01, NOT-08, NOT-19). The owner's
+  decisions of 2026-12-28: expose recurring schedules behind a separate per-model switch ("Recurring
+  schedules",
   off by default) with structured cadences (`daily`, `weekly`, `every_n_hours`) plus pure-Kotlin
   5-field `cron` enforcing a 15-minute minimum interval floor, bounded 8-year impossible-date
   rejection (`0 0 31 2 *`) and DST-safe `ZonedDateTime` resolution; confine model `schedule_*` calls
@@ -6687,11 +6799,9 @@ only state a rule, the item says so and states its effect instead of inventing a
   bundles from `ExpiredFiles.sweep`, re-arming the next OS alarm immediately from non-secret
   `recurrence` in `schedule.json` and across `BOOT_COMPLETED` / `TIME_SET` / `TIMEZONE_CHANGED`, and
   destroying the key, staged bundle and alarm immediately on pause, delete or reset); refresh
-  `RECENT_CONTEXT` (`"Include recent chat context"`) `stagedHistory` on lock and purge it immediately if the target chat is deleted; and keep
-  all network and `.md` vault tools off by default while locked, offering an explicit per-schedule
-  "Allow Wikipedia while locked" toggle in the Schedules UI that stages only the active MediaWiki
-  endpoint and matching `host:port` pinned leaf certificates while keeping `.md` vault, Brave Search
-  and Web fetch locked behind `DataKey`.
+  `RECENT_CONTEXT` (`"Include recent chat context"`) `stagedHistory` on lock and purge it
+  immediately if the target chat is deleted; and keep all network and `.md` vault tools off by
+  default while locked (with locked network tool opt-in unified in DEC-73).
 - **DEC-71** *Portable single-file `.proseplow` (`"PPB"` v1) encrypted backup export and restore via
   SAF, clean-room 256 MiB Argon2id + default-on 128-bit 10-word `ExportKey` + header-bound
   HKDF-SHA256, and atomic restore with full `DataKey` and Keystore key rotation* (SETUP-01,
@@ -6742,6 +6852,32 @@ only state a rule, the item says so and states its effect instead of inventing a
   `"App only (no personal data)"` while isolating `usb/` from `data/` and `chat/`, and enforcing the
   33-byte `"PPB"` v1 encrypted backup header before allowing an optional `.proseplow` file to be
   attached or pushed via `sync:` to `/sdcard/Download/`.
+- **DEC-73** *Unified `"Allow while locked"` switches across all three network tools (Wikipedia,
+  Brave Search and Web fetch) and both background wakeup types (countdown timers and recurring
+  schedules), removal of the one-off per-schedule Wikipedia toggle, live re-staging while unlocked,
+  and fail-closed locked execution* (APP-02, KEY-10, STORE-01, STORE-36 to STORE-39, MSET-24 to
+  MSET-27, BG-17, FMT-08, FMT-23, THREAT-09, DEC-69, DEC-70, TOOL-09, TOOL-11, TOOL-13, NOT-01,
+  NOT-08). The owner's decisions of 2026-12-29: replace the one-off per-schedule locked Wikipedia
+  toggle in `Schedules & Timers` with a consistent off-by-default `"Allow while locked"` switch inside
+  each network tool's own settings sub-panel (`Settings -> Tools -> Wikipedia`, `Brave Search` and
+  `Web fetch`, stored in `settings.enc` as `wikipediaAllowWhileLocked`,
+  `braveSearch.allowWhileLocked` and `webFetch.allowWhileLocked`, omitted when `false` and failing
+  closed to `false` on damaged JSON, while silently ignoring legacy `allowLockedWikipedia` fields in
+  `schedules.enc`). Unify `ArmedJobBundle` and `ArmedJobStagingStore` for both countdown timers and
+  recurring schedules so locked network access is staged whenever `model.supportsTools &&
+  modelTools.<tool> && settings.<tool>AllowWhileLocked` (plus a configured `brave-key.enc` for Brave
+  Search), watching `settings.enc`, `trusted-certs.enc` and a monotonic `BraveApiKeyStore`
+  `mutationVersion` in `AppSession` to live-refresh `armed-jobs/*.enc` immediately while unlocked so
+  revoking `"Allow while locked"` or clearing the API key purges staged secrets on disk even before
+  lock. Enforce strict memory hygiene via `ArmedJobBundle.wipeSecrets()` across every staging,
+  peeking, retiming and wakeup exit path and per-call `ByteArray` copying/zeroing in
+  `LockedJobBraveApiKeyProvider`, keep `Markdown files` (`save_article_to_local_storage` included)
+  and `Recurring schedules` off while locked, run locked `WebFetchTools` with dynamic trusted URL
+  provenance (`PromptRole.USER` staged turns + wakeup prompt + `BraveSearchService.verifiedUrls()` +
+  `[Anchor][N]` page links) and `WebFetchDecision.DENY` confirmation so unlisted domains, unlisted
+  cross-host redirects and model-constructed URLs fail closed while locked, attach verified
+  Wikipedia, Brave Search and Web fetch `<sources>`, and let chained `timer_set` wakeups inherit the
+  parent job's locked tool permissions.
 
 ## 27. Planned tools: design considerations (TOOL)
 
@@ -6905,11 +7041,15 @@ the fixtures under `core/src/test/resources/golden/`.
     MSG-24).
 - **TOOL-09** *A secret for an external tool.* The original intention: the access token of the
   search service is stored encrypted without reaching logs or long-lived heap strings.
-  - Built today (`STORE-36`, `MSET-25`, `DEC-64`): non-secret Brave Search preferences live in
-    `settings.enc` (FMT-08), while the subscription token itself is stored in its own dedicated
-    sealed file `brave-key.enc` (purpose `brave-key`) managed by `BraveApiKeyStore`, cleared from
-    the masked input field on save and decrypted into a zeroed `ByteArray` inside `useKey` only
-    for the duration of setting `X-Subscription-Token`.
+  - Built today (`STORE-36`, `MSET-25`, `DEC-64`, `DEC-73`): non-secret Brave Search preferences
+    live in `settings.enc` (FMT-08), while the subscription token itself is stored in its own
+    dedicated sealed file `brave-key.enc` (purpose `brave-key`) managed by `BraveApiKeyStore`,
+    cleared from the masked input field on save and decrypted into a zeroed `ByteArray` inside
+    `useKey` only for the duration of setting `X-Subscription-Token` (or staged as a `ByteArray`
+    inside `armed-jobs/<jobId>.enc` under `proseplow.job.<jobId>` only when Brave Search is turned
+    on with `"Allow while locked"` enabled, zeroed from RAM via `wipeSecrets()` immediately after
+    sealing and after each locked wakeup run, and purged from disk immediately if `"Allow while
+    locked"` is turned off or the key is cleared while unlocked).
 - **TOOL-10** *An engine that needs no screen.* The intention: a tool run, or a background task,
   uses the engine without a screen being there.
   - Provided today: the engine's interface assumes no interface, lifecycle or thread (ENG-02),
@@ -6940,12 +7080,14 @@ the fixtures under `core/src/test/resources/golden/`.
     work (BG-14): a place for further chores that need no key, not a way for work that needs
     one to wait.
   - Built for countdown timers and recurring schedules (`BG-17`, `KEY-10`, `STORE-37`, `STORE-38`,
-    `DEC-69`, `DEC-70`): both now run while locked without keeping or opening the master data key,
-    using per-job Keystore keys (deleted immediately on firing for one-shot timers, or retained
-    across firings while a recurring schedule remains enabled and deleted immediately when paused,
-    deleted or reset), default offline-only tool confinement (with per-schedule opt-in for locked
-    Wikipedia lookups only), a 10-minute wall-clock cap, a 16 KiB-padded NIST P-256 drop-box
-    (`pending-inbox/*.enc`), `engine.forget()`, and immediate `END-01` process termination.
+    `DEC-69`, `DEC-70`, `DEC-73`): both now run while locked without keeping or opening the master
+    data key, using per-job Keystore keys (deleted immediately on firing for one-shot timers, or
+    retained across firings while a recurring schedule remains enabled and deleted immediately when
+    paused, deleted or reset), default offline-only tool confinement (with `.md` vault and recurring
+    schedule tools always off while locked, and Wikipedia, Brave Search and Web fetch off by default
+    unless `"Allow while locked"` is turned on in each tool's settings, MSET-24 to MSET-26), a
+    10-minute wall-clock cap, a 16 KiB-padded NIST P-256 drop-box (`pending-inbox/*.enc`),
+    `engine.forget()`, and immediate `END-01` process termination.
 - **TOOL-12** *Saying that something is done or needs attention.*
   - Provided today: the two notifications of section 18, the single place that decides when "an
     answer is ready" is said and to whom (`AnswerWork`, used by foreground/lease answers,
@@ -6966,7 +7108,8 @@ the fixtures under `core/src/test/resources/golden/`.
     only three classes in the app or core that open a network connection (enforced by
     `SourceRulesTest`, BUILD-06); no browser or `WebView` exists in the app; no native library with
     a network client is linked (BUILD-02); and the chat, settings and About screens state when
-    Wikipedia lookups, user-approved Brave Search queries or Web fetch requests leave the phone
+    Wikipedia lookups, user-approved or "Always allow"-permitted Brave Search queries or Web fetch
+    requests leave the phone
     (CHAT-21, MSET-23 to MSET-26, ABOUT-02).
   - To keep: a web tool does not change how a link written by a model is treated (MD-05), and
     it does not make inference or the delivery of models use the network (TOOL-02).
@@ -7000,15 +7143,19 @@ Parity includes the absences. A port that adds one of these has changed what the
 
 - **NOT-01** No background or unrequested network use. Inference and model delivery are strictly
   offline; no models, fonts, updates or remote configuration are ever downloaded. Only when the
-  user explicitly switches on Wikipedia for a model (MSET-23, or explicitly switches on
-  "Allow Wikipedia while locked" for an enabled recurring schedule in MSET-27) does the app send
+  user explicitly switches on Wikipedia for a model (MSET-23; and, while locked, switches on
+  "Allow while locked" in MSET-24) does the app send
   that model's MediaWiki API lookups to the configured Wikipedia endpoint (`https://en.wikipedia.org`
   by default, MSET-24); only when the user explicitly switches on Brave Search for a model (MSET-23,
   MSET-25)
-  and approves an outgoing search query (or taps "Test API key") does the app contact
+  and approves an outgoing search query (or turns on "Always allow", turns on "Allow while locked"
+  for armed timers and recurring schedules, or taps "Test API key") does
+  the app contact
   `https://api.search.brave.com/res/v1/web/search`; only when the user explicitly switches on Web
-  fetch for a model (MSET-23, MSET-26) does the app fetch web pages from allowed domains (for exact
-  URLs with trusted provenance) or addresses the user approves; or fetch a server's leaf certificate
+  fetch for a model (MSET-23, MSET-26; and, while locked, switches on "Allow while locked") does the
+  app fetch web pages from allowed domains (for exact
+  URLs with trusted provenance, or any public address when "Allow all domains" is turned on) or
+  addresses the user approves while unlocked; or fetch a server's leaf certificate
   when explicitly submitted in Trusted certificates (STORE-35).
 - **NOT-02** No account, no sign-in, no synchronisation between devices, no server of any kind.
 - **NOT-03** No analytics, no crash reporting, no advertising, no tracking, and no logging of
@@ -7038,7 +7185,9 @@ Parity includes the absences. A port that adds one of these has changed what the
   touch files outside the shared
   encrypted Markdown vault (STORE-33), or contact any host other than the configured MediaWiki
   endpoint when Wikipedia is turned on (MSET-24), `api.search.brave.com` when Brave Search is
-  turned on and the query is approved (MSET-25), and user-approved web domains (gated by `Allowed
+  turned on and the query is approved or "Always allow" / "Allow while locked" is active (MSET-25),
+  and user-approved web
+  domains (gated by `Allowed
   domains`, URL provenance verification and SSRF private-address blocking by default) when Web fetch
   is turned on (MSET-26, section 27).
 - **NOT-09** No model that the user downloads, imports or deletes; no runtime quantisation

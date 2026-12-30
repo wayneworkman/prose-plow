@@ -12,7 +12,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import us.theworkmans.proseplow.core.chat.ChatSession
 import us.theworkmans.proseplow.core.chat.FakeClock
+import us.theworkmans.proseplow.core.chat.Role
 import us.theworkmans.proseplow.core.chat.WikiSource
+import us.theworkmans.proseplow.core.engine.FinishReason
 import us.theworkmans.proseplow.core.model.ModelCatalog
 import us.theworkmans.proseplow.core.tools.ModelTools
 import us.theworkmans.proseplow.core.tools.QwenToolFormat
@@ -287,6 +289,238 @@ class BraveSearchToolsTest {
         val ioErr = ioErrTools.execute(ToolCall("brave_search", mapOf("query" to "test")))
         assertTrue(ioErr.isError)
         assertTrue("429" in ioErr.output)
+        assertEquals("Brave Search failed: test", ioErr.summary)
+    }
+
+    @Test
+    fun `alwaysAllow preference skips confirmation and ALWAYS_ALLOW decision triggers callback`() = runTest {
+        var confirmationsAsked = 0
+        var alwaysAllowCallbacks = 0
+        var transportCalls = 0
+        var prefs = BraveSearchPreferences()
+        assertTrue(prefs.isDefault)
+        assertFalse(BraveSearchPreferences(alwaysAllow = true).isDefault)
+        assertFalse(BraveSearchPreferences(allowWhileLocked = true).isDefault)
+
+        val service = BraveSearchService {
+            transportCalls++
+            """{"web":{"results":[{"title":"Result","url":"https://example.org/hit","description":"Snippet"}]}}"""
+        }
+        val tools = BraveSearchTools(
+            service = service,
+            apiKey = FakeKeyProvider("BSA_valid"),
+            preferences = { prefs },
+            onAlwaysAllow = {
+                alwaysAllowCallbacks++
+                prefs = prefs.copy(alwaysAllow = true)
+            },
+            confirmation = {
+                confirmationsAsked++
+                BraveSearchDecision.ALWAYS_ALLOW
+            },
+        )
+
+        // First call prompts once; user chooses ALWAYS_ALLOW -> invokes onAlwaysAllow and executes search.
+        val first = tools.execute(ToolCall("brave_search", mapOf("query" to "first query")))
+        assertFalse(first.isError)
+        assertEquals(1, confirmationsAsked)
+        assertEquals(1, alwaysAllowCallbacks)
+        assertEquals(1, transportCalls)
+        assertTrue(prefs.alwaysAllow)
+
+        // Second call sees prefs.alwaysAllow == true -> skips confirmation completely!
+        val second = tools.execute(ToolCall("brave_search", mapOf("query" to "second query")))
+        assertFalse(second.isError)
+        assertEquals("confirmation must not run when alwaysAllow is true", 1, confirmationsAsked)
+        assertEquals(1, alwaysAllowCallbacks)
+        assertEquals(2, transportCalls)
+
+        // Invalid query or missing API key still fails before touching network even when alwaysAllow is true.
+        assertTrue(tools.execute(ToolCall("brave_search", mapOf("query" to "   "))).isError)
+        val noKeyTools = BraveSearchTools(
+            service = service,
+            apiKey = FakeKeyProvider(null),
+            preferences = { BraveSearchPreferences(alwaysAllow = true) },
+            confirmation = {
+                confirmationsAsked++
+                BraveSearchDecision.ALLOW_ONCE
+            },
+        )
+        assertTrue(noKeyTools.execute(ToolCall("brave_search", mapOf("query" to "missing key"))).isError)
+        assertEquals(1, confirmationsAsked)
+        assertEquals(2, transportCalls)
+    }
+
+    @Test
+    fun `BraveSearchHistory extracts executed searches tracks mid-chat model switches ignores rejections and drops truncated turns`() {
+        val clock = FakeClock(1_700_000_000_000L)
+        val qwenId = ModelCatalog.QWEN35_0_8B.id
+        val secondModelId = "qwen-second"
+        val hit = WikiSource("Kotlin Guide", "https://kotlinlang.org/docs/coroutines.html")
+
+        var chat1 = ChatSession.create(qwenId, clock)
+            .withUserTurn("Compare Kotlin coroutines and Brave API", clock)
+        val assistant1Id = checkNotNull(chat1.streamingMessageId)
+        chat1 = chat1
+            .applyEvent(
+                assistant1Id,
+                us.theworkmans.proseplow.core.engine.GenerationEvent.TextDelta(
+                    "<tool_call>\n<function=brave_search>\n<parameter=query>\nkotlin (coroutines)\n</parameter>\n</function>\n</tool_call>",
+                ),
+                clock,
+            )
+            .finished(assistant1Id, FinishReason.END_OF_TURN, clock)
+        clock.advance(5_000L)
+        val t1 = clock.nowMillis()
+        chat1 = chat1.withToolResult(
+            toolName = "brave_search",
+            output = "results",
+            summary = "Searched Brave: kotlin (coroutines) (3)",
+            failed = false,
+            candidateSources = listOf(hit),
+            clock = clock,
+        )
+        // Ignored pre-network rejections and non-Brave tools:
+        clock.advance(1_000L)
+        chat1 = chat1
+            .withToolResult(
+                toolName = "brave_search",
+                output = "Error: missing key",
+                summary = "Brave Search: no API key",
+                failed = true,
+                clock = clock,
+            )
+            .withToolResult(
+                toolName = "brave_search",
+                output = "Error: bad args",
+                summary = "brave_search failed",
+                failed = true,
+                clock = clock,
+            )
+            .withToolResult(
+                toolName = "brave_search",
+                output = "Error: user declined",
+                summary = "Declined web search: secret query",
+                failed = true,
+                clock = clock,
+            )
+            .withToolResult(
+                toolName = "wiki_search",
+                output = "wiki",
+                summary = "Searched Wikipedia: Kotlin",
+                failed = false,
+                clock = clock,
+            )
+
+        // Switch model mid-chat and run a 0-result search + a failed network search + a legacy failed network search.
+        clock.advance(10_000L)
+        chat1 = chat1.withModel(secondModelId).withUserTurn("Search with second model", clock)
+        val secondUserId = chat1.messages.last { it.role == Role.USER }.id
+        val assistant2Id = checkNotNull(chat1.streamingMessageId)
+        chat1 = chat1
+            .applyEvent(
+                assistant2Id,
+                us.theworkmans.proseplow.core.engine.GenerationEvent.TextDelta(
+                    "<tool_call>\n<function=brave_search>\n<parameter=query>\nzero hit topic\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=brave_search>\n<parameter=query>\nrate limited query\n</parameter>\n</function>\n</tool_call>\n" +
+                        "<tool_call>\n<function=brave_search>\n<parameter=query>\nlegacy failed query\n</parameter>\n</function>\n</tool_call>",
+                ),
+                clock,
+            )
+            .finished(assistant2Id, FinishReason.END_OF_TURN, clock)
+
+        clock.advance(2_000L)
+        val t2 = clock.nowMillis()
+        chat1 = chat1.withToolResult(
+            toolName = "brave_search",
+            output = "No web search results found.",
+            summary = "Searched Brave: zero hit topic (0)",
+            failed = false,
+            clock = clock,
+        )
+        // Same timestamp t2 as next entry to verify deterministic reverse-message tie-breaking:
+        chat1 = chat1.withToolResult(
+            toolName = "brave_search",
+            output = "Error contacting Brave Search: HTTP 429",
+            summary = "Brave Search failed: rate limited query",
+            failed = true,
+            clock = clock,
+        )
+        clock.advance(3_000L)
+        val t3 = clock.nowMillis()
+        chat1 = chat1.withToolResult(
+            toolName = "brave_search",
+            output = "Error contacting Brave Search: timeout",
+            summary = "Brave Search failed",
+            failed = true,
+            clock = clock,
+        )
+        chat1 = chat1.withAssistantPlaceholder(clock)
+        val finalReplyId = checkNotNull(chat1.streamingMessageId)
+        chat1 = chat1
+            .applyEvent(finalReplyId, us.theworkmans.proseplow.core.engine.GenerationEvent.TextDelta("Done."), clock)
+            .finished(finalReplyId, FinishReason.END_OF_TURN, clock)
+
+        val extracted = BraveSearchHistory.extractFromSession(chat1)
+        assertEquals(4, extracted.size)
+        // Turn 1 stays attributed to qwenId even though chat1.modelId is now secondModelId!
+        assertEquals("kotlin (coroutines)", extracted[0].query)
+        assertEquals(qwenId, extracted[0].modelId)
+        assertEquals(3, extracted[0].resultCount)
+        assertFalse(extracted[0].failed)
+        assertEquals(t1, extracted[0].timestampMillis)
+        assertEquals("Compare Kotlin coroutines and Brave API", extracted[0].chatTitle)
+
+        // Turn 2 entries are attributed to secondModelId.
+        assertEquals("zero hit topic", extracted[1].query)
+        assertEquals(secondModelId, extracted[1].modelId)
+        assertEquals(0, extracted[1].resultCount)
+        assertFalse(extracted[1].failed)
+        assertEquals(t2, extracted[1].timestampMillis)
+
+        assertEquals("rate limited query", extracted[2].query)
+        assertEquals(secondModelId, extracted[2].modelId)
+        assertNull(extracted[2].resultCount)
+        assertTrue(extracted[2].failed)
+        assertEquals(t2, extracted[2].timestampMillis)
+
+        assertEquals("legacy failed query", extracted[3].query)
+        assertEquals(secondModelId, extracted[3].modelId)
+        assertNull(extracted[3].resultCount)
+        assertTrue(extracted[3].failed)
+        assertEquals(t3, extracted[3].timestampMillis)
+
+        // Second session with an intermediate timestamp sorts between t1 and t2/t3 in extractAll.
+        val chat2Clock = FakeClock(t1 + 1_500L)
+        val chat2 = ChatSession.create(qwenId, chat2Clock)
+            .withTitle("Custom Research")
+            .withToolResult(
+                toolName = "brave_search",
+                output = "hits",
+                summary = "Searched Brave: middle session query (2)",
+                failed = false,
+                clock = chat2Clock,
+            )
+        val all = BraveSearchHistory.extractAll(listOf(chat1, chat2))
+        assertEquals(
+            listOf(
+                "legacy failed query",
+                "rate limited query",
+                "zero hit topic",
+                "middle session query",
+                "kotlin (coroutines)",
+            ),
+            all.map { it.query },
+        )
+        assertEquals("Custom Research", all[3].chatTitle)
+
+        // Regenerating finalReplyId cuts back across Turn 2's tool steps -> Turn 2 searches disappear!
+        val regenerated = checkNotNull(chat1.regenerateFrom(finalReplyId, clock))
+        assertEquals(listOf("kotlin (coroutines)"), BraveSearchHistory.extractFromSession(regenerated).map { it.query })
+
+        // Editing the second user message also truncates Turn 2's searches while preserving Turn 1's!
+        val edited = checkNotNull(chat1.editAndTruncate(secondUserId, "Updated question", clock))
+        assertEquals(listOf("kotlin (coroutines)"), BraveSearchHistory.extractFromSession(edited).map { it.query })
     }
 
     @Test

@@ -133,6 +133,11 @@ class SettingsViewModel(
     fun canResetWikipediaEndpoint(stored: AppSettings): Boolean =
         wikipediaEndpointText.isNotEmpty() || !stored.wikipediaEndpoint.isDefault
 
+    /** Turns locked background wakeup access on or off for Wikipedia. */
+    fun onWikipediaAllowWhileLockedChange(allow: Boolean) {
+        settings.update(urgent = true) { it.withWikipediaAllowWhileLocked(allow) }
+    }
+
     /** The text in the system prompt field of [modelId]. */
     fun systemPrompt(modelId: String): String = prompts[modelId].orEmpty()
 
@@ -368,6 +373,16 @@ class SettingsViewModel(
         settings.update(urgent = true) { it.withBraveFreshness(freshness) }
     }
 
+    /** Turns unprompted "Always allow" mode on or off for Brave Search. */
+    fun onBraveAlwaysAllowChange(alwaysAllow: Boolean) {
+        settings.update(urgent = true) { it.withBraveAlwaysAllow(alwaysAllow) }
+    }
+
+    /** Turns locked background wakeup access on or off for Brave Search. */
+    fun onBraveAllowWhileLockedChange(allow: Boolean) {
+        settings.update(urgent = true) { it.withBraveAllowWhileLocked(allow) }
+    }
+
     /** Turns the Web fetch tool group on or off for [modelId]; ignored when the model does not support tools. */
     fun onWebFetchChange(modelId: String, enabled: Boolean) {
         if (models.none { it.id == modelId && it.supportsTools }) return
@@ -394,6 +409,11 @@ class SettingsViewModel(
     /** Turns unprompted "Allow all domains" mode on or off for Web fetch. */
     fun onWebFetchAllowAllDomainsChange(allowAll: Boolean) {
         settings.update(urgent = true) { it.withWebFetchAllowAllDomains(allowAll) }
+    }
+
+    /** Turns locked background wakeup access on or off for Web fetch. */
+    fun onWebFetchAllowWhileLockedChange(allow: Boolean) {
+        settings.update(urgent = true) { it.withWebFetchAllowWhileLocked(allow) }
     }
 
     /**
